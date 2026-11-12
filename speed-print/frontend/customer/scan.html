@@ -106,7 +106,12 @@
           </div>
           <div class="border-top pt-3">
             <h6 class="fw-bold mb-2">Standard Kiosk Rates (A4)</h6>
-            <div id="scanRatePreview" class="small"></div>
+            <div id="scanRatePreview" class="small">
+              <div class="d-flex align-items-center text-muted py-2">
+                <span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>
+                <span>Loading standard rates...</span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -172,6 +177,10 @@
             </div>
 
             <div class="sp-preview-stage mb-3">
+              <div id="scanPreviewLoading" class="sp-preview-loading d-none">
+                <div class="spinner-border spinner-border-sm text-light me-2" role="status" aria-hidden="true"></div>
+                <span class="fw-semibold small">Rendering PDF preview...</span>
+              </div>
               <canvas id="scanPdfCanvas"></canvas>
             </div>
 
@@ -283,6 +292,10 @@
           <div class="sp-card p-3 p-md-4">
             <h5 class="fw-bold mb-3">Payable Summary &amp; Auto-Print</h5>
             <div id="scanPrinterWarning" class="alert alert-warning d-none py-2 small fw-semibold"></div>
+            <div id="scanPriceCalcStatus" class="d-none small text-primary fw-semibold mb-2 align-items-center gap-2">
+              <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
+              <span>Updating price &amp; printer availability...</span>
+            </div>
             <div id="scanPriceBreakdown">
               <div class="text-muted">Upload your PDF to calculate exact amount.</div>
             </div>

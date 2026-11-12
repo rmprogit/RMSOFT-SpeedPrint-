@@ -6,9 +6,10 @@ const { promisify } = require('util');
 const { PDFDocument } = require('pdf-lib');
 const env = require('../config/env');
 const logger = require('../config/logger');
-const { sha256File } = require('../utils/crypto');
+const { sha256File, sha256Hex } = require('../utils/crypto');
 
 const execFileAsync = promisify(execFile);
+let qpdfAvailableCache = null; // null = unknown, true = present, false = ENOENT
 
 function classifyPageDimensions(widthPt, heightPt) {
   const w = Math.min(widthPt, heightPt);
@@ -34,15 +35,21 @@ async function hasPdfMagicHeader(filePath) {
 }
 
 async function tryQpdfCheck(filePath) {
+  if (qpdfAvailableCache === false) {
+    return { usedQpdf: false, warning: null };
+  }
   try {
     await execFileAsync(env.bins.qpdf, ['--check', filePath], { timeout: 15000 });
+    qpdfAvailableCache = true;
     return { usedQpdf: true, warning: null };
   } catch (err) {
     if (err.code === 'ENOENT') {
+      qpdfAvailableCache = false;
       return { usedQpdf: false, warning: null };
     }
     // Exit code 3 from qpdf means succeeded with warnings
     if (err.code === 3) {
+      qpdfAvailableCache = true;
       return { usedQpdf: true, warning: (err.stdout || err.stderr || '').trim() };
     }
     const detail = (err.stderr || err.stdout || err.message || '').trim();
@@ -60,43 +67,41 @@ async function tryQpdfCheck(filePath) {
 }
 
 async function inspectPdf(filePath) {
-  const stat = await fsp.stat(filePath);
-  if (stat.size === 0) {
+  const bytes = await fsp.readFile(filePath);
+  if (bytes.length === 0) {
     const e = new Error('Uploaded PDF file is empty');
     e.statusCode = 400;
     e.code = 'PDF_EMPTY';
     throw e;
   }
 
-  const magicOk = await hasPdfMagicHeader(filePath);
-  if (!magicOk) {
+  const head = bytes.subarray(0, 1024).toString('latin1');
+  const magicIdx = head.indexOf('%PDF-');
+  if (magicIdx < 0 || magicIdx > 64) {
     const e = new Error('Invalid file format: file does not start with a valid %PDF- header');
     e.statusCode = 400;
     e.code = 'INVALID_PDF_HEADER';
     throw e;
   }
 
-  const qpdfCheck = await tryQpdfCheck(filePath);
-  const bytes = await fsp.readFile(filePath);
-
-  let pdfDoc;
-  try {
-    pdfDoc = await PDFDocument.load(bytes, {
+  const [qpdfCheck, pdfDoc] = await Promise.all([
+    tryQpdfCheck(filePath),
+    PDFDocument.load(bytes, {
       ignoreEncryption: false,
       throwOnInvalidObject: false,
-    });
-  } catch (err) {
-    if (/encrypted/i.test(err.message)) {
-      const e = new Error('Password-protected or encrypted PDFs are not supported. Please upload an unlocked PDF.');
+    }).catch((err) => {
+      if (/encrypted/i.test(err.message)) {
+        const e = new Error('Password-protected or encrypted PDFs are not supported. Please upload an unlocked PDF.');
+        e.statusCode = 422;
+        e.code = 'PDF_ENCRYPTED';
+        throw e;
+      }
+      const e = new Error('Unable to parse PDF document. Please verify the file is not corrupted.');
       e.statusCode = 422;
-      e.code = 'PDF_ENCRYPTED';
+      e.code = 'PDF_INVALID';
       throw e;
-    }
-    const e = new Error('Unable to parse PDF document. Please verify the file is not corrupted.');
-    e.statusCode = 422;
-    e.code = 'PDF_INVALID';
-    throw e;
-  }
+    }),
+  ]);
 
   const pageCount = pdfDoc.getPageCount();
   if (pageCount < 1) {
@@ -115,11 +120,11 @@ async function inspectPdf(filePath) {
   const firstPage = pdfDoc.getPage(0);
   const { width, height } = firstPage.getSize();
   const detectedSize = classifyPageDimensions(width, height);
-  const checksum = await sha256File(filePath);
+  const checksum = sha256Hex(bytes);
 
-  return {
+  const meta = {
     pageCount,
-    fileSizeBytes: stat.size,
+    fileSizeBytes: bytes.length,
     checksum,
     firstPageWidthPt: Math.round(width * 100) / 100,
     firstPageHeightPt: Math.round(height * 100) / 100,
@@ -127,13 +132,15 @@ async function inspectPdf(filePath) {
     qpdfVerified: qpdfCheck.usedQpdf,
     qpdfWarning: qpdfCheck.warning,
   };
+  Object.defineProperty(meta, '_buffer', { value: bytes, enumerable: false });
+  return meta;
 }
 
 /**
  * Extracts exact 1-based selectedPages into a standalone print-ready PDF.
  * Prefers qpdf when available; uses pdf-lib reliably otherwise.
  */
-async function extractPagesToPdf(sourcePath, outputPath, selectedPages, totalPages) {
+async function extractPagesToPdf(sourcePath, outputPath, selectedPages, totalPages, expectedSourceChecksum = null) {
   await fsp.mkdir(path.dirname(outputPath), { recursive: true });
 
   const isAllPages =
@@ -142,23 +149,28 @@ async function extractPagesToPdf(sourcePath, outputPath, selectedPages, totalPag
 
   if (isAllPages) {
     await fsp.copyFile(sourcePath, outputPath);
-    const checksum = await sha256File(outputPath);
+    const checksum = expectedSourceChecksum || (await sha256File(outputPath));
     return { outputPath, checksum, pageCount: totalPages, engine: 'copy' };
   }
 
   // Try qpdf first if available on host
-  const rangeArg = compressForQpdf(selectedPages);
-  try {
-    await execFileAsync(
-      env.bins.qpdf,
-      [sourcePath, '--pages', sourcePath, rangeArg, '--', outputPath],
-      { timeout: 30000 }
-    );
-    const checksum = await sha256File(outputPath);
-    return { outputPath, checksum, pageCount: selectedPages.length, engine: 'qpdf' };
-  } catch (err) {
-    if (err.code !== 'ENOENT') {
-      logger.warn('qpdf page extraction failed; falling back to pdf-lib', { error: err.message });
+  if (qpdfAvailableCache !== false) {
+    const rangeArg = compressForQpdf(selectedPages);
+    try {
+      await execFileAsync(
+        env.bins.qpdf,
+        [sourcePath, '--pages', sourcePath, rangeArg, '--', outputPath],
+        { timeout: 30000 }
+      );
+      qpdfAvailableCache = true;
+      const checksum = await sha256File(outputPath);
+      return { outputPath, checksum, pageCount: selectedPages.length, engine: 'qpdf' };
+    } catch (err) {
+      if (err.code === 'ENOENT') {
+        qpdfAvailableCache = false;
+      } else {
+        logger.warn('qpdf page extraction failed; falling back to pdf-lib', { error: err.message });
+      }
     }
   }
 
@@ -172,7 +184,7 @@ async function extractPagesToPdf(sourcePath, outputPath, selectedPages, totalPag
   }
   const outBytes = await destDoc.save();
   await fsp.writeFile(outputPath, outBytes);
-  const checksum = await sha256File(outputPath);
+  const checksum = sha256Hex(outBytes);
   return { outputPath, checksum, pageCount: selectedPages.length, engine: 'pdf-lib' };
 }
 

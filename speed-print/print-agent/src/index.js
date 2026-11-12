@@ -6,8 +6,9 @@ const logger = require('./services/logger');
 const ApiClient = require('./services/apiClient');
 const WsClient = require('./services/wsClient');
 const { startHealthServer } = require('./services/healthServer');
-const { inspectLocalWindowsPrinters } = require('./printer/capabilityInspector');
+const { inspectLocalWindowsPrinters, inspectSingleWindowsPrinter } = require('./printer/capabilityInspector');
 const windowsSpooler = require('./printer/windowsSpooler');
+const { stopPowerShellSession } = require('./printer/psSession');
 const StateStore = require('./queue/stateStore');
 const JobProcessor = require('./queue/jobProcessor');
 const sumatraRunner = require('./printer/sumatraRunner');
@@ -26,6 +27,7 @@ async function main() {
     apiClient,
     stateStore,
     inspectPrinters: inspectLocalWindowsPrinters,
+    inspectSinglePrinter: inspectSingleWindowsPrinter,
     onCommand: async (cmd) => {
       if (cmd?.type === 'command:test_print' && cmd.payload) {
         await handleTestPrint(cmd.payload);
@@ -40,6 +42,7 @@ async function main() {
     try {
       const printers = await inspectLocalWindowsPrinters();
       lastPrinters = printers;
+      processor.setCachedPrinters(printers);
       const hb = await apiClient.heartbeat({
         hostname: os.hostname(),
         appVersion: config.appVersion,
@@ -130,13 +133,7 @@ startxref
           return { hostname: os.hostname(), platform: process.platform, printers };
         });
       } else if (msg.type === 'command:get_spooler') {
-        handleWsRpc(msg, async () => {
-          const [jobs, health] = await Promise.all([
-            windowsSpooler.getSpoolerJobs(msg.payload.windowsPrinterName),
-            windowsSpooler.getSinglePrinterHealth(msg.payload.windowsPrinterName),
-          ]);
-          return { jobs, health };
-        });
+        handleWsRpc(msg, () => windowsSpooler.getSpoolerSnapshot(msg.payload.windowsPrinterName));
       } else if (msg.type === 'command:spooler_action') {
         handleWsRpc(msg, () => windowsSpooler.controlWindowsPrinter(msg.payload));
       }
@@ -176,6 +173,7 @@ startxref
     clearInterval(hbTimer);
     clearInterval(pollTimer);
     wsClient.stop();
+    stopPowerShellSession();
     process.exit(0);
   };
   process.on('SIGINT', shutdown);

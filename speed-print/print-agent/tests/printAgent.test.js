@@ -9,6 +9,7 @@ const { validatePrinterAndCapabilities } = require('../src/printer/printerSelect
 const { mapWindowsPrinterStatus } = require('../src/printer/capabilityInspector');
 const { buildSumatraArgs } = require('../src/printer/sumatraRunner');
 const { verifyFileChecksum, sha256File } = require('../src/services/checksumService');
+const { sha256Hex } = require('../../backend/src/utils/crypto');
 const StateStore = require('../src/queue/stateStore');
 const JobProcessor = require('../src/queue/jobProcessor');
 
@@ -130,6 +131,83 @@ test('Checksum verification detects tampered PDF files', async () => {
     await fsp.writeFile(f, '%PDF-1.4\ntampered');
     const bad = await verifyFileChecksum(f, expected);
     assert.equal(bad.match, false);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('JobProcessor uses fresh cached printers and runs trackSpoolerCompletion concurrently with printing', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sp-job-fast-test-'));
+  try {
+    const stateFile = path.join(tmpDir, 'agent-state.json');
+    const store = new StateStore(stateFile);
+    const pdfPayload = Buffer.from('%PDF-1.4\nfast-test-bytes');
+    const expectedHash = sha256Hex(pdfPayload);
+    const statuses = [];
+    let inspectCalls = 0;
+    let printFinishedDuringTrack = false;
+
+    const mockApi = {
+      claimJob: async () => ({
+        job: {
+          id: 99,
+          jobNumber: 'SP-FAST-01',
+          fileChecksum: expectedHash,
+          windowsPrinterName: 'Canon imageRUNNER 2870',
+          instructions: { colorMode: 'bw', sides: 'single', paperSize: 'A4', copies: 1 },
+        },
+      }),
+      updateJobStatus: async (jobId, payload) => {
+        statuses.push({ jobId, ...payload });
+      },
+      downloadJobFile: async (_jobId, destPath) => {
+        await fsp.mkdir(path.dirname(destPath), { recursive: true });
+        await fsp.writeFile(destPath, pdfPayload);
+      },
+    };
+
+    const processor = new JobProcessor({
+      apiClient: mockApi,
+      stateStore: store,
+      inspectPrinters: async () => {
+        inspectCalls += 1;
+        return [];
+      },
+      printRunner: {
+        runSumatraPrint: async () => {
+          await new Promise((r) => setTimeout(r, 40));
+          return { ok: true };
+        },
+      },
+      spooler: {
+        getSpoolerJobs: async () => [],
+        trackSpoolerCompletion: async ({ printPromise, onSpoolerJobDetected }) => {
+          // Verify printPromise was passed immediately rather than awaited sequentially beforehand
+          assert.ok(printPromise && typeof printPromise.then === 'function');
+          if (onSpoolerJobDetected) await onSpoolerJobDetected(777);
+          await printPromise;
+          printFinishedDuringTrack = true;
+          return { outcome: 'completed', spoolerJobId: 777 };
+        },
+      },
+    });
+
+    processor.setCachedPrinters([
+      {
+        windowsPrinterName: 'Canon imageRUNNER 2870',
+        status: 'online',
+        supportsColor: false,
+        supportsDuplex: true,
+        supportedPaperSizes: ['A4'],
+      },
+    ]);
+
+    await processor.executeSingleJob({ id: 99 });
+    assert.equal(inspectCalls, 0);
+    assert.equal(printFinishedDuringTrack, true);
+    assert.equal(statuses[statuses.length - 1].status, 'completed');
+    assert.equal(statuses[statuses.length - 1].spoolerJobId, 777);
+    assert.equal(store.getJob(99), null);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

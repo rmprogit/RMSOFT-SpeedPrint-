@@ -1,8 +1,5 @@
-const { execFile } = require('child_process');
-const { promisify } = require('util');
 const logger = require('../services/logger');
-
-const execFileAsync = promisify(execFile);
+const { runPowerShell } = require('./psSession');
 
 /**
  * Maps Win32_Printer PrinterStatus & DetectedErrorState codes into Speed Print status enums.
@@ -42,6 +39,83 @@ function extractSupportedPaperSizes(paperNames = []) {
   return Array.from(found);
 }
 
+function mapRawWmiPrinterItem(item) {
+  const caps = Array.isArray(item.Capabilities) ? item.Capabilities.map(Number) : [];
+  const mapped = mapWindowsPrinterStatus({
+    printerStatus: item.PrinterStatus,
+    detectedErrorState: item.DetectedErrorState,
+    workOffline: item.WorkOffline,
+  });
+
+  // Win32_Printer.Capabilities: 2 = Color Printing, 3 = Duplex Printing
+  const supportsColor =
+    typeof item.ConfigColor === 'boolean' ? item.ConfigColor || caps.includes(2) : caps.includes(2);
+  const supportsDuplex =
+    caps.includes(3) ||
+    (item.ConfigDuplexingMode &&
+      ['OneSided', 'TwoSidedLongEdge', 'TwoSidedShortEdge'].includes(item.ConfigDuplexingMode));
+
+  const paperSizes = extractSupportedPaperSizes(item.PrinterPaperNames);
+
+  return {
+    windowsPrinterName: item.Name,
+    driverName: item.DriverName || null,
+    portName: item.PortName || null,
+    status: mapped.status,
+    statusMessage: mapped.statusMessage,
+    supportsColor: Boolean(supportsColor),
+    supportsDuplex: Boolean(supportsDuplex),
+    supportedPaperSizes: paperSizes.length > 0 ? paperSizes : ['A4'],
+    capabilities: {
+      win32Capabilities: caps,
+      paperNames: item.PrinterPaperNames || [],
+      configColor: item.ConfigColor,
+      configDuplexingMode: item.ConfigDuplexingMode,
+      configPaperSize: item.ConfigPaperSize,
+    },
+  };
+}
+
+/**
+ * Inspects a single Windows Print Spooler queue & driver capabilities via persistent PowerShell.
+ */
+async function inspectSingleWindowsPrinter(windowsPrinterName) {
+  if (process.platform !== 'win32' || !windowsPrinterName) {
+    return null;
+  }
+  const escaped = String(windowsPrinterName).replace(/'/g, "''");
+  const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+$p = Get-CimInstance -ClassName Win32_Printer -Filter "Name='${escaped}'" | Select-Object -First 1
+if ($p) {
+  $cfg = Get-PrintConfiguration -PrinterName $p.Name
+  [PSCustomObject]@{
+    Name = $p.Name
+    DriverName = $p.DriverName
+    PortName = $p.PortName
+    PrinterStatus = $p.PrinterStatus
+    DetectedErrorState = $p.DetectedErrorState
+    WorkOffline = [bool]$p.WorkOffline
+    Capabilities = @($p.Capabilities)
+    PrinterPaperNames = @($p.PrinterPaperNames)
+    ConfigColor = if ($cfg) { [bool]$cfg.Color } else { $null }
+    ConfigDuplexingMode = if ($cfg) { [string]$cfg.DuplexingMode } else { $null }
+    ConfigPaperSize = if ($cfg) { [string]$cfg.PaperSize } else { $null }
+  } | ConvertTo-Json -Depth 4 -Compress
+}
+`;
+  try {
+    const stdout = await runPowerShell(psScript, 10000);
+    const trimmed = (stdout || '').trim();
+    if (!trimmed) return null;
+    const item = JSON.parse(trimmed);
+    return mapRawWmiPrinterItem(item);
+  } catch (err) {
+    logger.warn('Failed single Windows printer inspection', { windowsPrinterName, error: err.message });
+    return null;
+  }
+}
+
 /**
  * Inspects locally installed Windows Print Spooler queues & driver capabilities via PowerShell.
  */
@@ -74,52 +148,13 @@ $results | ConvertTo-Json -Depth 4 -Compress
 `;
 
   try {
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      { timeout: 15000 }
-    );
+    const stdout = await runPowerShell(psScript, 15000);
     const trimmed = (stdout || '').trim();
     if (!trimmed) return [];
     const parsed = JSON.parse(trimmed);
     const list = Array.isArray(parsed) ? parsed : [parsed];
 
-    return list.map((item) => {
-      const caps = Array.isArray(item.Capabilities) ? item.Capabilities.map(Number) : [];
-      const mapped = mapWindowsPrinterStatus({
-        printerStatus: item.PrinterStatus,
-        detectedErrorState: item.DetectedErrorState,
-        workOffline: item.WorkOffline,
-      });
-
-      // Win32_Printer.Capabilities: 2 = Color Printing, 3 = Duplex Printing
-      const supportsColor =
-        typeof item.ConfigColor === 'boolean' ? item.ConfigColor || caps.includes(2) : caps.includes(2);
-      const supportsDuplex =
-        caps.includes(3) ||
-        (item.ConfigDuplexingMode &&
-          ['OneSided', 'TwoSidedLongEdge', 'TwoSidedShortEdge'].includes(item.ConfigDuplexingMode));
-
-      const paperSizes = extractSupportedPaperSizes(item.PrinterPaperNames);
-
-      return {
-        windowsPrinterName: item.Name,
-        driverName: item.DriverName || null,
-        portName: item.PortName || null,
-        status: mapped.status,
-        statusMessage: mapped.statusMessage,
-        supportsColor: Boolean(supportsColor),
-        supportsDuplex: Boolean(supportsDuplex),
-        supportedPaperSizes: paperSizes.length > 0 ? paperSizes : ['A4'],
-        capabilities: {
-          win32Capabilities: caps,
-          paperNames: item.PrinterPaperNames || [],
-          configColor: item.ConfigColor,
-          configDuplexingMode: item.ConfigDuplexingMode,
-          configPaperSize: item.ConfigPaperSize,
-        },
-      };
-    });
+    return list.map(mapRawWmiPrinterItem);
   } catch (err) {
     logger.error('Failed to inspect Windows printers via PowerShell', { error: err.message });
     return [];
@@ -128,6 +163,7 @@ $results | ConvertTo-Json -Depth 4 -Compress
 
 module.exports = {
   inspectLocalWindowsPrinters,
+  inspectSingleWindowsPrinter,
   mapWindowsPrinterStatus,
   extractSupportedPaperSizes,
 };

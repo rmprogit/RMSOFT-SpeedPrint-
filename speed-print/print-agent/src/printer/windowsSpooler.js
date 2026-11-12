@@ -1,8 +1,5 @@
-const { execFile } = require('child_process');
-const { promisify } = require('util');
 const { mapWindowsPrinterStatus } = require('./capabilityInspector');
-
-const execFileAsync = promisify(execFile);
+const { runPowerShell } = require('./psSession');
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -10,7 +7,7 @@ function sleep(ms) {
 
 async function getSpoolerJobs(windowsPrinterName) {
   if (process.platform !== 'win32') return [];
-  const escaped = windowsPrinterName.replace(/'/g, "''");
+  const escaped = String(windowsPrinterName || '').replace(/'/g, "''");
   const ps = `
 $ErrorActionPreference = 'SilentlyContinue'
 $jobs = Get-PrintJob -PrinterName '${escaped}'
@@ -18,11 +15,7 @@ if ($jobs) {
   $jobs | Select-Object Id, DocumentName, UserName, JobStatus, TotalPages, PagesPrinted, Size, SubmittedTime | ConvertTo-Json -Compress
 }
 `;
-  const { stdout } = await execFileAsync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-Command', ps],
-    { timeout: 10000 }
-  );
+  const stdout = await runPowerShell(ps, 10000);
   const trimmed = (stdout || '').trim();
   if (!trimmed) return [];
   const parsed = JSON.parse(trimmed);
@@ -56,13 +49,13 @@ async function controlWindowsPrinter({ windowsPrinterName, action, spoolerJobId,
   } else {
     throw new Error(`Unsupported spooler action: ${action}`);
   }
-  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 15000 });
+  await runPowerShell(ps, 15000);
   return { ok: true, action, windowsPrinterName };
 }
 
 async function getSinglePrinterHealth(windowsPrinterName) {
   if (process.platform !== 'win32') return { status: 'unknown', statusMessage: 'Non-Windows host' };
-  const escaped = windowsPrinterName.replace(/'/g, "''");
+  const escaped = String(windowsPrinterName || '').replace(/'/g, "''");
   const ps = `
 $ErrorActionPreference = 'SilentlyContinue'
 $p = Get-CimInstance -ClassName Win32_Printer -Filter "Name='${escaped}'"
@@ -74,11 +67,7 @@ if ($p) {
   } | ConvertTo-Json -Compress
 }
 `;
-  const { stdout } = await execFileAsync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-Command', ps],
-    { timeout: 10000 }
-  );
+  const stdout = await runPowerShell(ps, 10000);
   const trimmed = (stdout || '').trim();
   if (!trimmed) return { status: 'offline', statusMessage: 'Printer removed from spooler' };
   const data = JSON.parse(trimmed);
@@ -89,17 +78,77 @@ if ($p) {
   });
 }
 
+async function getSpoolerSnapshot(windowsPrinterName) {
+  if (process.platform !== 'win32') {
+    return { jobs: [], health: { status: 'unknown', statusMessage: 'Non-Windows host' } };
+  }
+  const escaped = String(windowsPrinterName || '').replace(/'/g, "''");
+  const ps = `
+$ErrorActionPreference = 'SilentlyContinue'
+$jobs = @(Get-PrintJob -PrinterName '${escaped}' | Select-Object Id, DocumentName, UserName, JobStatus, TotalPages, PagesPrinted, Size, SubmittedTime)
+$p = Get-CimInstance -ClassName Win32_Printer -Filter "Name='${escaped}'" | Select-Object -First 1
+$healthObj = if ($p) {
+  [PSCustomObject]@{
+    PrinterStatus = $p.PrinterStatus
+    DetectedErrorState = $p.DetectedErrorState
+    WorkOffline = [bool]$p.WorkOffline
+  }
+} else { $null }
+[PSCustomObject]@{
+  jobs = $jobs
+  health = $healthObj
+} | ConvertTo-Json -Depth 4 -Compress
+`;
+  const stdout = await runPowerShell(ps, 10000);
+  const trimmed = (stdout || '').trim();
+  if (!trimmed) {
+    return { jobs: [], health: { status: 'offline', statusMessage: 'Printer removed from spooler' } };
+  }
+  const parsed = JSON.parse(trimmed);
+  const jobs = Array.isArray(parsed.jobs) ? parsed.jobs : parsed.jobs ? [parsed.jobs] : [];
+  const health = parsed.health
+    ? mapWindowsPrinterStatus({
+      printerStatus: parsed.health.PrinterStatus,
+      detectedErrorState: parsed.health.DetectedErrorState,
+      workOffline: parsed.health.WorkOffline,
+    })
+    : { status: 'offline', statusMessage: 'Printer removed from spooler' };
+  return { jobs, health };
+}
+
 async function trackSpoolerCompletion({
   windowsPrinterName,
   preExistingJobIds,
   timeoutMs = 120000,
   onSpoolerJobDetected,
+  printPromise = null,
 }) {
   const startTime = Date.now();
   let trackedJobId = null;
+  let printDone = !printPromise;
+  let printErr = null;
+  let printFinishedAt = printPromise ? null : startTime;
 
-  const detectDeadline = startTime + Math.min(15000, timeoutMs);
-  while (Date.now() < detectDeadline) {
+  if (printPromise) {
+    Promise.resolve(printPromise).then(
+      () => {
+        printDone = true;
+        printFinishedAt = Date.now();
+      },
+      (err) => {
+        printDone = true;
+        printErr = err;
+        printFinishedAt = Date.now();
+      }
+    );
+  }
+
+  const postPrintGraceMs = Math.min(4000, timeoutMs);
+  while (Date.now() - startTime < timeoutMs) {
+    if (printErr && !trackedJobId) {
+      throw printErr;
+    }
+
     const jobs = await getSpoolerJobs(windowsPrinterName);
     const created = jobs.find((j) => !preExistingJobIds.has(j.Id));
     if (created) {
@@ -107,10 +156,15 @@ async function trackSpoolerCompletion({
       if (onSpoolerJobDetected) await onSpoolerJobDetected(trackedJobId, created);
       break;
     }
-    await sleep(600);
+
+    if (printDone && printFinishedAt !== null && Date.now() - printFinishedAt >= postPrintGraceMs) {
+      break;
+    }
+    await sleep(200);
   }
 
   if (!trackedJobId) {
+    if (printErr) throw printErr;
     const health = await getSinglePrinterHealth(windowsPrinterName);
     if (health.status !== 'online') {
       return {
@@ -130,10 +184,7 @@ async function trackSpoolerCompletion({
   }
 
   while (Date.now() - startTime < timeoutMs) {
-    const [jobs, health] = await Promise.all([
-      getSpoolerJobs(windowsPrinterName),
-      getSinglePrinterHealth(windowsPrinterName),
-    ]);
+    const { jobs, health } = await getSpoolerSnapshot(windowsPrinterName);
 
     if (['paper_out', 'jam', 'offline', 'error'].includes(health.status)) {
       return {
@@ -146,6 +197,9 @@ async function trackSpoolerCompletion({
 
     const current = jobs.find((j) => j.Id === trackedJobId);
     if (!current) {
+      if (!printDone && printPromise) {
+        await printPromise;
+      }
       return { outcome: 'completed', spoolerJobId: trackedJobId };
     }
 
@@ -159,10 +213,13 @@ async function trackSpoolerCompletion({
       };
     }
     if (/printed|complete/i.test(jobStatusText)) {
+      if (!printDone && printPromise) {
+        await printPromise;
+      }
       return { outcome: 'completed', spoolerJobId: trackedJobId };
     }
 
-    await sleep(1000);
+    await sleep(350);
   }
 
   return {
@@ -177,5 +234,6 @@ module.exports = {
   getSpoolerJobs,
   controlWindowsPrinter,
   getSinglePrinterHealth,
+  getSpoolerSnapshot,
   trackSpoolerCompletion,
 };

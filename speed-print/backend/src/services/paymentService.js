@@ -127,43 +127,59 @@ async function prepareOrderForPayment({
     }
   }
 
-  // Validate printer capabilities strictly before allowing payment
-  let selectedPrinter = null;
-  if (activeBarcode && activeBarcode.assigned_printer_id) {
-    const pRows = await db.query('SELECT * FROM printers WHERE id = ? AND is_enabled = 1 LIMIT 1', [
-      activeBarcode.assigned_printer_id,
-    ]);
-    if (pRows.length > 0) {
-      const candidate = printerService.normalizePrinterRow(pRows[0]);
-      const unhealthy = new Set(['offline', 'paper_out', 'jam', 'error', 'paused']);
-      if (
-        !unhealthy.has(candidate.status) &&
-        candidate.printer_type === finalColorMode &&
-        candidate.supported_paper_sizes.includes(finalPaperSize) &&
-        (finalSides !== 'double' || candidate.supports_duplex)
-      ) {
-        selectedPrinter = candidate;
+  // Validate printer capabilities, compute authoritative price, ensure local PDF, and check stored upload in parallel
+  async function resolvePrinterForOrder() {
+    if (activeBarcode && activeBarcode.assigned_printer_id) {
+      const pRows = await db.query('SELECT * FROM printers WHERE id = ? AND is_enabled = 1 LIMIT 1', [
+        activeBarcode.assigned_printer_id,
+      ]);
+      if (pRows.length > 0) {
+        const candidate = printerService.normalizePrinterRow(pRows[0]);
+        const unhealthy = new Set(['offline', 'paper_out', 'jam', 'error', 'paused']);
+        if (
+          !unhealthy.has(candidate.status) &&
+          candidate.printer_type === finalColorMode &&
+          candidate.supported_paper_sizes.includes(finalPaperSize) &&
+          (finalSides !== 'double' || candidate.supports_duplex)
+        ) {
+          return candidate;
+        }
       }
     }
-  }
-  if (!selectedPrinter) {
-    selectedPrinter = await printerService.selectPrinterForJob({
+    return printerService.selectPrinterForJob({
       colorMode: finalColorMode,
       paperSize: finalPaperSize,
       sides: finalSides,
     });
   }
 
-  const breakdown = await pricingService.calculatePriceFromDb({
-    totalPdfPages: Number(item.total_pages),
-    pageRangeSpec: finalPageRangeSpec,
-    colorMode: finalColorMode,
-    paperSize: finalPaperSize,
-    sides: finalSides,
-    copies: finalCopies,
-    customUnitPrice: activeBarcode?.custom_unit_price || null,
-    fixedAmount: activeBarcode?.fixed_amount || null,
-  });
+  const [selectedPrinter, breakdown, sourcePdfPath, uploadStoredRows] = await Promise.all([
+    resolvePrinterForOrder(),
+    pricingService.calculatePriceFromDb({
+      totalPdfPages: Number(item.total_pages),
+      pageRangeSpec: finalPageRangeSpec,
+      colorMode: finalColorMode,
+      paperSize: finalPaperSize,
+      sides: finalSides,
+      copies: finalCopies,
+      customUnitPrice: activeBarcode?.custom_unit_price || null,
+      fixedAmount: activeBarcode?.fixed_amount || null,
+    }),
+    item.original_pdf_path
+      ? documentStorageService.ensureLocalDocument({
+          filePath: item.original_pdf_path,
+          docKey: item.document_token ? `upload:${item.document_token}` : null,
+          kind: 'upload',
+        })
+      : Promise.resolve(null),
+    item.document_token
+      ? db
+          .query(`SELECT 1 AS ok FROM stored_documents WHERE doc_key = ? LIMIT 1`, [
+            `upload:${item.document_token}`,
+          ])
+          .catch(() => [])
+      : Promise.resolve([]),
+  ]);
 
   if (breakdown.totalPaise < 100) {
     const err = new Error('Minimum payable amount is ₹1.00');
@@ -172,13 +188,6 @@ async function prepareOrderForPayment({
     throw err;
   }
 
-  const sourcePdfPath = item.original_pdf_path
-    ? await documentStorageService.ensureLocalDocument({
-      filePath: item.original_pdf_path,
-      docKey: item.document_token ? `upload:${item.document_token}` : null,
-      kind: 'upload',
-    })
-    : null;
   if (!sourcePdfPath) {
     const err = new Error('Uploaded PDF document has expired or been purged. Please re-upload.');
     err.statusCode = 410;
@@ -192,15 +201,21 @@ async function prepareOrderForPayment({
     sourcePdfPath,
     processedPath,
     rangeInfo.pages,
-    Number(item.total_pages)
+    Number(item.total_pages),
+    item.original_checksum || null
   );
 
-  await documentStorageService.saveStoredDocument({
-    docKey: `processed:${order.order_uuid}`,
-    kind: 'processed',
-    filePath: extracted.outputPath,
-    sha256: extracted.checksum,
-  });
+  // Skip re-uploading an identical multi-MB LONGBLOB when all pages are selected and upload:<token> already exists in DB
+  // (downloadJobFile, authorizeReprint, and localSpoolerWorker all fall back to upload:<token>).
+  const hasUploadBlob = Array.isArray(uploadStoredRows) && uploadStoredRows.length > 0;
+  if (!(extracted.engine === 'copy' && hasUploadBlob)) {
+    await documentStorageService.saveStoredDocument({
+      docKey: `processed:${order.order_uuid}`,
+      kind: 'processed',
+      filePath: extracted.outputPath,
+      sha256: extracted.checksum,
+    });
+  }
 
   return {
     order,

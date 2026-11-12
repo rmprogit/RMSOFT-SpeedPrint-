@@ -13,6 +13,7 @@ class JobProcessor {
     apiClient,
     stateStore,
     inspectPrinters,
+    inspectSinglePrinter = null,
     printRunner = sumatraRunner,
     spooler = windowsSpooler,
     onCommand = null,
@@ -20,11 +21,44 @@ class JobProcessor {
     this.apiClient = apiClient;
     this.stateStore = stateStore;
     this.inspectPrinters = inspectPrinters;
+    this.inspectSinglePrinter = inspectSinglePrinter;
     this.printRunner = printRunner;
     this.spooler = spooler;
     this.onCommand = onCommand;
     this.busy = false;
     this.paused = false;
+    this.cachedPrinters = [];
+    this.cachedPrintersAt = 0;
+    this.printerCacheTtlMs = 20000;
+  }
+
+  setCachedPrinters(printers) {
+    if (Array.isArray(printers) && printers.length > 0) {
+      this.cachedPrinters = printers;
+      this.cachedPrintersAt = Date.now();
+    }
+  }
+
+  async resolvePrintersForValidation(claimedJob) {
+    const cacheFresh =
+      this.cachedPrinters.length > 0 && Date.now() - this.cachedPrintersAt <= this.printerCacheTtlMs;
+    if (cacheFresh) {
+      const quickCheck = validatePrinterAndCapabilities(claimedJob, this.cachedPrinters);
+      if (quickCheck.ok) {
+        return this.cachedPrinters;
+      }
+    }
+
+    if (this.inspectSinglePrinter && claimedJob?.windowsPrinterName) {
+      const single = await this.inspectSinglePrinter(claimedJob.windowsPrinterName);
+      if (single) {
+        return [single];
+      }
+    }
+
+    const discovered = await this.inspectPrinters();
+    this.setCachedPrinters(discovered);
+    return discovered;
   }
 
   /**
@@ -117,16 +151,33 @@ class JobProcessor {
     this.stateStore.setJobPhase(jobId, 'claimed', { jobNumber: claimedJob.jobNumber });
     const localPdfPath = path.join(config.workDir, `${claimedJob.jobNumber}.pdf`);
 
+    let statusChain = Promise.resolve();
+    const queueStatusReport = (payload) => {
+      statusChain = statusChain
+        .then(() => this.apiClient.updateJobStatus(jobId, payload))
+        .catch((statusErr) => {
+          logger.warn('Non-fatal job status update failed', {
+            jobId,
+            status: payload?.status,
+            error: statusErr.message,
+          });
+        });
+      return statusChain;
+    };
+
     try {
-      // 1. Download PDF with safe pre-spool retries
-      await this.apiClient.updateJobStatus(jobId, { status: 'downloading' });
-      await this.downloadWithRetry(jobId, localPdfPath, claimedJob.fileChecksum);
+      // 1. Download PDF concurrently with reporting 'downloading' & resolving printer capabilities
+      queueStatusReport({ status: 'downloading' });
+      const [, discoveredPrinters] = await Promise.all([
+        this.downloadWithRetry(jobId, localPdfPath, claimedJob.fileChecksum),
+        this.resolvePrintersForValidation(claimedJob),
+      ]);
       this.stateStore.setJobPhase(jobId, 'downloaded', { localPdfPath });
 
-      // 2. Inspect actual Windows printers & capabilities right before spooling
-      const discoveredPrinters = await this.inspectPrinters();
+      // 2. Validate Windows printer & driver capabilities right before spooling
       const validation = validatePrinterAndCapabilities(claimedJob, discoveredPrinters);
       if (!validation.ok) {
+        await statusChain;
         await this.apiClient.updateJobStatus(jobId, {
           status: 'failed',
           errorCode: validation.errorCode,
@@ -142,29 +193,39 @@ class JobProcessor {
       const preJobs = await this.spooler.getSpoolerJobs(targetPrinterName);
       const preIds = new Set(preJobs.map((j) => j.Id));
 
-      // 4. Mark spooling in persistent store BEFORE invoking CLI (crash safety)
+      // 4. Mark spooling in persistent local store BEFORE invoking CLI (crash safety)
       this.stateStore.setJobPhase(jobId, 'spooling', { targetPrinterName });
-      await this.apiClient.updateJobStatus(jobId, { status: 'spooling' });
+      queueStatusReport({ status: 'spooling' });
 
-      await this.printRunner.runSumatraPrint({
-        windowsPrinterName: targetPrinterName,
-        pdfPath: localPdfPath,
-        instructions: claimedJob.instructions,
-      });
-      this.stateStore.setJobPhase(jobId, 'spooled', { targetPrinterName });
+      const printPromise = Promise.resolve()
+        .then(() =>
+          this.printRunner.runSumatraPrint({
+            windowsPrinterName: targetPrinterName,
+            pdfPath: localPdfPath,
+            instructions: claimedJob.instructions,
+          })
+        )
+        .then((res) => {
+          this.stateStore.setJobPhase(jobId, 'spooled', { targetPrinterName });
+          return res;
+        });
 
-      // 5. Monitor actual Windows Print Spooler outcome
-      const outcome = await this.spooler.trackSpoolerCompletion({
+      // 5. Monitor Windows Print Spooler CONCURRENTLY with SumatraPDF execution so fast jobs aren't missed
+      const outcomePromise = this.spooler.trackSpoolerCompletion({
         windowsPrinterName: targetPrinterName,
         preExistingJobIds: preIds,
         timeoutMs: config.spoolTimeoutMs,
+        printPromise,
         onSpoolerJobDetected: async (spoolerJobId) => {
-          await this.apiClient.updateJobStatus(jobId, {
+          queueStatusReport({
             status: 'printing',
             spoolerJobId,
           });
         },
       });
+
+      const [outcome] = await Promise.all([outcomePromise, printPromise]);
+      await statusChain;
 
       if (outcome.outcome === 'completed') {
         await this.apiClient.updateJobStatus(jobId, {
@@ -188,6 +249,7 @@ class JobProcessor {
         });
       }
     } catch (err) {
+      await statusChain;
       logger.error('Print job execution failed', {
         jobId,
         jobNumber: claimedJob.jobNumber,
@@ -200,10 +262,10 @@ class JobProcessor {
           errorCode: err.code || 'AGENT_EXECUTION_ERROR',
           errorMessage: err.message,
         })
-        .catch(() => {});
+        .catch(() => { });
     } finally {
       this.stateStore.clearJob(jobId);
-      await fsp.unlink(localPdfPath).catch(() => {});
+      await fsp.unlink(localPdfPath).catch(() => { });
     }
   }
 

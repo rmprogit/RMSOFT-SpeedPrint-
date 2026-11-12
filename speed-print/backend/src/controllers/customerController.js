@@ -168,7 +168,8 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
     const defaultCopies = sourceBarcode ? Number(sourceBarcode.copies || 1) : 1;
     const assignedPrinterId = sourceBarcode?.assigned_printer_id || null;
 
-    await db.withTransaction(async (conn) => {
+    // Run MySQL order insert AND stored_documents upload in parallel (passing pre-read PDF buffer to avoid second disk read)
+    const txPromise = db.withTransaction(async (conn) => {
       await conn.execute(
         `INSERT INTO customers (kiosk_session_id) VALUES (?)
          ON DUPLICATE KEY UPDATE updated_at = CURRENT_TIMESTAMP`,
@@ -232,12 +233,15 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
       );
     });
 
-    await documentStorageService.saveStoredDocument({
+    const blobPromise = documentStorageService.saveStoredDocument({
       docKey: `upload:${documentToken}`,
       kind: 'upload',
       filePath: storedPdfPath,
+      contentBuffer: pdfMeta._buffer || null,
       sha256: pdfMeta.checksum,
     });
+
+    await Promise.all([txPromise, blobPromise]);
     persisted = true;
 
     return res.status(201).json({

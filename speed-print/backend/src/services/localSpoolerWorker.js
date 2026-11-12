@@ -3,6 +3,7 @@ const db = require('../config/database');
 const logger = require('../config/logger');
 const localPrinterService = require('./localPrinterService');
 const queueService = require('./queueService');
+const documentStorageService = require('./documentStorageService');
 const agentSocket = require('../ws/agentSocket');
 const { logPrintEvent } = require('./auditService');
 
@@ -72,12 +73,12 @@ async function finalizeLocalJobStatus(job, status, extra = {}) {
       status === 'printing' || status === 'spooling'
         ? 'printing'
         : status === 'completed'
-        ? 'completed'
-        : status === 'failed'
-        ? 'failed'
-        : status === 'uncertain'
-        ? 'uncertain'
-        : 'claimed';
+          ? 'completed'
+          : status === 'failed'
+            ? 'failed'
+            : status === 'uncertain'
+              ? 'uncertain'
+              : 'claimed';
 
     const orderStatus = queueStatus === 'claimed' ? 'printing' : queueStatus;
     await conn.execute('UPDATE print_queue SET status = ? WHERE id = ?', [queueStatus, job.queue_id]);
@@ -141,7 +142,25 @@ async function processLocalQueueTick() {
         typeof job.instructions_json === 'string' ? JSON.parse(job.instructions_json) : job.instructions_json;
 
       try {
-        if (!job.file_path || !fs.existsSync(job.file_path)) {
+        let localFilePath = job.file_path;
+        if (!localFilePath || !fs.existsSync(localFilePath)) {
+          const orderRows = await db.query(
+            `SELECT o.order_uuid, i.document_token
+             FROM print_orders o
+             LEFT JOIN print_order_items i ON i.order_id = o.id
+             WHERE o.id = ?
+             ORDER BY i.id ASC LIMIT 1`,
+            [job.order_id]
+          );
+          const meta = orderRows[0] || {};
+          localFilePath = await documentStorageService.ensureLocalDocument({
+            filePath: job.file_path,
+            docKey: meta.order_uuid ? `processed:${meta.order_uuid}` : null,
+            fallbackDocKey: meta.document_token ? `upload:${meta.document_token}` : null,
+            kind: 'processed',
+          });
+        }
+        if (!localFilePath || !fs.existsSync(localFilePath)) {
           await finalizeLocalJobStatus(job, 'failed', {
             errorCode: 'FILE_MISSING',
             errorMessage: 'Processed PDF file missing on server',
@@ -153,22 +172,24 @@ async function processLocalQueueTick() {
         const preIds = new Set(preJobs.map((p) => p.Id));
 
         await finalizeLocalJobStatus(job, 'spooling');
-        await localPrinterService.runLocalSumatraPrint({
+        const printPromise = localPrinterService.runLocalSumatraPrint({
           windowsPrinterName: job.windows_printer_name,
-          pdfPath: job.file_path,
+          pdfPath: localFilePath,
           instructions,
           configuredSumatraPath: settings.sumatraPdfPath,
         });
 
-        const outcome = await localPrinterService.trackSpoolerCompletion({
+        const outcomePromise = localPrinterService.trackSpoolerCompletion({
           windowsPrinterName: job.windows_printer_name,
           preExistingJobIds: preIds,
           timeoutMs: settings.spoolTimeoutMs,
+          printPromise,
           onSpoolerJobDetected: async (spoolerJobId) => {
             await finalizeLocalJobStatus(job, 'printing', { spoolerJobId });
           },
         });
 
+        const [outcome] = await Promise.all([outcomePromise, printPromise]);
         await finalizeLocalJobStatus(job, outcome.outcome, outcome);
       } catch (err) {
         logger.error('Local spooler job failed', { jobId: job.id, error: err.message });
@@ -188,9 +209,9 @@ async function processLocalQueueTick() {
 function startLocalSpoolerWorker() {
   if (pollTimer || process.env.NODE_ENV === 'test') return;
   queueService.queueEvents.on('job:available', () => {
-    setTimeout(() => processLocalQueueTick(), 250);
+    setTimeout(() => processLocalQueueTick(), 15);
   });
-  pollTimer = setInterval(processLocalQueueTick, 5000);
+  pollTimer = setInterval(processLocalQueueTick, 1500);
   pollTimer.unref();
 }
 

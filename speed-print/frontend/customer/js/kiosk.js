@@ -37,6 +37,10 @@ const state = {
   idleSecondsLeft: 90,
   idleTimer: null,
   razorpayLoaded: false,
+  priceReqSeq: 0,
+  isPaymentBusy: false,
+  isUploading: false,
+  isRenderingPreview: false,
 };
 
 const els = {
@@ -50,11 +54,15 @@ const els = {
   docFilename: document.getElementById('docFilename'),
   docMetaSummary: document.getElementById('docMetaSummary'),
   pdfPreviewCanvas: document.getElementById('pdfPreviewCanvas'),
+  previewLoading: document.getElementById('kioskPreviewLoading'),
+  btnPrevPage: document.getElementById('btnPrevPage'),
+  btnNextPage: document.getElementById('btnNextPage'),
   previewPageNum: document.getElementById('previewPageNum'),
   previewTotalPages: document.getElementById('previewTotalPages'),
   copiesInput: document.getElementById('copiesInput'),
   pageRangeInput: document.getElementById('pageRangeInput'),
   pageRangeHint: document.getElementById('pageRangeHint'),
+  priceCalcStatus: document.getElementById('priceCalcStatus'),
   priceBreakdownContainer: document.getElementById('priceBreakdownContainer'),
   printerWarningBox: document.getElementById('printerWarningBox'),
   btnProceedToPay: document.getElementById('btnProceedToPay'),
@@ -63,6 +71,28 @@ const els = {
   idleCountdownBadge: document.getElementById('idleCountdownBadge'),
   idleCountdownSec: document.getElementById('idleCountdownSec'),
 };
+
+function setBtnLoading(btn, isLoading, loadingText = 'Please wait...') {
+  if (!btn) return;
+  if (isLoading) {
+    if (!btn.dataset.origHtml) {
+      btn.dataset.origHtml = btn.innerHTML;
+    }
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+    btn.innerHTML = `<span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span><span>${escapeHtml(loadingText)}</span>`;
+  } else {
+    if (btn.dataset.origHtml) {
+      btn.innerHTML = btn.dataset.origHtml;
+      delete btn.dataset.origHtml;
+    }
+    btn.removeAttribute('aria-busy');
+  }
+}
+
+function clearAllPayBtnLoading() {
+  [els.btnProceedToPay, els.btnProceedCash, els.btnProceedUpi].forEach((b) => setBtnLoading(b, false));
+}
 
 function showAlert(message, type = 'danger') {
   els.globalAlert.textContent = message;
@@ -117,6 +147,9 @@ async function initSession() {
   document.getElementById('maxSizeLabel').textContent = state.settings.max_pdf_size_mb || 50;
 
   renderRatePreviewTable();
+  if (state.paymentCapabilities?.razorpayConfigured) {
+    loadRazorpayScript().catch(() => { });
+  }
   new window.QRCode(document.getElementById('kioskEntryQr'), {
     text: window.location.origin,
     width: 150,
@@ -152,7 +185,7 @@ function escapeHtml(str) {
 
 async function handleFileSelected(file) {
   hideAlert();
-  if (!file) return;
+  if (!file || state.isUploading) return;
   if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
     showAlert('Only PDF files (.pdf) are accepted.');
     return;
@@ -163,6 +196,8 @@ async function handleFileSelected(file) {
     return;
   }
 
+  state.isUploading = true;
+  els.dropzone.classList.add('is-uploading');
   els.uploadSpinner.classList.remove('d-none');
   try {
     const fd = new FormData();
@@ -200,18 +235,45 @@ async function handleFileSelected(file) {
     syncOptionButtons();
     setActiveStep(2);
     if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
-    await Promise.all([loadPdfPreview(uploaded.previewUrl), refreshPrice()]);
+    await Promise.all([loadPdfPreview(uploaded.previewUrl, file), refreshPrice()]);
   } catch (err) {
     showAlert(err.message);
   } finally {
+    state.isUploading = false;
+    els.dropzone.classList.remove('is-uploading');
     els.uploadSpinner.classList.add('d-none');
   }
 }
 
-async function loadPdfPreview(previewUrl) {
-  const loadingTask = pdfjsLib.getDocument({ url: previewUrl, withCredentials: true });
-  state.pdfDocProxy = await loadingTask.promise;
-  await renderPreviewPage(1);
+function setPreviewLoading(isLoading) {
+  state.isRenderingPreview = isLoading;
+  if (els.previewLoading) {
+    els.previewLoading.classList.toggle('d-none', !isLoading);
+  }
+  const total = state.pdfDocProxy?.numPages || state.totalPages || 1;
+  if (els.btnPrevPage) els.btnPrevPage.disabled = isLoading || state.currentPreviewPage <= 1;
+  if (els.btnNextPage) els.btnNextPage.disabled = isLoading || state.currentPreviewPage >= total;
+}
+
+async function loadPdfPreview(previewUrl, localFile = null) {
+  setPreviewLoading(true);
+  try {
+    let source = { url: previewUrl, withCredentials: true };
+    if (localFile && typeof localFile.arrayBuffer === 'function') {
+      try {
+        const buf = await localFile.arrayBuffer();
+        source = { data: new Uint8Array(buf) };
+      } catch {
+        // Fall back to remote preview URL if local File buffer cannot be read
+      }
+    }
+    const loadingTask = pdfjsLib.getDocument(source);
+    state.pdfDocProxy = await loadingTask.promise;
+    await renderPreviewPage(1);
+  } catch (err) {
+    setPreviewLoading(false);
+    showAlert(`Unable to load PDF preview: ${err.message}`, 'warning');
+  }
 }
 
 async function renderPreviewPage(pageNum) {
@@ -219,14 +281,19 @@ async function renderPreviewPage(pageNum) {
   const clamped = Math.max(1, Math.min(pageNum, state.pdfDocProxy.numPages));
   state.currentPreviewPage = clamped;
   els.previewPageNum.textContent = String(clamped);
+  setPreviewLoading(true);
 
-  const page = await state.pdfDocProxy.getPage(clamped);
-  const viewport = page.getViewport({ scale: 1.25 });
-  const canvas = els.pdfPreviewCanvas;
-  const ctx = canvas.getContext('2d');
-  canvas.width = viewport.width;
-  canvas.height = viewport.height;
-  await page.render({ canvasContext: ctx, viewport }).promise;
+  try {
+    const page = await state.pdfDocProxy.getPage(clamped);
+    const viewport = page.getViewport({ scale: 1.25 });
+    const canvas = els.pdfPreviewCanvas;
+    const ctx = canvas.getContext('2d');
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    await page.render({ canvasContext: ctx, viewport }).promise;
+  } finally {
+    setPreviewLoading(false);
+  }
 }
 
 function syncOptionButtons() {
@@ -237,8 +304,15 @@ function syncOptionButtons() {
   });
 }
 
+function setPriceCalcStatus(isCalculating) {
+  if (!els.priceCalcStatus) return;
+  els.priceCalcStatus.classList.toggle('d-none', !isCalculating);
+  els.priceCalcStatus.classList.toggle('d-flex', isCalculating);
+}
+
 async function refreshPrice() {
   if (!state.orderUuid) return;
+  const reqSeq = ++state.priceReqSeq;
   hideAlert();
   if (state.cashPollTimer || state.upiPollTimer) {
     stopKioskCashPolling();
@@ -250,6 +324,11 @@ async function refreshPrice() {
   const rangeSpec = state.config.isCustomRange
     ? els.pageRangeInput.value.trim() || 'all'
     : 'all';
+
+  setPriceCalcStatus(true);
+  if (!state.isPaymentBusy) {
+    updateKioskPayButtons(false);
+  }
 
   try {
     const data = await apiFetch('/api/print/calculate-price', {
@@ -264,11 +343,17 @@ async function refreshPrice() {
         copies: state.config.copies,
       }),
     });
+    if (reqSeq !== state.priceReqSeq) return;
     state.latestCalculation = data;
     renderPriceBreakdown(data);
   } catch (err) {
+    if (reqSeq !== state.priceReqSeq) return;
     els.priceBreakdownContainer.innerHTML = `<div class="text-danger fw-semibold">${escapeHtml(err.message)}</div>`;
-    updateKioskPayButtons(false);
+    if (!state.isPaymentBusy) updateKioskPayButtons(false);
+  } finally {
+    if (reqSeq === state.priceReqSeq) {
+      setPriceCalcStatus(false);
+    }
   }
 }
 
@@ -361,29 +446,41 @@ function loadRazorpayScript() {
     state.razorpayLoaded = true;
     return Promise.resolve();
   }
-  return new Promise((resolve, reject) => {
+  if (state.razorpayLoadPromise) {
+    return state.razorpayLoadPromise;
+  }
+  state.razorpayLoadPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
     s.src = 'https://checkout.razorpay.com/v1/checkout.js';
     s.onload = () => {
       state.razorpayLoaded = true;
       resolve();
     };
-    s.onerror = () => reject(new Error('Failed to load Razorpay Checkout script. Check internet connectivity.'));
+    s.onerror = () => {
+      state.razorpayLoadPromise = null;
+      reject(new Error('Failed to load Razorpay Checkout script. Check internet connectivity.'));
+    };
     document.body.appendChild(s);
   });
+  return state.razorpayLoadPromise;
 }
 
 async function startPaymentFlow() {
-  if (!state.orderUuid) return;
+  if (!state.orderUuid || state.isPaymentBusy) return;
+  state.isPaymentBusy = true;
   hideAlert();
   stopKioskCashPolling();
   stopKioskUpiPolling();
   document.getElementById('kioskCashBox').classList.add('d-none');
   document.getElementById('kioskUpiBox').classList.add('d-none');
   document.getElementById('kioskUpiStatusBox').classList.add('d-none');
+  clearAllPayBtnLoading();
   updateKioskPayButtons(false);
+  setBtnLoading(els.btnProceedToPay, true, 'Connecting to Razorpay...');
 
   const restorePayButtons = () => {
+    state.isPaymentBusy = false;
+    clearAllPayBtnLoading();
     updateKioskPayButtons(Boolean(state.latestCalculation?.printerCompatibility?.available ?? true));
   };
 
@@ -405,6 +502,7 @@ async function startPaymentFlow() {
     });
 
     setActiveStep(3);
+    setBtnLoading(els.btnProceedToPay, true, 'Opening Checkout...');
     await loadRazorpayScript();
 
     const rzp = new window.Razorpay({
@@ -432,6 +530,8 @@ async function startPaymentFlow() {
         },
       },
       handler: async (response) => {
+        setBtnLoading(els.btnProceedToPay, true, 'Verifying Payment & Starting Print...');
+        showAlert('Payment received! Verifying and sending your PDF to the printer...', 'info');
         try {
           await apiFetch('/api/payment/verify', {
             method: 'POST',
@@ -442,6 +542,7 @@ async function startPaymentFlow() {
               razorpay_signature: response.razorpay_signature,
             }),
           });
+          hideAlert();
           await showCompletedOrder(state.orderUuid);
         } catch (verifyErr) {
           showAlert(`Payment verification notice: ${verifyErr.message}`, 'warning');
@@ -467,6 +568,7 @@ async function startPaymentFlow() {
       restorePayButtons();
     });
 
+    setBtnLoading(els.btnProceedToPay, true, 'Waiting for Razorpay Payment...');
     rzp.open();
   } catch (err) {
     showAlert(err.message);
@@ -491,13 +593,16 @@ function cancelKioskCashSelection() {
 }
 
 async function startKioskCashPayment() {
-  if (!state.orderUuid) return;
+  if (!state.orderUuid || state.isPaymentBusy) return;
+  state.isPaymentBusy = true;
   hideAlert();
   stopKioskCashPolling();
   stopKioskUpiPolling();
   document.getElementById('kioskUpiBox').classList.add('d-none');
   document.getElementById('kioskUpiStatusBox').classList.add('d-none');
+  clearAllPayBtnLoading();
   updateKioskPayButtons(false);
+  setBtnLoading(els.btnProceedCash, true, 'Generating Cash Token...');
 
   try {
     const rangeSpec = state.config.isCustomRange ? els.pageRangeInput.value.trim() || 'all' : 'all';
@@ -523,8 +628,8 @@ async function startKioskCashPayment() {
     document.getElementById('kioskCashCode').textContent = res.cashCode || 'CASH';
     document.getElementById('kioskCashAmount').textContent = `\u20B9${res.amount}`;
     const statusBox = document.getElementById('kioskCashStatusBox');
-    statusBox.className = 'alert alert-info mb-2 py-2 small';
-    statusBox.textContent = `Show Cash Token "${res.cashCode}" at the counter and pay \u20B9${res.amount}. Your print & receipt will start automatically once staff confirms.`;
+    statusBox.className = 'alert alert-info mb-2 py-2 small d-flex align-items-center';
+    statusBox.innerHTML = `<span class="spinner-border spinner-border-sm me-2 flex-shrink-0" role="status" aria-hidden="true"></span><span>Show Cash Token "<strong>${escapeHtml(res.cashCode)}</strong>" at the counter and pay &#8377;${escapeHtml(res.amount)}. Waiting for counter confirmation...</span>`;
     const kioskCashBox = document.getElementById('kioskCashBox');
     kioskCashBox.classList.remove('d-none');
     kioskCashBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -539,11 +644,13 @@ async function startKioskCashPayment() {
       } catch {
         // retry on next tick
       }
-    }, 2500);
+    }, 1200);
   } catch (err) {
     showAlert(err.message);
     setActiveStep(2);
   } finally {
+    state.isPaymentBusy = false;
+    clearAllPayBtnLoading();
     updateKioskPayButtons(Boolean(state.latestCalculation?.printerCompatibility?.available ?? true));
   }
 }
@@ -556,12 +663,15 @@ function stopKioskUpiPolling() {
 }
 
 async function startKioskUpiPayment() {
-  if (!state.orderUuid) return;
+  if (!state.orderUuid || state.isPaymentBusy) return;
+  state.isPaymentBusy = true;
   hideAlert();
   stopKioskCashPolling();
   stopKioskUpiPolling();
   document.getElementById('kioskCashBox').classList.add('d-none');
+  clearAllPayBtnLoading();
   updateKioskPayButtons(false);
+  setBtnLoading(els.btnProceedUpi, true, 'Generating UPI QR...');
   try {
     const rangeSpec = state.config.isCustomRange ? els.pageRangeInput.value.trim() || 'all' : 'all';
     const res = await apiFetch('/api/payment/create-upi-order', {
@@ -594,8 +704,8 @@ async function startKioskUpiPayment() {
       width: 165,
     });
     const statusBox = document.getElementById('kioskUpiStatusBox');
-    statusBox.textContent =
-      'Pay exact amount via UPI QR, enter UTR below & Notify Counter. Auto-print begins right after confirmation.';
+    statusBox.className = 'alert alert-info mt-3 mb-0 py-2 small d-flex align-items-center';
+    statusBox.innerHTML = `<span class="spinner-border spinner-border-sm me-2 flex-shrink-0" role="status" aria-hidden="true"></span><span>Pay exact amount via UPI QR, enter UTR below &amp; Notify Counter. Auto-print begins right after confirmation.</span>`;
     statusBox.classList.remove('d-none');
 
     state.upiPollTimer = setInterval(async () => {
@@ -608,11 +718,13 @@ async function startKioskUpiPayment() {
       } catch {
         // retry on next tick
       }
-    }, 2500);
+    }, 1200);
   } catch (err) {
     showAlert(err.message);
     setActiveStep(2);
   } finally {
+    state.isPaymentBusy = false;
+    clearAllPayBtnLoading();
     updateKioskPayButtons(Boolean(state.latestCalculation?.printerCompatibility?.available ?? true));
   }
 }
@@ -622,7 +734,7 @@ async function submitKioskUpiUtr(e) {
   if (!state.upiOrder) return;
   const utr = document.getElementById('kioskUpiUtrInput').value.trim();
   const btn = document.getElementById('btnKioskSubmitUtr');
-  btn.disabled = true;
+  setBtnLoading(btn, true, 'Notifying...');
   try {
     await apiFetch('/api/payment/upi-utr', {
       method: 'POST',
@@ -634,17 +746,20 @@ async function submitKioskUpiUtr(e) {
       }),
     });
     const statusBox = document.getElementById('kioskUpiStatusBox');
-    statusBox.className = 'alert alert-warning mt-3 mb-0 py-2 small';
-    statusBox.textContent = `UTR "${utr}" sent to counter! Auto-printing will begin as soon as staff confirms.`;
+    statusBox.className = 'alert alert-warning mt-3 mb-0 py-2 small d-flex align-items-center';
+    statusBox.innerHTML = `<span class="spinner-border spinner-border-sm me-2 flex-shrink-0" role="status" aria-hidden="true"></span><span>UTR "<strong>${escapeHtml(utr)}</strong>" sent to counter! Auto-printing will begin as soon as staff confirms.</span>`;
     statusBox.classList.remove('d-none');
   } catch (err) {
     showAlert(err.message);
   } finally {
+    setBtnLoading(btn, false);
     btn.disabled = false;
   }
 }
 
 async function showCompletedOrder(orderIdentifier) {
+  state.isPaymentBusy = false;
+  clearAllPayBtnLoading();
   stopKioskCashPolling();
   stopKioskUpiPolling();
   state.idleSecondsLeft = Number(state.settings.kiosk_idle_timeout_seconds || 90);
@@ -654,7 +769,7 @@ async function showCompletedOrder(orderIdentifier) {
   if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
   await pollOrderStatus();
   if (state.pollTimer) clearInterval(state.pollTimer);
-  state.pollTimer = setInterval(pollOrderStatus, 2500);
+  state.pollTimer = setInterval(pollOrderStatus, 1200);
 }
 
 async function pollOrderStatus() {
@@ -732,10 +847,18 @@ function renderPrintProgress(order) {
     .map((s, idx) => {
       const stepRank = idx + 1;
       let cls = '';
-      if (isErr && stepRank === 4) cls = 'failed';
-      else if (stepRank < rank || (jobStatus === 'completed' && stepRank === 5)) cls = 'done';
-      else if (stepRank === rank) cls = 'active';
-      return `<li class="${cls}">${escapeHtml(s.label)}</li>`;
+      let iconHtml = '<span class="text-muted flex-shrink-0">&bull;</span>';
+      if (isErr && stepRank === 4) {
+        cls = 'failed';
+        iconHtml = '<span class="fw-bold flex-shrink-0">&#10005;</span>';
+      } else if (stepRank < rank || (jobStatus === 'completed' && stepRank === 5)) {
+        cls = 'done';
+        iconHtml = '<span class="fw-bold flex-shrink-0">&#10003;</span>';
+      } else if (stepRank === rank) {
+        cls = 'active';
+        iconHtml = '<span class="spinner-border spinner-border-sm text-primary flex-shrink-0" role="status" aria-hidden="true"></span>';
+      }
+      return `<li class="${cls}">${iconHtml}<span>${escapeHtml(s.label)}</span></li>`;
     })
     .join('');
 
@@ -750,13 +873,22 @@ function renderPrintProgress(order) {
   }
 }
 
-async function resetKioskForNextCustomer() {
+async function resetKioskForNextCustomer(triggerOrEvent) {
+  const triggerBtn =
+    triggerOrEvent && triggerOrEvent.currentTarget instanceof HTMLElement
+      ? triggerOrEvent.currentTarget
+      : triggerOrEvent instanceof HTMLElement
+        ? triggerOrEvent
+        : null;
+  if (triggerBtn) setBtnLoading(triggerBtn, true, 'Clearing...');
   stopKioskCashPolling();
   stopKioskUpiPolling();
   if (state.pollTimer) {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
   }
+  state.isPaymentBusy = false;
+  clearAllPayBtnLoading();
   state.orderUuid = null;
   state.documentToken = null;
   state.totalPages = 0;
@@ -782,6 +914,11 @@ async function resetKioskForNextCustomer() {
     state.csrfToken = res.csrfToken;
   } catch {
     // Ignore
+  } finally {
+    if (triggerBtn) {
+      setBtnLoading(triggerBtn, false);
+      triggerBtn.disabled = false;
+    }
   }
   setActiveStep(1);
   resetIdleTimer();

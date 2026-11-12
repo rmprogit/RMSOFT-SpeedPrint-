@@ -40,22 +40,23 @@ async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null
     throw err;
   }
 
-  const jobs = await db.query(
-    `SELECT id, job_number, status, spooler_job_id, error_code, error_message, requires_manual_recovery,
-            claimed_at, spooled_at, completed_at, created_at
-     FROM print_jobs
-     WHERE order_id = ?
-     ORDER BY id DESC`,
-    [order.id]
-  );
-
-  const items = await db.query(
-    `SELECT original_filename, total_pages, page_range_spec, selected_page_count,
-            color_mode, paper_size, sides, copies, printable_pages, physical_sheets
-     FROM print_order_items
-     WHERE order_id = ?`,
-    [order.id]
-  );
+  const [jobs, items] = await Promise.all([
+    db.query(
+      `SELECT id, job_number, status, spooler_job_id, error_code, error_message, requires_manual_recovery,
+              claimed_at, spooled_at, completed_at, created_at
+       FROM print_jobs
+       WHERE order_id = ?
+       ORDER BY id DESC`,
+      [order.id]
+    ),
+    db.query(
+      `SELECT original_filename, total_pages, page_range_spec, selected_page_count,
+              color_mode, paper_size, sides, copies, printable_pages, physical_sheets
+       FROM print_order_items
+       WHERE order_id = ?`,
+      [order.id]
+    ),
+  ]);
 
   // Never expose internal filesystem paths or raw session hashes
   return {
@@ -89,10 +90,10 @@ async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null
     printerName: order.printer_display_name,
     barcode: order.barcode_value
       ? {
-          value: order.barcode_value,
-          format: order.barcode_format,
-          qrPayload: order.qr_payload,
-        }
+        value: order.barcode_value,
+        format: order.barcode_format,
+        qrPayload: order.qr_payload,
+      }
       : null,
     items,
     jobs,
@@ -251,15 +252,15 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
     const isProcessed = Boolean(item?.processed_pdf_path);
     const resolvedPdfPath = pdfPath
       ? await documentStorageService.ensureLocalDocument({
-          filePath: pdfPath,
-          docKey: isProcessed
-            ? `processed:${order.order_uuid}`
-            : item?.document_token
+        filePath: pdfPath,
+        docKey: isProcessed
+          ? `processed:${order.order_uuid}`
+          : item?.document_token
             ? `upload:${item.document_token}`
             : null,
-          fallbackDocKey: isProcessed && item?.document_token ? `upload:${item.document_token}` : null,
-          kind: isProcessed ? 'processed' : 'upload',
-        })
+        fallbackDocKey: isProcessed && item?.document_token ? `upload:${item.document_token}` : null,
+        kind: isProcessed ? 'processed' : 'upload',
+      })
       : null;
     if (!resolvedPdfPath || !fs.existsSync(resolvedPdfPath)) {
       const err = new Error('Reprint unavailable: PDF file has already been purged under retention policy');

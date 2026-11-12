@@ -66,40 +66,42 @@ async function calculatePrice(req, res, next) {
       }
     }
 
-    const breakdown = await pricingService.calculatePriceFromDb({
-      totalPdfPages,
-      pageRangeSpec: input.pageRangeSpec,
-      colorMode,
-      paperSize,
-      sides,
-      copies: input.copies,
-      customUnitPrice,
-      fixedAmount,
-    });
-
-    let printerCompatibility = { available: true, printer: null, message: null };
-    try {
-      const selected = await printerService.selectPrinterForJob({
+    const [breakdown, selectedPrinterResult] = await Promise.all([
+      pricingService.calculatePriceFromDb({
+        totalPdfPages,
+        pageRangeSpec: input.pageRangeSpec,
         colorMode,
         paperSize,
         sides,
-      });
-      printerCompatibility.printer = {
-        id: selected.id,
-        displayName: selected.display_name,
-        status: selected.status,
-      };
-    } catch (printerErr) {
-      printerCompatibility = {
-        available: false,
-        code: printerErr.code || 'PRINTER_UNAVAILABLE',
-        message: printerErr.message,
-      };
-    }
+        copies: input.copies,
+        customUnitPrice,
+        fixedAmount,
+      }),
+      printerService
+        .selectPrinterForJob({
+          colorMode,
+          paperSize,
+          sides,
+        })
+        .then((selected) => ({
+          available: true,
+          printer: {
+            id: selected.id,
+            displayName: selected.display_name,
+            status: selected.status,
+          },
+          message: null,
+        }))
+        .catch((printerErr) => ({
+          available: false,
+          code: printerErr.code || 'PRINTER_UNAVAILABLE',
+          message: printerErr.message,
+        })),
+    ]);
 
     return res.json({
       breakdown,
-      printerCompatibility,
+      printerCompatibility: selectedPrinterResult,
     });
   } catch (err) {
     return next(err);

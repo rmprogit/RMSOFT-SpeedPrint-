@@ -113,19 +113,106 @@ function notifyToast(msg, type = 'success') {
         : type === 'info'
           ? 'text-bg-primary'
           : 'text-bg-danger';
+  const icon =
+    type === 'success'
+      ? '✓'
+      : type === 'warning'
+        ? '⚠'
+        : type === 'info'
+          ? 'ℹ'
+          : '✕';
+  const closeCls = type === 'warning' ? 'btn-close' : 'btn-close btn-close-white';
   const toastEl = document.createElement('div');
   toastEl.className = `toast align-items-center ${bg} border-0 mb-2`;
   toastEl.setAttribute('role', 'alert');
   toastEl.innerHTML = `
-    <div class="d-flex">
-      <div class="toast-body fw-semibold">${esc(msg)}</div>
-      <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
+    <div class="d-flex align-items-center">
+      <div class="toast-body fw-semibold d-flex align-items-center gap-2">
+        <span aria-hidden="true">${icon}</span>
+        <span>${esc(msg)}</span>
+      </div>
+      <button type="button" class="${closeCls} me-2 m-auto" data-bs-dismiss="toast"></button>
     </div>
   `;
   container.appendChild(toastEl);
-  const inst = new window.bootstrap.Toast(toastEl, { delay: 4200 });
-  toastEl.addEventListener('hidden.bs.toast', () => toastEl.remove());
-  inst.show();
+  if (window.bootstrap?.Toast) {
+    const inst = new window.bootstrap.Toast(toastEl, { delay: 4200 });
+    toastEl.addEventListener('hidden.bs.toast', () => toastEl.remove());
+    inst.show();
+  } else {
+    toastEl.classList.add('show');
+    setTimeout(() => toastEl.remove(), 4200);
+  }
+}
+
+let topLoadingDepth = 0;
+function setTopLoading(active) {
+  const bar = document.getElementById('adTopProgressBar');
+  if (!bar) return;
+  if (active) {
+    topLoadingDepth += 1;
+    bar.classList.add('active');
+  } else {
+    topLoadingDepth = Math.max(0, topLoadingDepth - 1);
+    if (topLoadingDepth === 0) bar.classList.remove('active');
+  }
+}
+
+function setButtonLoading(btn, isLoading, loadingText = 'Processing...') {
+  if (!btn) return;
+  if (isLoading) {
+    if (btn.dataset.loading === '1') return;
+    if (btn._flashTimer) {
+      clearTimeout(btn._flashTimer);
+      btn._flashTimer = null;
+    }
+    btn.dataset.origHtml = btn.innerHTML;
+    btn.dataset.loading = '1';
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>${esc(loadingText)}`;
+  } else {
+    if (btn.dataset.origHtml !== undefined) {
+      btn.innerHTML = btn.dataset.origHtml;
+      delete btn.dataset.origHtml;
+    }
+    delete btn.dataset.loading;
+    btn.disabled = false;
+  }
+}
+
+async function withButtonLoading(btn, loadingText, fn) {
+  if (btn && btn.dataset.loading === '1') return;
+  setButtonLoading(btn, true, loadingText);
+  setTopLoading(true);
+  try {
+    return await fn();
+  } finally {
+    setTopLoading(false);
+    setButtonLoading(btn, false);
+  }
+}
+
+function flashButtonSuccess(btn, doneText = 'Saved ✓', durationMs = 1800) {
+  if (!btn || !btn.isConnected) return;
+  if (btn._flashTimer) clearTimeout(btn._flashTimer);
+  const origHtml = btn.dataset.flashOrigHtml || btn.innerHTML;
+  btn.dataset.flashOrigHtml = origHtml;
+  btn.innerHTML = esc(doneText);
+  btn._flashTimer = setTimeout(() => {
+    if (btn.isConnected && btn.dataset.loading !== '1') {
+      btn.innerHTML = btn.dataset.flashOrigHtml || origHtml;
+    }
+    delete btn.dataset.flashOrigHtml;
+    btn._flashTimer = null;
+  }, durationMs);
+}
+
+function getSubmitBtn(form) {
+  return form?.querySelector('button[type="submit"], input[type="submit"]') || null;
+}
+
+function loadingBlockHtml(text = 'Loading...') {
+  return `<div class="ad-inline-loading py-3 justify-content-center w-100"><span class="spinner-border spinner-border-sm text-primary" role="status" aria-hidden="true"></span><span>${esc(text)}</span></div>`;
 }
 
 function askConfirm({ title = 'Confirm Action', message, confirmLabel = 'Confirm', confirmClass = 'btn-danger' }) {
@@ -258,6 +345,7 @@ async function checkAuthAndBoot() {
     state.user = user;
     document.getElementById('sidebarUserName').textContent = user.fullName;
     document.getElementById('sidebarUserRole').textContent = user.role.replace('_', ' ');
+    document.getElementById('adminBootLoader')?.classList.add('d-none');
     document.getElementById('dashboardView').classList.remove('d-none');
     applyRbacVisibility();
     initPageQueryFilters();
@@ -335,22 +423,22 @@ async function loadActivePage({ silent = false } = {}) {
 
   const refreshBtn = document.getElementById('btnRefreshTab');
   if (refreshBtn && !silent) {
-    refreshBtn.disabled = true;
-    refreshBtn.textContent = 'Loading...';
+    setButtonLoading(refreshBtn, true, 'Refreshing...');
+    setTopLoading(true);
   }
 
   try {
     if (state.activePage === 'overview') {
-      await loadOverview();
+      await loadOverview({ silent });
     } else {
       if (!silent) refreshShellAlerts();
-      if (state.activePage === 'orders') await loadOrders();
+      if (state.activePage === 'orders') await loadOrders({ silent });
       else if (state.activePage === 'printers') await loadPrintersAndAgents();
-      else if (state.activePage === 'print-setup') await loadPrintDiagnostics();
+      else if (state.activePage === 'print-setup') await loadPrintDiagnostics({ silent });
       else if (state.activePage === 'barcodes') await loadBarcodesPage();
       else if (state.activePage === 'pricing') await loadPricingPage();
       else if (state.activePage === 'gateway') await loadGatewayPage();
-      else if (state.activePage === 'payments') await loadPayments();
+      else if (state.activePage === 'payments') await loadPayments({ silent });
       else if (state.activePage === 'reports') await loadReports();
       else if (state.activePage === 'settings') await loadSettingsPage();
       else if (state.activePage === 'staff') await loadStaffPage();
@@ -362,8 +450,8 @@ async function loadActivePage({ silent = false } = {}) {
     if (!silent) notifyToast(err.message, 'danger');
   } finally {
     if (refreshBtn && !silent) {
-      refreshBtn.disabled = false;
-      refreshBtn.textContent = 'Refresh';
+      setTopLoading(false);
+      setButtonLoading(refreshBtn, false);
     }
   }
 }
@@ -437,7 +525,11 @@ function renderAttentionBanners(alerts = {}) {
 // PAGE: OVERVIEW
 // ============================================================================
 
-async function loadOverview() {
+async function loadOverview({ silent = false } = {}) {
+  const kpiEl = document.getElementById('kpiGrid');
+  if (!silent && kpiEl && !kpiEl.children.length) {
+    kpiEl.innerHTML = `<div class="col-12">${loadingBlockHtml('Loading dashboard overview...')}</div>`;
+  }
   const data = await api('/api/admin/dashboard');
   const s = data.stats;
   renderAttentionBanners(data.alerts || {});
@@ -551,8 +643,12 @@ async function loadOverview() {
 // PAGE: ORDERS & BARCODE LOOKUP
 // ============================================================================
 
-async function loadOrders() {
+async function loadOrders({ silent = false } = {}) {
   syncOrderQuickChips();
+  const tbody = document.getElementById('ordersTableBody');
+  if (!silent && tbody) {
+    tbody.innerHTML = `<tr><td colspan="8" class="text-center py-4">${loadingBlockHtml('Loading orders...')}</td></tr>`;
+  }
   const qs = new URLSearchParams({
     page: String(state.ordersPage),
     limit: '15',
@@ -593,6 +689,14 @@ async function loadOrders() {
 }
 
 async function openOrderInspector(orderRef, isBarcodeScan = false) {
+  const modal = getModal('orderModal');
+  const body = document.getElementById('orderModalBody');
+  const modalEl = document.getElementById('orderModal');
+  const wasOpen = modalEl?.classList.contains('show');
+  if (!isBarcodeScan && body && modal) {
+    body.innerHTML = loadingBlockHtml('Loading order details...');
+    if (!wasOpen) modal.show();
+  }
   try {
     const endpoint = isBarcodeScan
       ? `/api/admin/orders/barcode/${encodeURIComponent(orderRef)}`
@@ -608,7 +712,6 @@ async function openOrderInspector(orderRef, isBarcodeScan = false) {
     }
 
     const o = data.order;
-    const body = document.getElementById('orderModalBody');
     const barcodeVal = o.barcode_value || o.order_number;
     const latestJob = data.jobs?.[0];
 
@@ -693,6 +796,7 @@ async function openOrderInspector(orderRef, isBarcodeScan = false) {
       window.JsBarcode('#modalBarcodeSvg', barcodeVal, { format: 'CODE128', height: 50 });
     }
   } catch (err) {
+    if (!isBarcodeScan && !wasOpen) modal?.hide();
     notifyToast(err.message, 'danger');
   }
 }
@@ -701,7 +805,11 @@ async function openOrderInspector(orderRef, isBarcodeScan = false) {
 // PAGES: PRINTERS & PRINT SETUP DIAGNOSTICS
 // ============================================================================
 
-async function loadPrintDiagnostics() {
+async function loadPrintDiagnostics({ silent = false } = {}) {
+  const gridEl = document.getElementById('printDiagGrid');
+  if (!silent && gridEl && !gridEl.children.length) {
+    gridEl.innerHTML = `<div class="col-12">${loadingBlockHtml('Checking print system readiness...')}</div>`;
+  }
   const data = await api('/api/admin/printers/diagnostics');
   const d = data.diagnostics;
   const s = d.settings || {};
@@ -752,7 +860,6 @@ async function loadPrintDiagnostics() {
     },
   ];
 
-  const gridEl = document.getElementById('printDiagGrid');
   if (gridEl) {
     gridEl.innerHTML = chips
       .map(
@@ -772,11 +879,14 @@ async function loadPrintDiagnostics() {
 }
 
 async function runPrinterDiscovery() {
+  const btn = document.getElementById('btnDiscoverPrinters');
   const wrap = document.getElementById('discoveryPanelWrap');
   const area = document.getElementById('discoveryResultArea');
   if (!area) return;
   wrap?.classList.remove('d-none');
-  area.innerHTML = '<div class="text-primary fw-semibold py-2">Scanning Windows printers &amp; connected agents...</div>';
+  area.innerHTML = loadingBlockHtml('Scanning Windows printers & connected agents...');
+  setButtonLoading(btn, true, 'Scanning...');
+  setTopLoading(true);
   try {
     const data = await api('/api/admin/printers/discover', { method: 'POST' });
     state.discoveredByKey.clear();
@@ -810,8 +920,13 @@ async function runPrinterDiscovery() {
     }
 
     area.innerHTML = sections.join('') || '<div class="text-muted">No printers detected.</div>';
+    notifyToast('Printer scan completed.', 'info');
   } catch (err) {
     area.innerHTML = `<div class="alert alert-danger py-2 mb-0">${esc(err.message)}</div>`;
+    notifyToast(err.message, 'danger');
+  } finally {
+    setTopLoading(false);
+    setButtonLoading(btn, false);
   }
 }
 
@@ -1229,7 +1344,7 @@ async function loadPricingPage() {
 async function runPriceSimulation() {
   const box = document.getElementById('simResultBox');
   if (!box) return;
-  box.textContent = 'Calculating...';
+  box.innerHTML = loadingBlockHtml('Calculating...');
   try {
     const data = await api('/api/print/calculate-price', {
       method: 'POST',
@@ -1297,6 +1412,10 @@ async function loadGatewayPage() {
 // ============================================================================
 
 async function loadSettingsPage() {
+  const formEl = document.getElementById('settingsForm');
+  if (formEl && !formEl.children.length) {
+    formEl.innerHTML = `<div class="col-12">${loadingBlockHtml('Loading shop & GST settings...')}</div>`;
+  }
   const pData = await api('/api/admin/pricing');
   const settingsMap = new Map((pData.settings || []).map((s) => [s.setting_key, s]));
   const shopRow = settingsMap.get('shop_name');
@@ -1387,7 +1506,11 @@ async function loadSettingsPage() {
 // PAGE: PAYMENTS, COUNTER UPI APPROVALS & WEBHOOKS
 // ============================================================================
 
-async function loadPayments() {
+async function loadPayments({ silent = false } = {}) {
+  const payTbody = document.getElementById('paymentsTableBody');
+  if (!silent && payTbody && !payTbody.children.length) {
+    payTbody.innerHTML = `<tr><td colspan="6" class="text-center py-4">${loadingBlockHtml('Loading payments...')}</td></tr>`;
+  }
   const data = await api('/api/admin/payments');
   state.paymentsList = data.payments || [];
 
@@ -1588,6 +1711,10 @@ function renderPaymentsTable() {
 // ============================================================================
 
 async function loadReports() {
+  const summaryEl = document.getElementById('reportSummaryContent');
+  if (summaryEl) {
+    summaryEl.innerHTML = `<div class="col-12">${loadingBlockHtml('Generating sales report...')}</div>`;
+  }
   const from = document.getElementById('repFromDate')?.value || '2020-01-01';
   const to = document.getElementById('repToDate')?.value || '2099-12-31';
   const data = await api(`/api/admin/reports?fromDate=${encodeURIComponent(from)}&toDate=${encodeURIComponent(to)}`);
@@ -1731,9 +1858,13 @@ async function loadAuditPage() {
     btn.classList.toggle('active', btn.dataset.audit === state.auditType);
   });
 
+  const tableEl = document.getElementById('auditTable');
+  if (tableEl) {
+    tableEl.innerHTML = `<tbody><tr><td class="text-center py-4">${loadingBlockHtml('Loading audit records...')}</td></tr></tbody>`;
+  }
+
   const data = await api(`/api/admin/audit-logs?type=${encodeURIComponent(state.auditType)}`);
   const rows = data.logs || [];
-  const tableEl = document.getElementById('auditTable');
   if (!tableEl) return;
   if (rows.length === 0) {
     tableEl.innerHTML = '<tbody><tr><td class="text-muted text-center py-4">No log records found for this category.</td></tr></tbody>';
@@ -1813,13 +1944,15 @@ onEl('btnRefreshTab', 'click', () => loadActivePage());
 
 onEl('btnQuickScan', 'click', () => {
   const code = document.getElementById('quickBarcodeInput').value.trim();
-  if (code) openOrderInspector(code, true);
+  const btn = document.getElementById('btnQuickScan');
+  if (code) withButtonLoading(btn, 'Finding...', () => openOrderInspector(code, true)).catch(() => { });
 });
 onEl('quickBarcodeInput', 'keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
     const code = e.target.value.trim();
-    if (code) openOrderInspector(code, true);
+    const btn = document.getElementById('btnQuickScan');
+    if (code) withButtonLoading(btn, 'Finding...', () => openOrderInspector(code, true)).catch(() => { });
   }
 });
 
@@ -1834,25 +1967,29 @@ document.querySelectorAll('.order-quick-chip').forEach((chip) => {
     document.getElementById('filterOrderStatus').value =
       mode === 'queued' || mode === 'completed' || mode === 'uncertain' ? mode : '';
     state.ordersPage = 1;
-    loadOrders();
+    setTopLoading(true);
+    loadOrders().catch((err) => notifyToast(err.message, 'danger')).finally(() => setTopLoading(false));
   });
 });
 onEl('filterSearch', 'keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
     state.ordersPage = 1;
-    loadOrders();
+    const btn = document.getElementById('btnApplyOrderFilters');
+    withButtonLoading(btn, 'Searching...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
   }
 });
 ['filterPaymentStatus', 'filterOrderStatus', 'filterColorMode', 'filterFromDate'].forEach((id) => {
   onEl(id, 'change', () => {
     state.ordersPage = 1;
-    loadOrders();
+    setTopLoading(true);
+    loadOrders().catch((err) => notifyToast(err.message, 'danger')).finally(() => setTopLoading(false));
   });
 });
 onEl('btnApplyOrderFilters', 'click', () => {
   state.ordersPage = 1;
-  loadOrders();
+  const btn = document.getElementById('btnApplyOrderFilters');
+  withButtonLoading(btn, 'Applying...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
 });
 onEl('btnClearOrderFilters', 'click', () => {
   document.getElementById('filterSearch').value = '';
@@ -1861,19 +1998,32 @@ onEl('btnClearOrderFilters', 'click', () => {
   document.getElementById('filterColorMode').value = '';
   document.getElementById('filterFromDate').value = '';
   state.ordersPage = 1;
-  loadOrders();
+  const btn = document.getElementById('btnClearOrderFilters');
+  withButtonLoading(btn, 'Resetting...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
 });
 onEl('btnOrdersPrev', 'click', () => {
   state.ordersPage = Math.max(1, state.ordersPage - 1);
-  loadOrders();
+  const btn = document.getElementById('btnOrdersPrev');
+  withButtonLoading(btn, 'Loading...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
 });
 onEl('btnOrdersNext', 'click', () => {
   state.ordersPage += 1;
-  loadOrders();
+  const btn = document.getElementById('btnOrdersNext');
+  withButtonLoading(btn, 'Loading...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
 });
 
 // Print Setup page events
-onEl('btnRefreshDiagnostics', 'click', loadPrintDiagnostics);
+onEl('btnRefreshDiagnostics', 'click', async () => {
+  const btn = document.getElementById('btnRefreshDiagnostics');
+  const gridEl = document.getElementById('printDiagGrid');
+  if (gridEl) gridEl.innerHTML = `<div class="col-12">${loadingBlockHtml('Re-checking printer & spooler health...')}</div>`;
+  try {
+    await withButtonLoading(btn, 'Checking...', () => loadPrintDiagnostics({ silent: true }));
+    notifyToast('System readiness check updated.', 'info');
+  } catch (err) {
+    notifyToast(err.message, 'danger');
+  }
+});
 document.querySelectorAll('.ps-mode-card[data-pmode]').forEach((card) => {
   card.addEventListener('click', () => {
     const mode = card.dataset.pmode;
@@ -1887,22 +2037,26 @@ document.querySelectorAll('.ps-mode-card[data-pmode]').forEach((card) => {
 });
 onEl('printSetupForm', 'submit', async (e) => {
   e.preventDefault();
+  const submitBtn = getSubmitBtn(e.currentTarget);
   try {
-    await api('/api/admin/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        print_execution_mode: document.getElementById('psExecutionMode').value,
-        sumatra_pdf_path: document.getElementById('psSumatraPath').value.trim(),
-        default_print_scaling: document.getElementById('psDefaultScaling').value,
-        spool_timeout_seconds: String(Math.max(15, Number(document.getElementById('psSpoolTimeout').value || 120))),
-        default_print_orientation: document.getElementById('psDefaultOrientation').value,
-        default_duplex_binding: document.getElementById('psDefaultDuplexBinding').value,
-        direct_spooler_enabled: String(document.getElementById('psDirectSpooler').checked),
-      }),
+    await withButtonLoading(submitBtn, 'Saving Setup...', async () => {
+      await api('/api/admin/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          print_execution_mode: document.getElementById('psExecutionMode').value,
+          sumatra_pdf_path: document.getElementById('psSumatraPath').value.trim(),
+          default_print_scaling: document.getElementById('psDefaultScaling').value,
+          spool_timeout_seconds: String(Math.max(15, Number(document.getElementById('psSpoolTimeout').value || 120))),
+          default_print_orientation: document.getElementById('psDefaultOrientation').value,
+          default_duplex_binding: document.getElementById('psDefaultDuplexBinding').value,
+          direct_spooler_enabled: String(document.getElementById('psDirectSpooler').checked),
+        }),
+      });
+      await loadPrintDiagnostics({ silent: true });
     });
+    flashButtonSuccess(submitBtn, 'Saved ✓');
     notifyToast('Print setup saved.', 'success');
-    loadPrintDiagnostics();
   } catch (err) {
     notifyToast(err.message, 'danger');
   }
@@ -1921,6 +2075,7 @@ onEl('pType', 'change', (e) => {
 
 onEl('printerForm', 'submit', async (e) => {
   e.preventDefault();
+  const submitBtn = getSubmitBtn(e.currentTarget);
   const id = document.getElementById('pId').value;
   const paperSizes = Array.from(document.querySelectorAll('.p-paper-chk:checked')).map((c) => c.value);
   if (paperSizes.length === 0) {
@@ -1950,14 +2105,16 @@ onEl('printerForm', 'submit', async (e) => {
     },
   };
   try {
-    await api(id ? `/api/admin/printers/${id}` : '/api/admin/printers', {
-      method: id ? 'PUT' : 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    await withButtonLoading(submitBtn, 'Saving Printer...', async () => {
+      await api(id ? `/api/admin/printers/${id}` : '/api/admin/printers', {
+        method: id ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      await loadPrintersAndAgents();
     });
     getModal('printerModal')?.hide();
     notifyToast('Printer setup saved.', 'success');
-    loadPrintersAndAgents();
   } catch (err) {
     notifyToast(err.message, 'danger');
   }
@@ -1965,18 +2122,21 @@ onEl('printerForm', 'submit', async (e) => {
 
 onEl('testPrintForm', 'submit', async (e) => {
   e.preventDefault();
+  const submitBtn = getSubmitBtn(e.currentTarget);
   try {
-    const res = await api('/api/admin/printers/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        printerId: Number(document.getElementById('tpPrinterId').value),
-        paperSize: document.getElementById('tpPaperSize').value,
-        colorMode: document.getElementById('tpColorMode').value,
-        sides: document.getElementById('tpSides').value,
-        scaling: document.getElementById('tpScaling').value,
-      }),
-    });
+    const res = await withButtonLoading(submitBtn, 'Sending Test Print...', () =>
+      api('/api/admin/printers/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          printerId: Number(document.getElementById('tpPrinterId').value),
+          paperSize: document.getElementById('tpPaperSize').value,
+          colorMode: document.getElementById('tpColorMode').value,
+          sides: document.getElementById('tpSides').value,
+          scaling: document.getElementById('tpScaling').value,
+        }),
+      })
+    );
     getModal('testPrintModal')?.hide();
     notifyToast(res.message, 'success');
   } catch (err) {
@@ -2036,15 +2196,18 @@ onEl('btnOpenRegisterAgent', 'click', () => {
 
 onEl('agentForm', 'submit', async (e) => {
   e.preventDefault();
+  const submitBtn = getSubmitBtn(e.currentTarget);
   try {
-    const res = await api('/api/admin/agents', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        agentCode: document.getElementById('aCode').value.trim(),
-        agentName: document.getElementById('aName').value.trim(),
-      }),
-    });
+    const res = await withButtonLoading(submitBtn, 'Generating Token...', () =>
+      api('/api/admin/agents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentCode: document.getElementById('aCode').value.trim(),
+          agentName: document.getElementById('aName').value.trim(),
+        }),
+      })
+    );
     getModal('agentModal')?.hide();
     state.lastCreatedAgentCreds = {
       backendUrl: window.location.origin,
@@ -2070,6 +2233,7 @@ AGENT_TOKEN=${esc(res.agentToken)}</pre>
     banner.classList.remove('d-none');
     const det = document.getElementById('agentsPanelDetails');
     if (det) det.open = true;
+    notifyToast(`Print Agent ${res.agentCode} registered!`, 'success');
     loadPrintersAndAgents();
   } catch (err) {
     notifyToast(err.message, 'danger');
@@ -2131,28 +2295,30 @@ onEl('barcodeCreateForm', 'submit', async (e) => {
   }
 
   const btn = document.getElementById('btnGenerateBarcode');
-  btn.disabled = true;
   try {
-    const res = await api('/api/admin/barcodes', { method: 'POST', body: fd });
+    const res = await withButtonLoading(btn, 'Generating Barcode...', async () => {
+      const created = await api('/api/admin/barcodes', { method: 'POST', body: fd });
+      const bList = await api('/api/admin/barcodes');
+      renderBarcodesTable(bList.barcodes || []);
+      return created;
+    });
     notifyToast(`Barcode ${res.barcode.barcode_code} created!`, 'success');
     document.getElementById('barcodeCreateForm').reset();
     document.getElementById('bcAutoPrint').checked = true;
     document.getElementById('bcTypeInput').value = mode;
-    const bList = await api('/api/admin/barcodes');
-    renderBarcodesTable(bList.barcodes || []);
     openStickerModal(res.barcode);
   } catch (err) {
     notifyToast(err.message, 'danger');
-  } finally {
-    btn.disabled = false;
   }
 });
 
 onEl('btnPrintSticker', 'click', () => window.print());
 onEl('btnCopyScanUrl', 'click', async () => {
   if (!state.currentStickerScanUrl) return;
+  const btn = document.getElementById('btnCopyScanUrl');
   try {
     await navigator.clipboard.writeText(state.currentStickerScanUrl);
+    flashButtonSuccess(btn, 'Copied ✓');
     notifyToast('Scan URL copied to clipboard.', 'success');
   } catch {
     notifyToast(state.currentStickerScanUrl, 'info');
@@ -2167,30 +2333,34 @@ onEl('btnOpenAddPricing', 'click', () => {
 
 onEl('pricingAddForm', 'submit', async (e) => {
   e.preventDefault();
+  const submitBtn = getSubmitBtn(e.currentTarget);
   try {
-    await api('/api/admin/pricing', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        paperSize: document.getElementById('npPaper').value,
-        colorMode: document.getElementById('npMode').value,
-        sides: document.getElementById('npSides').value,
-        pricingUnit: document.getElementById('npUnit').value,
-        unitPrice: document.getElementById('npPrice').value.trim(),
-        minOrderAmount: document.getElementById('npMin').value.trim(),
-        discountPercent: document.getElementById('npDisc').value.trim(),
-        isActive: true,
-      }),
+    await withButtonLoading(submitBtn, 'Creating...', async () => {
+      await api('/api/admin/pricing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          paperSize: document.getElementById('npPaper').value,
+          colorMode: document.getElementById('npMode').value,
+          sides: document.getElementById('npSides').value,
+          pricingUnit: document.getElementById('npUnit').value,
+          unitPrice: document.getElementById('npPrice').value.trim(),
+          minOrderAmount: document.getElementById('npMin').value.trim(),
+          discountPercent: document.getElementById('npDisc').value.trim(),
+          isActive: true,
+        }),
+      });
+      await loadPricingPage();
     });
     getModal('pricingAddModal')?.hide();
     notifyToast('New pricing rule created.', 'success');
-    loadPricingPage();
   } catch (err) {
     notifyToast(err.message, 'danger');
   }
 });
 
 onEl('btnSaveAllPricing', 'click', async () => {
+  const btn = document.getElementById('btnSaveAllPricing');
   const rules = Array.from(document.querySelectorAll('#pricingTableBody tr[data-rule-id]')).map((row) => ({
     id: Number(row.dataset.ruleId),
     pricingUnit: row.querySelector('.pr-unit').value,
@@ -2200,19 +2370,25 @@ onEl('btnSaveAllPricing', 'click', async () => {
     isActive: row.querySelector('.pr-active').checked,
   }));
   try {
-    await api('/api/admin/pricing/bulk', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rules }),
+    await withButtonLoading(btn, 'Saving All...', async () => {
+      await api('/api/admin/pricing/bulk', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rules }),
+      });
+      await loadPricingPage();
     });
+    flashButtonSuccess(btn, 'All Saved ✓');
     notifyToast(`Saved all ${rules.length} pricing rules.`, 'success');
-    loadPricingPage();
   } catch (err) {
     notifyToast(err.message, 'danger');
   }
 });
 
-onEl('btnRunPriceSim', 'click', runPriceSimulation);
+onEl('btnRunPriceSim', 'click', () => {
+  const btn = document.getElementById('btnRunPriceSim');
+  withButtonLoading(btn, 'Calculating...', () => runPriceSimulation()).catch(() => { });
+});
 
 const pricingBodyEl = document.getElementById('pricingTableBody');
 if (pricingBodyEl) {
@@ -2230,32 +2406,39 @@ if (pricingBodyEl) {
 // Gateway page events
 onEl('paymentGatewayForm', 'submit', async (e) => {
   e.preventDefault();
+  const submitBtn = getSubmitBtn(e.currentTarget);
   try {
-    const payload = {
-      keyId: document.getElementById('gwKeyId').value.trim(),
-      keySecret: document.getElementById('gwKeySecret').value.trim(),
-      webhookSecret: document.getElementById('gwWebhookSecret').value.trim(),
-      cashCounterEnabled: Boolean(document.getElementById('gwCashEnabled')?.checked),
-      upiFallbackEnabled: document.getElementById('gwUpiEnabled').checked,
-      upiVpa: document.getElementById('gwUpiVpa').value.trim(),
-      upiMerchantName: document.getElementById('gwUpiMerchant').value.trim() || 'RMSoftSpeed',
-    };
-    await api('/api/admin/settings/payment', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    await withButtonLoading(submitBtn, 'Saving Settings...', async () => {
+      const payload = {
+        keyId: document.getElementById('gwKeyId').value.trim(),
+        keySecret: document.getElementById('gwKeySecret').value.trim(),
+        webhookSecret: document.getElementById('gwWebhookSecret').value.trim(),
+        cashCounterEnabled: Boolean(document.getElementById('gwCashEnabled')?.checked),
+        upiFallbackEnabled: document.getElementById('gwUpiEnabled').checked,
+        upiVpa: document.getElementById('gwUpiVpa').value.trim(),
+        upiMerchantName: document.getElementById('gwUpiMerchant').value.trim() || 'RMSoftSpeed',
+      };
+      await api('/api/admin/settings/payment', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      await loadGatewayPage();
+      refreshShellAlerts();
     });
+    flashButtonSuccess(submitBtn, 'Saved ✓');
     notifyToast('Payment Gateway configuration encrypted & saved.', 'success');
-    loadGatewayPage();
-    refreshShellAlerts();
   } catch (err) {
     notifyToast(err.message, 'danger');
   }
 });
 
 onEl('btnTestGateway', 'click', async () => {
+  const btn = document.getElementById('btnTestGateway');
   try {
-    const res = await api('/api/admin/settings/payment/test', { method: 'POST' });
+    const res = await withButtonLoading(btn, 'Testing...', () =>
+      api('/api/admin/settings/payment/test', { method: 'POST' })
+    );
     notifyToast(res.message, 'success');
   } catch (err) {
     notifyToast(err.message, 'danger');
@@ -2263,9 +2446,11 @@ onEl('btnTestGateway', 'click', async () => {
 });
 
 onEl('btnCopyWebhookUrl', 'click', async () => {
+  const btn = document.getElementById('btnCopyWebhookUrl');
   const val = document.getElementById('gwWebhookUrl').value;
   try {
     await navigator.clipboard.writeText(val);
+    flashButtonSuccess(btn, 'Copied ✓');
     notifyToast('Webhook URL copied.', 'success');
   } catch {
     notifyToast(val, 'info');
@@ -2275,18 +2460,21 @@ onEl('btnCopyWebhookUrl', 'click', async () => {
 // Settings page events
 onEl('settingsForm', 'submit', async (e) => {
   e.preventDefault();
+  const submitBtn = getSubmitBtn(e.currentTarget);
   const body = {};
   document.querySelectorAll('#settingsForm .setting-input').forEach((inp) => {
     body[inp.dataset.key] = inp.dataset.type === 'boolean' ? String(inp.checked) : inp.value;
   });
   try {
-    await api('/api/admin/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+    await withButtonLoading(submitBtn, 'Saving Settings...', async () => {
+      await api('/api/admin/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      await loadSettingsPage();
     });
     notifyToast('Shop, GST & Retention settings saved.', 'success');
-    loadSettingsPage();
   } catch (err) {
     notifyToast(err.message, 'danger');
   }
@@ -2313,7 +2501,8 @@ onEl('btnRunReport', 'click', () => {
     x.classList.remove('btn-primary', 'active');
     x.classList.add('btn-outline-secondary');
   });
-  loadReports();
+  const btn = document.getElementById('btnRunReport');
+  withButtonLoading(btn, 'Loading...', () => loadReports()).catch((err) => notifyToast(err.message, 'danger'));
 });
 document.querySelectorAll('.rep-preset-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -2331,41 +2520,53 @@ document.querySelectorAll('.rep-preset-btn').forEach((btn) => {
     else if (p === '30d') from = new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10);
     document.getElementById('repFromDate').value = p === 'all' ? '' : from;
     document.getElementById('repToDate').value = p === 'all' ? '' : today;
-    loadReports();
+    setTopLoading(true);
+    loadReports().catch((err) => notifyToast(err.message, 'danger')).finally(() => setTopLoading(false));
   });
 });
 
-async function downloadReport(format) {
+async function downloadReport(format, btn) {
   const from = document.getElementById('repFromDate')?.value || '2020-01-01';
   const to = document.getElementById('repToDate')?.value || '2099-12-31';
-  const resp = await fetch(`/api/admin/reports/export?format=${format}&fromDate=${from}&toDate=${to}`, {
-    headers: { Authorization: `Bearer ${state.token}` },
-  });
-  if (!resp.ok) return notifyToast('Report export failed', 'danger');
-  const blob = await resp.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `speed-print-report.${format}`;
-  a.click();
-  URL.revokeObjectURL(url);
+  try {
+    await withButtonLoading(btn, format === 'xlsx' ? 'Exporting Excel...' : 'Exporting PDF...', async () => {
+      const resp = await fetch(`/api/admin/reports/export?format=${format}&fromDate=${from}&toDate=${to}`, {
+        headers: { Authorization: `Bearer ${state.token}` },
+      });
+      if (!resp.ok) throw new Error('Report export failed');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `speed-print-report.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+    notifyToast(`${format.toUpperCase()} report downloaded.`, 'success');
+  } catch (err) {
+    notifyToast(err.message || 'Report export failed', 'danger');
+  }
 }
-onEl('btnExportExcel', 'click', () => downloadReport('xlsx'));
-onEl('btnExportPdf', 'click', () => downloadReport('pdf'));
+onEl('btnExportExcel', 'click', (e) => downloadReport('xlsx', e.currentTarget));
+onEl('btnExportPdf', 'click', (e) => downloadReport('pdf', e.currentTarget));
 
 // Staff page events
 onEl('changePasswordForm', 'submit', async (e) => {
   e.preventDefault();
+  const submitBtn = getSubmitBtn(e.currentTarget);
   try {
-    await api('/api/auth/change-password', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        currentPassword: document.getElementById('cpCurrent').value,
-        newPassword: document.getElementById('cpNew').value,
-      }),
-    });
+    await withButtonLoading(submitBtn, 'Updating...', () =>
+      api('/api/auth/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: document.getElementById('cpCurrent').value,
+          newPassword: document.getElementById('cpNew').value,
+        }),
+      })
+    );
     document.getElementById('changePasswordForm').reset();
+    flashButtonSuccess(submitBtn, 'Updated ✓');
     notifyToast('Your password has been updated.', 'success');
   } catch (err) {
     notifyToast(err.message, 'danger');
@@ -2386,37 +2587,39 @@ onEl('btnOpenAddUser', 'click', () => {
 
 onEl('userForm', 'submit', async (e) => {
   e.preventDefault();
+  const submitBtn = getSubmitBtn(e.currentTarget);
   const id = document.getElementById('uId').value;
   try {
-    if (id) {
-      await api(`/api/admin/users/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fullName: document.getElementById('uFullName').value.trim(),
-          role: document.getElementById('uRole').value,
-          isActive: document.getElementById('uIsActive').checked,
-          unlock: document.getElementById('uUnlock').checked,
-          newPassword: document.getElementById('uPassword').value || '',
-        }),
-      });
-      notifyToast('Staff account updated.', 'success');
-    } else {
-      await api('/api/admin/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fullName: document.getElementById('uFullName').value.trim(),
-          email: document.getElementById('uEmail').value.trim(),
-          role: document.getElementById('uRole').value,
-          password: document.getElementById('uPassword').value,
-          isActive: document.getElementById('uIsActive').checked,
-        }),
-      });
-      notifyToast('New staff account created.', 'success');
-    }
+    await withButtonLoading(submitBtn, id ? 'Updating...' : 'Creating...', async () => {
+      if (id) {
+        await api(`/api/admin/users/${id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fullName: document.getElementById('uFullName').value.trim(),
+            role: document.getElementById('uRole').value,
+            isActive: document.getElementById('uIsActive').checked,
+            unlock: document.getElementById('uUnlock').checked,
+            newPassword: document.getElementById('uPassword').value || '',
+          }),
+        });
+      } else {
+        await api('/api/admin/users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fullName: document.getElementById('uFullName').value.trim(),
+            email: document.getElementById('uEmail').value.trim(),
+            role: document.getElementById('uRole').value,
+            password: document.getElementById('uPassword').value,
+            isActive: document.getElementById('uIsActive').checked,
+          }),
+        });
+      }
+      await loadStaffPage();
+    });
+    notifyToast(id ? 'Staff account updated.' : 'New staff account created.', 'success');
     getModal('userModal')?.hide();
-    loadStaffPage();
   } catch (err) {
     notifyToast(err.message, 'danger');
   }
@@ -2428,7 +2631,8 @@ document.querySelectorAll('.audit-sub-btn').forEach((b) => {
     document.querySelectorAll('.audit-sub-btn').forEach((x) => x.classList.remove('active'));
     b.classList.add('active');
     state.auditType = b.dataset.audit;
-    loadAuditPage();
+    setTopLoading(true);
+    loadAuditPage().catch((err) => notifyToast(err.message, 'danger')).finally(() => setTopLoading(false));
   });
 });
 
@@ -2463,6 +2667,7 @@ document.body.addEventListener('click', async (e) => {
     if (txt) {
       try {
         await navigator.clipboard.writeText(txt);
+        flashButtonSuccess(copyAgentBtn, 'Copied ✓');
         notifyToast('Agent .env configuration copied to clipboard.', 'success');
       } catch {
         notifyToast('Select and copy the .env block manually.', 'info');
@@ -2474,24 +2679,32 @@ document.body.addEventListener('click', async (e) => {
   const orderLink = e.target.closest('.open-order-link');
   if (orderLink) {
     e.preventDefault();
-    openOrderInspector(orderLink.dataset.ref, false);
+    if (orderLink.classList.contains('btn')) {
+      withButtonLoading(orderLink, 'Opening...', () => openOrderInspector(orderLink.dataset.ref, false)).catch(() => { });
+    } else {
+      setTopLoading(true);
+      openOrderInspector(orderLink.dataset.ref, false).finally(() => setTopLoading(false));
+    }
     return;
   }
 
   const invBtn = e.target.closest('.download-invoice-btn');
   if (invBtn) {
     try {
-      const resp = await fetch(`/api/orders/${encodeURIComponent(invBtn.dataset.order)}/invoice`, {
-        headers: { Authorization: `Bearer ${state.token}` },
+      await withButtonLoading(invBtn, 'Downloading...', async () => {
+        const resp = await fetch(`/api/orders/${encodeURIComponent(invBtn.dataset.order)}/invoice`, {
+          headers: { Authorization: `Bearer ${state.token}` },
+        });
+        if (!resp.ok) throw new Error('Invoice download failed');
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `RMSoftSpeed-Invoice-${invBtn.dataset.order}.pdf`;
+        a.click();
+        URL.revokeObjectURL(url);
       });
-      if (!resp.ok) throw new Error('Invoice download failed');
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `RMSoftSpeed-Invoice-${invBtn.dataset.order}.pdf`;
-      a.click();
-      URL.revokeObjectURL(url);
+      notifyToast('Invoice PDF downloaded.', 'success');
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2502,13 +2715,15 @@ document.body.addEventListener('click', async (e) => {
   if (reprintBtn) {
     const reason = document.getElementById('reprintReasonInput').value.trim();
     try {
-      await api(`/api/admin/orders/${encodeURIComponent(reprintBtn.dataset.order)}/reprint`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason }),
+      await withButtonLoading(reprintBtn, 'Queueing...', async () => {
+        await api(`/api/admin/orders/${encodeURIComponent(reprintBtn.dataset.order)}/reprint`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason }),
+        });
+        await openOrderInspector(reprintBtn.dataset.order, false);
       });
       notifyToast('Authorized reprint queued.', 'success');
-      openOrderInspector(reprintBtn.dataset.order, false);
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2518,16 +2733,21 @@ document.body.addEventListener('click', async (e) => {
   const recBtn = e.target.closest('.recover-job-btn');
   if (recBtn) {
     const note = document.getElementById('recoverNoteInput')?.value?.trim() || 'Operator recovery via Admin UI';
+    const siblingBtns = Array.from(document.querySelectorAll('.recover-job-btn')).filter((b) => b !== recBtn);
+    siblingBtns.forEach((b) => { b.disabled = true; });
     try {
-      await api(`/api/admin/jobs/${recBtn.dataset.job}/recover`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: recBtn.dataset.action, note }),
+      await withButtonLoading(recBtn, 'Applying...', async () => {
+        await api(`/api/admin/jobs/${recBtn.dataset.job}/recover`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: recBtn.dataset.action, note }),
+        });
+        getModal('orderModal')?.hide();
+        await loadActivePage();
       });
       notifyToast('Job recovery applied.', 'success');
-      getModal('orderModal')?.hide();
-      loadActivePage();
     } catch (err) {
+      siblingBtns.forEach((b) => { b.disabled = false; });
       notifyToast(err.message, 'danger');
     }
     return;
@@ -2561,19 +2781,22 @@ document.body.addEventListener('click', async (e) => {
     const cid = Number(syncBtn.dataset.cid);
     if (!dp || !cid) return;
     try {
-      await api(`/api/admin/printers/${cid}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          driverName: dp.driverName || null,
-          portName: dp.portName || null,
-          supportsColor: Boolean(dp.supportsColor),
-          supportsDuplex: Boolean(dp.supportsDuplex),
-          supportedPaperSizes: (dp.supportedPaperSizes || ['A4']).filter((s) => ['A4', 'A3', 'Letter'].includes(s)),
-        }),
+      await withButtonLoading(syncBtn, 'Syncing...', async () => {
+        await api(`/api/admin/printers/${cid}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            driverName: dp.driverName || null,
+            portName: dp.portName || null,
+            supportsColor: Boolean(dp.supportsColor),
+            supportsDuplex: Boolean(dp.supportsDuplex),
+            supportedPaperSizes: (dp.supportedPaperSizes || ['A4']).filter((s) => ['A4', 'A3', 'Letter'].includes(s)),
+          }),
+        });
+        await loadPrintersAndAgents();
       });
+      flashButtonSuccess(syncBtn, 'Synced ✓');
       notifyToast(`Synced driver & capabilities for ${dp.windowsPrinterName}.`, 'success');
-      loadPrintersAndAgents();
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2595,7 +2818,7 @@ document.body.addEventListener('click', async (e) => {
 
   const spoolRef = e.target.closest('.spooler-refresh-btn');
   if (spoolRef) {
-    openSpoolerModal(Number(spoolRef.dataset.id));
+    withButtonLoading(spoolRef, 'Refreshing...', () => openSpoolerModal(Number(spoolRef.dataset.id))).catch(() => { });
     return;
   }
 
@@ -2611,14 +2834,16 @@ document.body.addEventListener('click', async (e) => {
       if (!ok) return;
     }
     try {
-      await api(`/api/admin/printers/${spoolCtrl.dataset.id}/spooler/action`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: act }),
+      await withButtonLoading(spoolCtrl, 'Running...', async () => {
+        await api(`/api/admin/printers/${spoolCtrl.dataset.id}/spooler/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: act }),
+        });
+        await openSpoolerModal(Number(spoolCtrl.dataset.id));
+        await loadPrintersAndAgents();
       });
       notifyToast(`Spooler command "${act}" executed.`, 'success');
-      openSpoolerModal(Number(spoolCtrl.dataset.id));
-      loadPrintersAndAgents();
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2630,24 +2855,26 @@ document.body.addEventListener('click', async (e) => {
     const p = state.printersById.get(Number(spoolDef.dataset.id));
     if (!p) return;
     try {
-      await api(`/api/admin/printers/${p.id}/spooler/action`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'set_defaults',
-          defaults: {
-            color: p.printer_type === 'color',
-            duplexingMode: p.supports_duplex
-              ? p.capabilities_json?.printProfile?.duplexBinding === 'duplexshort'
-                ? 'TwoSidedShortEdge'
-                : 'TwoSidedLongEdge'
-              : 'OneSided',
-            paperSize: p.supported_paper_sizes[0] || 'A4',
-          },
-        }),
+      await withButtonLoading(spoolDef, 'Syncing...', async () => {
+        await api(`/api/admin/printers/${p.id}/spooler/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'set_defaults',
+            defaults: {
+              color: p.printer_type === 'color',
+              duplexingMode: p.supports_duplex
+                ? p.capabilities_json?.printProfile?.duplexBinding === 'duplexshort'
+                  ? 'TwoSidedShortEdge'
+                  : 'TwoSidedLongEdge'
+                : 'OneSided',
+              paperSize: p.supported_paper_sizes[0] || 'A4',
+            },
+          }),
+        });
+        await openSpoolerModal(p.id);
       });
       notifyToast('Synced kiosk defaults into Windows Printer Driver Configuration.', 'success');
-      openSpoolerModal(p.id);
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2657,13 +2884,15 @@ document.body.addEventListener('click', async (e) => {
   const spoolCancel = e.target.closest('.spooler-cancel-job-btn');
   if (spoolCancel) {
     try {
-      await api(`/api/admin/printers/${spoolCancel.dataset.id}/spooler/action`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'cancel_job', spoolerJobId: Number(spoolCancel.dataset.jid) }),
+      await withButtonLoading(spoolCancel, 'Cancelling...', async () => {
+        await api(`/api/admin/printers/${spoolCancel.dataset.id}/spooler/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'cancel_job', spoolerJobId: Number(spoolCancel.dataset.jid) }),
+        });
+        await openSpoolerModal(Number(spoolCancel.dataset.id));
       });
       notifyToast(`Cancelled spooler job #${spoolCancel.dataset.jid}`, 'success');
-      openSpoolerModal(Number(spoolCancel.dataset.id));
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2693,9 +2922,11 @@ document.body.addEventListener('click', async (e) => {
     });
     if (!ok) return;
     try {
-      await api(`/api/admin/printers/${delP.dataset.id}`, { method: 'DELETE' });
+      await withButtonLoading(delP, 'Deleting...', async () => {
+        await api(`/api/admin/printers/${delP.dataset.id}`, { method: 'DELETE' });
+        await loadPrintersAndAgents();
+      });
       notifyToast('Printer removed.', 'success');
-      loadPrintersAndAgents();
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2714,9 +2945,11 @@ document.body.addEventListener('click', async (e) => {
       if (!ok) return;
     }
     try {
-      await api(`/api/admin/agents/${agentBtn.dataset.id}/${act}`, { method: 'POST' });
+      await withButtonLoading(agentBtn, 'Updating...', async () => {
+        await api(`/api/admin/agents/${agentBtn.dataset.id}/${act}`, { method: 'POST' });
+        await loadPrintersAndAgents();
+      });
       notifyToast(`Agent ${act} completed.`, 'success');
-      loadPrintersAndAgents();
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2735,14 +2968,16 @@ document.body.addEventListener('click', async (e) => {
     const b = state.barcodesById.get(Number(toggleBc.dataset.id));
     if (!b) return;
     try {
-      await api(`/api/admin/barcodes/${b.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ isActive: !b.is_active }),
+      await withButtonLoading(toggleBc, 'Updating...', async () => {
+        await api(`/api/admin/barcodes/${b.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ isActive: !b.is_active }),
+        });
+        const list = await api('/api/admin/barcodes');
+        renderBarcodesTable(list.barcodes || []);
       });
       notifyToast(`Barcode ${b.barcode_code} ${!b.is_active ? 'enabled' : 'disabled'}.`, 'success');
-      const list = await api('/api/admin/barcodes');
-      renderBarcodesTable(list.barcodes || []);
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2759,10 +2994,12 @@ document.body.addEventListener('click', async (e) => {
     });
     if (!ok) return;
     try {
-      await api(`/api/admin/barcodes/${delBc.dataset.id}`, { method: 'DELETE' });
+      await withButtonLoading(delBc, 'Deleting...', async () => {
+        await api(`/api/admin/barcodes/${delBc.dataset.id}`, { method: 'DELETE' });
+        const list = await api('/api/admin/barcodes');
+        renderBarcodesTable(list.barcodes || []);
+      });
       notifyToast('Barcode deleted.', 'success');
-      const list = await api('/api/admin/barcodes');
-      renderBarcodesTable(list.barcodes || []);
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2773,19 +3010,22 @@ document.body.addEventListener('click', async (e) => {
   if (savePriceBtn) {
     const row = savePriceBtn.closest('tr');
     try {
-      await api(`/api/admin/pricing/${row.dataset.ruleId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          pricingUnit: row.querySelector('.pr-unit').value,
-          unitPrice: row.querySelector('.pr-price').value.trim(),
-          minOrderAmount: row.querySelector('.pr-min').value.trim(),
-          discountPercent: row.querySelector('.pr-disc').value.trim(),
-          isActive: row.querySelector('.pr-active').checked,
-        }),
-      });
+      await withButtonLoading(savePriceBtn, 'Saving...', () =>
+        api(`/api/admin/pricing/${row.dataset.ruleId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pricingUnit: row.querySelector('.pr-unit').value,
+            unitPrice: row.querySelector('.pr-price').value.trim(),
+            minOrderAmount: row.querySelector('.pr-min').value.trim(),
+            discountPercent: row.querySelector('.pr-disc').value.trim(),
+            isActive: row.querySelector('.pr-active').checked,
+          }),
+        })
+      );
       row.classList.remove('ad-row-dirty');
       savePriceBtn.textContent = 'Save';
+      flashButtonSuccess(savePriceBtn, 'Saved ✓');
       notifyToast('Pricing rule updated.', 'success');
       runPriceSimulation().catch(() => { });
     } catch (err) {
@@ -2808,14 +3048,17 @@ document.body.addEventListener('click', async (e) => {
     });
     if (!ok) return;
     try {
-      const res = await api(`/api/admin/payments/${approveBtn.dataset.id}/approve-counter`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ note: 'Verified at shop counter' }),
+      const res = await withButtonLoading(approveBtn, 'Approving & Printing...', async () => {
+        const result = await api(`/api/admin/payments/${approveBtn.dataset.id}/approve-counter`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note: 'Verified at shop counter' }),
+        });
+        await loadPayments({ silent: true });
+        refreshShellAlerts();
+        return result;
       });
       notifyToast(`Payment approved! Order ${res.orderNumber || ''} sent to printer.`, 'success');
-      loadPayments();
-      refreshShellAlerts();
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2825,9 +3068,12 @@ document.body.addEventListener('click', async (e) => {
   const recPayBtn = e.target.closest('.reconcile-btn');
   if (recPayBtn) {
     try {
-      const res = await api(`/api/admin/payments/${recPayBtn.dataset.id}/reconcile`, { method: 'POST' });
+      const res = await withButtonLoading(recPayBtn, 'Checking...', async () => {
+        const result = await api(`/api/admin/payments/${recPayBtn.dataset.id}/reconcile`, { method: 'POST' });
+        await loadPayments({ silent: true });
+        return result;
+      });
       notifyToast(res.resolved ? 'Payment confirmed & queued!' : 'Gateway reports payment still pending.', res.resolved ? 'success' : 'info');
-      loadPayments();
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
@@ -2843,9 +3089,11 @@ document.body.addEventListener('click', async (e) => {
     });
     if (!ok) return;
     try {
-      await api(`/api/admin/payments/${refundBtn.dataset.id}/refund`, { method: 'POST' });
+      await withButtonLoading(refundBtn, 'Refunding...', async () => {
+        await api(`/api/admin/payments/${refundBtn.dataset.id}/refund`, { method: 'POST' });
+        await loadPayments({ silent: true });
+      });
       notifyToast('Refund processed via Razorpay.', 'success');
-      loadPayments();
     } catch (err) {
       notifyToast(err.message, 'danger');
     }

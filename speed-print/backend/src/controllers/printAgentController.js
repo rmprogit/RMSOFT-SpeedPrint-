@@ -36,7 +36,7 @@ const statusUpdateSchema = z.object({
 async function heartbeat(req, res, next) {
   try {
     const body = heartbeatSchema.parse(req.body || {});
-    await db.query(
+    const hbUpdatePromise = db.query(
       `UPDATE printer_agents
        SET hostname = COALESCE(?, hostname),
            app_version = COALESCE(?, app_version),
@@ -53,41 +53,54 @@ async function heartbeat(req, res, next) {
       ]
     );
 
-    if (Array.isArray(body.printers)) {
+    if (Array.isArray(body.printers) && body.printers.length > 0) {
+      const [, dbPrinters] = await Promise.all([
+        hbUpdatePromise,
+        db.query(`SELECT id, windows_printer_name FROM printers`),
+      ]);
+      const byName = new Map(
+        dbPrinters.map((row) => [String(row.windows_printer_name || '').trim().toLowerCase(), row.id])
+      );
+
+      const updateTasks = [];
       for (const p of body.printers) {
-        const existing = await db.query(
-          `SELECT id FROM printers WHERE LOWER(TRIM(windows_printer_name)) = LOWER(TRIM(?)) LIMIT 1`,
-          [p.windowsPrinterName]
-        );
-        if (existing.length > 0) {
-          await db.query(
-            `UPDATE printers
-             SET driver_name = COALESCE(?, driver_name),
-                 port_name = COALESCE(?, port_name),
-                 status = ?,
-                 status_message = ?,
-                 supports_color = COALESCE(?, supports_color),
-                 supports_duplex = COALESCE(?, supports_duplex),
-                 supported_paper_sizes = COALESCE(?, supported_paper_sizes),
-                 capabilities_json = COALESCE(?, capabilities_json),
-                 last_checked_at = NOW()
-             WHERE id = ?`,
-            [
-              p.driverName || null,
-              p.portName || null,
-              p.status,
-              p.statusMessage || null,
-              typeof p.supportsColor === 'boolean' ? (p.supportsColor ? 1 : 0) : null,
-              typeof p.supportsDuplex === 'boolean' ? (p.supportsDuplex ? 1 : 0) : null,
-              p.supportedPaperSizes && p.supportedPaperSizes.length
-                ? JSON.stringify(p.supportedPaperSizes)
-                : null,
-              p.capabilities ? JSON.stringify(p.capabilities) : null,
-              existing[0].id,
-            ]
+        const printerId = byName.get(String(p.windowsPrinterName || '').trim().toLowerCase());
+        if (printerId) {
+          updateTasks.push(
+            db.query(
+              `UPDATE printers
+               SET driver_name = COALESCE(?, driver_name),
+                   port_name = COALESCE(?, port_name),
+                   status = ?,
+                   status_message = ?,
+                   supports_color = COALESCE(?, supports_color),
+                   supports_duplex = COALESCE(?, supports_duplex),
+                   supported_paper_sizes = COALESCE(?, supported_paper_sizes),
+                   capabilities_json = COALESCE(?, capabilities_json),
+                   last_checked_at = NOW()
+               WHERE id = ?`,
+              [
+                p.driverName || null,
+                p.portName || null,
+                p.status,
+                p.statusMessage || null,
+                typeof p.supportsColor === 'boolean' ? (p.supportsColor ? 1 : 0) : null,
+                typeof p.supportsDuplex === 'boolean' ? (p.supportsDuplex ? 1 : 0) : null,
+                p.supportedPaperSizes && p.supportedPaperSizes.length
+                  ? JSON.stringify(p.supportedPaperSizes)
+                  : null,
+                p.capabilities ? JSON.stringify(p.capabilities) : null,
+                printerId,
+              ]
+            )
           );
         }
       }
+      if (updateTasks.length > 0) {
+        await Promise.all(updateTasks);
+      }
+    } else {
+      await hbUpdatePromise;
     }
 
     return res.json({
@@ -108,29 +121,32 @@ async function listAvailableJobs(req, res, next) {
       return res.json({ paused: true, jobs: [] });
     }
 
-    const jobs = await db.query(
-      `SELECT j.id, j.queue_id, j.order_id, j.printer_id, j.job_number,
-              j.file_checksum, j.instructions_json, j.status, j.created_at,
-              o.order_number, o.payment_status,
-              p.printer_code, p.display_name AS printer_display_name, p.windows_printer_name,
-              q.priority, q.is_reprint
-       FROM print_jobs j
-       JOIN print_queue q ON q.id = j.queue_id
-       JOIN print_orders o ON o.id = j.order_id
-       JOIN printers p ON p.id = j.printer_id
-       WHERE j.status = 'pending'
-         AND q.status = 'queued'
-         AND o.payment_status = 'paid'
-         AND p.is_enabled = 1
-       ORDER BY q.priority ASC, q.scheduled_at ASC, j.id ASC
-       LIMIT 20`
-    );
+    const [jobs, cmdRows] = await Promise.all([
+      db.query(
+        `SELECT j.id, j.queue_id, j.order_id, j.printer_id, j.job_number,
+                j.file_checksum, j.instructions_json, j.status, j.created_at,
+                o.order_number, o.payment_status,
+                p.printer_code, p.display_name AS printer_display_name, p.windows_printer_name,
+                q.priority, q.is_reprint
+         FROM print_jobs j
+         JOIN print_queue q ON q.id = j.queue_id
+         JOIN print_orders o ON o.id = j.order_id
+         JOIN printers p ON p.id = j.printer_id
+         WHERE j.status = 'pending'
+           AND q.status = 'queued'
+           AND o.payment_status = 'paid'
+           AND p.is_enabled = 1
+         ORDER BY q.priority ASC, q.scheduled_at ASC, j.id ASC
+         LIMIT 20`
+      ),
+      db.query(
+        `SELECT setting_value FROM system_settings WHERE setting_key = 'pending_agent_commands' LIMIT 1`
+      ),
+    ]);
 
     let commands = [];
-    const cmdRows = await db.query(
-      `SELECT setting_value FROM system_settings WHERE setting_key = 'pending_agent_commands' LIMIT 1`
-    );
-    if (cmdRows.length > 0 && cmdRows[0].setting_value) {
+    const rawCommands = cmdRows[0]?.setting_value ? String(cmdRows[0].setting_value).trim() : '';
+    if (rawCommands && rawCommands !== '[]') {
       commands = await db.withTransaction(async (conn) => {
         const [locked] = await conn.execute(
           `SELECT setting_value FROM system_settings WHERE setting_key = 'pending_agent_commands' FOR UPDATE`

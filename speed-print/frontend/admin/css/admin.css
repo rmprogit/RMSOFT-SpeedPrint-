@@ -604,8 +604,74 @@ body {
   position: fixed;
   top: 1rem;
   right: 1rem;
-  z-index: 1090;
-  max-width: 400px;
+  z-index: 1100;
+  max-width: 420px;
+}
+
+.ad-toast-wrap .toast {
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.22);
+  border-radius: 12px;
+}
+
+.ad-boot-loader {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  color: var(--ad-muted);
+  font-weight: 600;
+}
+
+.ad-top-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  z-index: 1120;
+  overflow: hidden;
+  background: rgba(37, 99, 235, 0.14);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+.ad-top-progress.active {
+  opacity: 1;
+}
+
+.ad-top-progress::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -35%;
+  width: 35%;
+  height: 100%;
+  background: linear-gradient(90deg, #2563eb, #0ea5e9);
+  animation: adProgressSlide 1.05s ease-in-out infinite;
+}
+
+@keyframes adProgressSlide {
+  0% { left: -35%; }
+  100% { left: 100%; }
+}
+
+.btn .spinner-border-sm {
+  width: 0.9rem;
+  height: 0.9rem;
+  border-width: 0.14em;
+  vertical-align: -0.1em;
+}
+
+.ad-inline-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--ad-muted);
+  font-weight: 600;
+  font-size: 0.88rem;
 }
 
 .font-monospace-sm {

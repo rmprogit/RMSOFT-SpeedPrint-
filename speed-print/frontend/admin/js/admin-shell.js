@@ -83,6 +83,11 @@
   };
 
   const shellHtml = `
+    <div id="adTopProgressBar" class="ad-top-progress" aria-hidden="true"></div>
+    <div id="adminBootLoader" class="ad-boot-loader">
+      <div class="spinner-border text-primary" role="status" aria-hidden="true"></div>
+      <div>Loading RMSoftSpeed Admin...</div>
+    </div>
     <!-- DASHBOARD SHELL -->
     <div id="dashboardView" class="ad-shell d-none">
       <aside class="ad-sidebar">

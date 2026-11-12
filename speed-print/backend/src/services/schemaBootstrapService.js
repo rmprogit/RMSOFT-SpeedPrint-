@@ -93,101 +93,136 @@ async function ensureCoreSchemaAndAdminSeed() {
  * Ensures core schema, migration 003 tables/columns, stored_documents table, and default settings exist cleanly at boot
  * even if deployed to a fresh database or started without running `npm run migrate`.
  */
+const SCHEMA_BOOTSTRAP_VERSION = 'v1';
+
 async function ensureExtendedSchema() {
   try {
+    try {
+      const markerRows = await db.query(
+        `SELECT setting_value FROM system_settings WHERE setting_key = 'schema_bootstrap_version' LIMIT 1`
+      );
+      if (markerRows[0]?.setting_value === SCHEMA_BOOTSTRAP_VERSION) {
+        return true;
+      }
+    } catch {
+      // Fresh database or table not yet created; proceed with full bootstrap
+    }
+
     await ensureCoreSchemaAndAdminSeed();
 
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS stored_documents (
-        doc_key VARCHAR(128) NOT NULL,
-        kind ENUM('upload', 'processed') NOT NULL,
-        mime_type VARCHAR(64) NOT NULL DEFAULT 'application/pdf',
-        byte_size INT UNSIGNED NOT NULL,
-        sha256 CHAR(64) NOT NULL,
-        content LONGBLOB NOT NULL,
-        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        PRIMARY KEY (doc_key),
-        KEY idx_stored_docs_kind_created (kind, created_at)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    `);
+    await Promise.all([
+      db.query(`
+        CREATE TABLE IF NOT EXISTS stored_documents (
+          doc_key VARCHAR(128) NOT NULL,
+          kind ENUM('upload', 'processed') NOT NULL,
+          mime_type VARCHAR(64) NOT NULL DEFAULT 'application/pdf',
+          byte_size INT UNSIGNED NOT NULL,
+          sha256 CHAR(64) NOT NULL,
+          content LONGBLOB NOT NULL,
+          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          PRIMARY KEY (doc_key),
+          KEY idx_stored_docs_kind_created (kind, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `),
+      db.query(`
+        CREATE TABLE IF NOT EXISTS print_barcodes (
+          id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+          barcode_code VARCHAR(40) NOT NULL,
+          title VARCHAR(120) NOT NULL,
+          description VARCHAR(255) NULL,
+          barcode_type ENUM('pricing_preset', 'preloaded_job') NOT NULL DEFAULT 'pricing_preset',
+          pricing_rule_id BIGINT UNSIGNED NULL,
+          assigned_printer_id BIGINT UNSIGNED NULL,
+          color_mode ENUM('bw', 'color') NOT NULL DEFAULT 'bw',
+          paper_size ENUM('A4', 'A3', 'Letter') NOT NULL DEFAULT 'A4',
+          sides ENUM('single', 'double') NOT NULL DEFAULT 'single',
+          copies INT UNSIGNED NOT NULL DEFAULT 1,
+          allow_customer_config TINYINT(1) NOT NULL DEFAULT 0,
+          custom_unit_price DECIMAL(10, 2) NULL,
+          fixed_amount DECIMAL(10, 2) NULL,
+          auto_print_on_pay TINYINT(1) NOT NULL DEFAULT 1,
+          order_id BIGINT UNSIGNED NULL,
+          print_options_json JSON NULL,
+          is_active TINYINT(1) NOT NULL DEFAULT 1,
+          max_uses INT UNSIGNED NULL,
+          use_count INT UNSIGNED NOT NULL DEFAULT 0,
+          scan_count INT UNSIGNED NOT NULL DEFAULT 0,
+          expires_at DATETIME NULL,
+          created_by BIGINT UNSIGNED NULL,
+          last_used_at DATETIME NULL,
+          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          PRIMARY KEY (id),
+          UNIQUE KEY uk_print_barcodes_code (barcode_code),
+          KEY idx_print_barcodes_active (is_active, barcode_type),
+          CONSTRAINT fk_pb_pricing FOREIGN KEY (pricing_rule_id) REFERENCES print_pricing(id) ON DELETE SET NULL,
+          CONSTRAINT fk_pb_printer FOREIGN KEY (assigned_printer_id) REFERENCES printers(id) ON DELETE SET NULL,
+          CONSTRAINT fk_pb_order FOREIGN KEY (order_id) REFERENCES print_orders(id) ON DELETE SET NULL,
+          CONSTRAINT fk_pb_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `),
+    ]);
 
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS print_barcodes (
-        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-        barcode_code VARCHAR(40) NOT NULL,
-        title VARCHAR(120) NOT NULL,
-        description VARCHAR(255) NULL,
-        barcode_type ENUM('pricing_preset', 'preloaded_job') NOT NULL DEFAULT 'pricing_preset',
-        pricing_rule_id BIGINT UNSIGNED NULL,
-        assigned_printer_id BIGINT UNSIGNED NULL,
-        color_mode ENUM('bw', 'color') NOT NULL DEFAULT 'bw',
-        paper_size ENUM('A4', 'A3', 'Letter') NOT NULL DEFAULT 'A4',
-        sides ENUM('single', 'double') NOT NULL DEFAULT 'single',
-        copies INT UNSIGNED NOT NULL DEFAULT 1,
-        allow_customer_config TINYINT(1) NOT NULL DEFAULT 0,
-        custom_unit_price DECIMAL(10, 2) NULL,
-        fixed_amount DECIMAL(10, 2) NULL,
-        auto_print_on_pay TINYINT(1) NOT NULL DEFAULT 1,
-        order_id BIGINT UNSIGNED NULL,
-        print_options_json JSON NULL,
-        is_active TINYINT(1) NOT NULL DEFAULT 1,
-        max_uses INT UNSIGNED NULL,
-        use_count INT UNSIGNED NOT NULL DEFAULT 0,
-        scan_count INT UNSIGNED NOT NULL DEFAULT 0,
-        expires_at DATETIME NULL,
-        created_by BIGINT UNSIGNED NULL,
-        last_used_at DATETIME NULL,
-        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        PRIMARY KEY (id),
-        UNIQUE KEY uk_print_barcodes_code (barcode_code),
-        KEY idx_print_barcodes_active (is_active, barcode_type),
-        CONSTRAINT fk_pb_pricing FOREIGN KEY (pricing_rule_id) REFERENCES print_pricing(id) ON DELETE SET NULL,
-        CONSTRAINT fk_pb_printer FOREIGN KEY (assigned_printer_id) REFERENCES printers(id) ON DELETE SET NULL,
-        CONSTRAINT fk_pb_order FOREIGN KEY (order_id) REFERENCES print_orders(id) ON DELETE SET NULL,
-        CONSTRAINT fk_pb_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    `);
+    const [hasOrderCol, hasAgentCol] = await Promise.all([
+      hasColumn('print_orders', 'source_barcode_id'),
+      hasColumn('printer_agents', 'discovered_printers_json'),
+    ]);
 
-    if (!(await hasColumn('print_orders', 'source_barcode_id'))) {
-      await db.query(`
-        ALTER TABLE print_orders
-        ADD COLUMN source_barcode_id BIGINT UNSIGNED NULL AFTER assigned_printer_id,
-        ADD KEY idx_orders_source_barcode (source_barcode_id)
-      `);
-    }
-
-    if (!(await hasColumn('printer_agents', 'discovered_printers_json'))) {
-      await db.query(`
-        ALTER TABLE printer_agents
-        ADD COLUMN discovered_printers_json JSON NULL AFTER app_version
-      `);
-    }
-
-    await db.query(`
-      ALTER TABLE print_payments
-      MODIFY COLUMN verification_source ENUM('callback', 'webhook', 'reconcile', 'admin_counter') NULL
-    `).catch(() => { });
-
-    for (const [k, v, t, d, pub] of DEFAULT_EXTENDED_SETTINGS) {
-      await db.query(
-        `INSERT IGNORE INTO system_settings (setting_key, setting_value, value_type, description, is_public)
-         VALUES (?, ?, ?, ?, ?)`,
-        [k, v, t, d, pub]
+    const ddlTasks = [];
+    if (!hasOrderCol) {
+      ddlTasks.push(
+        db.query(`
+          ALTER TABLE print_orders
+          ADD COLUMN source_barcode_id BIGINT UNSIGNED NULL AFTER assigned_printer_id,
+          ADD KEY idx_orders_source_barcode (source_barcode_id)
+        `)
       );
     }
+    if (!hasAgentCol) {
+      ddlTasks.push(
+        db.query(`
+          ALTER TABLE printer_agents
+          ADD COLUMN discovered_printers_json JSON NULL AFTER app_version
+        `)
+      );
+    }
+    ddlTasks.push(
+      db.query(`
+        ALTER TABLE print_payments
+        MODIFY COLUMN verification_source ENUM('callback', 'webhook', 'reconcile', 'admin_counter') NULL
+      `).catch(() => { })
+    );
 
-    await db.query(
-      `UPDATE system_settings
-       SET setting_value = 'RMSoftSpeed'
-       WHERE setting_key IN ('shop_name', 'upi_merchant_name') AND UPPER(TRIM(setting_value)) = 'SPEED PRINT'`
+    const allSettings = [
+      ...DEFAULT_EXTENDED_SETTINGS,
+      ['schema_bootstrap_version', SCHEMA_BOOTSTRAP_VERSION, 'string', 'Internal schema bootstrap marker', 0],
+    ];
+    const placeholders = allSettings.map(() => '(?, ?, ?, ?, ?)').join(', ');
+    const flatParams = allSettings.flat();
+    ddlTasks.push(
+      db.query(
+        `INSERT IGNORE INTO system_settings (setting_key, setting_value, value_type, description, is_public)
+         VALUES ${placeholders}`,
+        flatParams
+      )
     );
-    await db.query(
-      `UPDATE system_settings
-       SET setting_value = 'RMSoftSpeed Kiosk Center'
-       WHERE setting_key = 'shop_address' AND LOWER(TRIM(setting_value)) = 'speed print kiosk center'`
+    ddlTasks.push(
+      db.query(
+        `UPDATE system_settings
+         SET setting_value = 'RMSoftSpeed'
+         WHERE setting_key IN ('shop_name', 'upi_merchant_name') AND UPPER(TRIM(setting_value)) = 'SPEED PRINT'`
+      )
     );
+    ddlTasks.push(
+      db.query(
+        `UPDATE system_settings
+         SET setting_value = 'RMSoftSpeed Kiosk Center'
+         WHERE setting_key = 'shop_address' AND LOWER(TRIM(setting_value)) = 'speed print kiosk center'`
+      )
+    );
+
+    await Promise.all(ddlTasks);
     return true;
   } catch (err) {
     logger.warn('Extended schema bootstrap check skipped/failed', { error: err.message });

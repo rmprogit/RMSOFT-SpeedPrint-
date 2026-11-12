@@ -7,29 +7,52 @@ const {
   multiplyPaise,
 } = require('../utils/money');
 
+const PRICING_CACHE_TTL_MS = 5000;
+let matrixCache = { value: null, expiresAt: 0 };
+let taxSettingsCache = { value: null, expiresAt: 0 };
+
+function invalidatePricingCache() {
+  matrixCache = { value: null, expiresAt: 0 };
+  taxSettingsCache = { value: null, expiresAt: 0 };
+}
+
 async function getActivePricingMatrix() {
-  return db.query(
+  if (process.env.NODE_ENV !== 'test' && matrixCache.value && Date.now() < matrixCache.expiresAt) {
+    return matrixCache.value;
+  }
+  const rows = await db.query(
     `SELECT id, color_mode, sides, paper_size, pricing_unit, unit_price, min_order_amount, discount_percent, is_active
      FROM print_pricing
      WHERE is_active = 1
      ORDER BY paper_size ASC, color_mode ASC, sides ASC`
   );
+  if (process.env.NODE_ENV !== 'test') {
+    matrixCache = { value: rows, expiresAt: Date.now() + PRICING_CACHE_TTL_MS };
+  }
+  return rows;
 }
 
 async function getTaxAndOrderSettings() {
+  if (process.env.NODE_ENV !== 'test' && taxSettingsCache.value && Date.now() < taxSettingsCache.expiresAt) {
+    return taxSettingsCache.value;
+  }
   const rows = await db.query(
     `SELECT setting_key, setting_value
      FROM system_settings
      WHERE setting_key IN ('gst_enabled', 'gst_rate_percent', 'global_min_order_amount', 'global_discount_percent', 'max_copies')`
   );
   const map = Object.fromEntries(rows.map((r) => [r.setting_key, r.setting_value]));
-  return {
+  const result = {
     gstEnabled: String(map.gst_enabled ?? 'true').toLowerCase() === 'true',
     gstRatePercent: map.gst_rate_percent ?? '18.00',
     globalMinOrderAmount: map.global_min_order_amount ?? '0.00',
     globalDiscountPercent: map.global_discount_percent ?? '0.00',
     maxCopies: Number(map.max_copies ?? 200),
   };
+  if (process.env.NODE_ENV !== 'test') {
+    taxSettingsCache = { value: result, expiresAt: Date.now() + PRICING_CACHE_TTL_MS };
+  }
+  return result;
 }
 
 /**
@@ -233,6 +256,7 @@ async function calculatePriceFromDb({
 }
 
 module.exports = {
+  invalidatePricingCache,
   getActivePricingMatrix,
   getTaxAndOrderSettings,
   computePriceBreakdown,

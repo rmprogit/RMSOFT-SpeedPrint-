@@ -41,6 +41,10 @@ const state = {
   cameraStream: null,
   cameraRafId: null,
   detector: null,
+  priceReqSeq: 0,
+  isPaymentBusy: false,
+  isUploading: false,
+  isRenderingPreview: false,
 };
 
 function esc(str) {
@@ -49,6 +53,32 @@ function esc(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function setBtnLoading(btn, isLoading, loadingText = 'Please wait...') {
+  if (!btn) return;
+  if (isLoading) {
+    if (!btn.dataset.origHtml) {
+      btn.dataset.origHtml = btn.innerHTML;
+    }
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+    btn.innerHTML = `<span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span><span>${esc(loadingText)}</span>`;
+  } else {
+    if (btn.dataset.origHtml) {
+      btn.innerHTML = btn.dataset.origHtml;
+      delete btn.dataset.origHtml;
+    }
+    btn.removeAttribute('aria-busy');
+  }
+}
+
+function clearAllPayBtnLoading() {
+  [
+    document.getElementById('btnScanPayRazorpay'),
+    document.getElementById('btnScanPayCash'),
+    document.getElementById('btnScanPayUpi'),
+  ].forEach((b) => setBtnLoading(b, false));
 }
 
 function showAlert(message, type = 'danger') {
@@ -160,7 +190,12 @@ function stopCameraScanner() {
   const video = document.getElementById('cameraVideo');
   if (video) video.srcObject = null;
   document.getElementById('cameraPreviewWrap').classList.add('d-none');
-  document.getElementById('btnToggleCamera').textContent = 'Start Camera Scan';
+  const toggleBtn = document.getElementById('btnToggleCamera');
+  setBtnLoading(toggleBtn, false);
+  if (toggleBtn) {
+    toggleBtn.disabled = false;
+    toggleBtn.textContent = 'Start Camera Scan';
+  }
 }
 
 async function startCameraScanner() {
@@ -174,6 +209,8 @@ async function startCameraScanner() {
     return;
   }
 
+  const toggleBtn = document.getElementById('btnToggleCamera');
+  setBtnLoading(toggleBtn, true, 'Starting Camera...');
   try {
     let formats = ['qr_code', 'code_128', 'code_39', 'ean_13'];
     if (typeof window.BarcodeDetector.getSupportedFormats === 'function') {
@@ -190,7 +227,9 @@ async function startCameraScanner() {
     video.srcObject = state.cameraStream;
     await video.play();
     document.getElementById('cameraPreviewWrap').classList.remove('d-none');
-    document.getElementById('btnToggleCamera').textContent = 'Stop Camera';
+    setBtnLoading(toggleBtn, false);
+    toggleBtn.disabled = false;
+    toggleBtn.textContent = 'Stop Camera';
 
     const scanFrame = async () => {
       if (!state.cameraStream) return;
@@ -233,6 +272,9 @@ async function initSession() {
 
   renderStandardRates();
   updateCameraAvailabilityHint();
+  if (state.paymentCapabilities?.razorpayConfigured) {
+    loadRazorpayScript().catch(() => { });
+  }
 
   const urlParams = new URLSearchParams(window.location.search);
   const codeParam = urlParams.get('code');
@@ -335,7 +377,7 @@ async function lookupBarcode(rawCode) {
   if (!code) return;
 
   const btn = document.getElementById('btnLookupBarcode');
-  btn.disabled = true;
+  setBtnLoading(btn, true, 'Loading Pass...');
   try {
     const res = await apiFetch(`/api/customer/barcodes/${encodeURIComponent(code)}`);
     if (res.kind === 'order_receipt') {
@@ -450,13 +492,14 @@ async function lookupBarcode(rawCode) {
   } catch (err) {
     showAlert(err.message, 'danger');
   } finally {
+    setBtnLoading(btn, false);
     btn.disabled = false;
   }
 }
 
 async function handleFileSelected(file) {
   hideAlert();
-  if (!state.barcode || !file) return;
+  if (!state.barcode || !file || state.isUploading) return;
   if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
     showAlert('Only PDF files (.pdf) are accepted.');
     return;
@@ -467,6 +510,9 @@ async function handleFileSelected(file) {
     return;
   }
 
+  state.isUploading = true;
+  const scanDropzone = document.getElementById('scanDropzone');
+  scanDropzone.classList.add('is-uploading');
   document.getElementById('scanUploadSpinner').classList.remove('d-none');
   try {
     const fd = new FormData();
@@ -500,18 +546,46 @@ async function handleFileSelected(file) {
     document.getElementById('scanPreviewCard').classList.remove('d-none');
 
     applyBarcodeConfigLocks();
-    await Promise.all([loadPdfPreview(uploaded.previewUrl), refreshPrice()]);
+    await Promise.all([loadPdfPreview(uploaded.previewUrl, file), refreshPrice()]);
   } catch (err) {
     showAlert(err.message, 'danger');
   } finally {
+    state.isUploading = false;
+    scanDropzone.classList.remove('is-uploading');
     document.getElementById('scanUploadSpinner').classList.add('d-none');
   }
 }
 
-async function loadPdfPreview(previewUrl) {
-  const loadingTask = pdfjsLib.getDocument({ url: previewUrl, withCredentials: true });
-  state.pdfDocProxy = await loadingTask.promise;
-  await renderPreviewPage(1);
+function setPreviewLoading(isLoading) {
+  state.isRenderingPreview = isLoading;
+  const overlay = document.getElementById('scanPreviewLoading');
+  if (overlay) overlay.classList.toggle('d-none', !isLoading);
+  const total = state.pdfDocProxy?.numPages || state.totalPages || 1;
+  const prevBtn = document.getElementById('btnScanPrevPage');
+  const nextBtn = document.getElementById('btnScanNextPage');
+  if (prevBtn) prevBtn.disabled = isLoading || state.currentPreviewPage <= 1;
+  if (nextBtn) nextBtn.disabled = isLoading || state.currentPreviewPage >= total;
+}
+
+async function loadPdfPreview(previewUrl, localFile = null) {
+  setPreviewLoading(true);
+  try {
+    let source = { url: previewUrl, withCredentials: true };
+    if (localFile && typeof localFile.arrayBuffer === 'function') {
+      try {
+        const buf = await localFile.arrayBuffer();
+        source = { data: new Uint8Array(buf) };
+      } catch {
+        // Fall back to remote preview URL if local File buffer cannot be read
+      }
+    }
+    const loadingTask = pdfjsLib.getDocument(source);
+    state.pdfDocProxy = await loadingTask.promise;
+    await renderPreviewPage(1);
+  } catch (err) {
+    setPreviewLoading(false);
+    showAlert(`Unable to load PDF preview: ${err.message}`, 'warning');
+  }
 }
 
 async function renderPreviewPage(pageNum) {
@@ -519,18 +593,31 @@ async function renderPreviewPage(pageNum) {
   const clamped = Math.max(1, Math.min(pageNum, state.pdfDocProxy.numPages));
   state.currentPreviewPage = clamped;
   document.getElementById('scanPreviewPageNum').textContent = String(clamped);
+  setPreviewLoading(true);
 
-  const page = await state.pdfDocProxy.getPage(clamped);
-  const viewport = page.getViewport({ scale: 1.25 });
-  const canvas = document.getElementById('scanPdfCanvas');
-  const ctx = canvas.getContext('2d');
-  canvas.width = viewport.width;
-  canvas.height = viewport.height;
-  await page.render({ canvasContext: ctx, viewport }).promise;
+  try {
+    const page = await state.pdfDocProxy.getPage(clamped);
+    const viewport = page.getViewport({ scale: 1.25 });
+    const canvas = document.getElementById('scanPdfCanvas');
+    const ctx = canvas.getContext('2d');
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    await page.render({ canvasContext: ctx, viewport }).promise;
+  } finally {
+    setPreviewLoading(false);
+  }
+}
+
+function setScanPriceCalcStatus(isCalculating) {
+  const el = document.getElementById('scanPriceCalcStatus');
+  if (!el) return;
+  el.classList.toggle('d-none', !isCalculating);
+  el.classList.toggle('d-flex', isCalculating);
 }
 
 async function refreshPrice() {
   if (!state.orderUuid || !state.barcode) return;
+  const reqSeq = ++state.priceReqSeq;
   hideAlert();
   if (state.cashPollTimer || state.upiPollTimer) {
     stopCashPolling();
@@ -543,6 +630,11 @@ async function refreshPrice() {
   const rangeSpec = state.config.isCustomRange
     ? document.getElementById('scanPageRangeInput').value.trim() || 'all'
     : 'all';
+
+  setScanPriceCalcStatus(true);
+  if (!state.isPaymentBusy) {
+    updatePaymentButtonsState(false);
+  }
 
   try {
     const data = await apiFetch('/api/print/calculate-price', {
@@ -558,13 +650,19 @@ async function refreshPrice() {
         copies: state.config.copies,
       }),
     });
+    if (reqSeq !== state.priceReqSeq) return;
     renderPriceBreakdown(data);
   } catch (err) {
+    if (reqSeq !== state.priceReqSeq) return;
     document.getElementById('scanPriceBreakdown').innerHTML = `<div class="text-danger fw-semibold">${esc(
       err.message
     )}</div>`;
     state.latestCanPay = false;
-    updatePaymentButtonsState(false);
+    if (!state.isPaymentBusy) updatePaymentButtonsState(false);
+  } finally {
+    if (reqSeq === state.priceReqSeq) {
+      setScanPriceCalcStatus(false);
+    }
   }
 }
 
@@ -617,16 +715,23 @@ function loadRazorpayScript() {
     state.razorpayLoaded = true;
     return Promise.resolve();
   }
-  return new Promise((resolve, reject) => {
+  if (state.razorpayLoadPromise) {
+    return state.razorpayLoadPromise;
+  }
+  state.razorpayLoadPromise = new Promise((resolve, reject) => {
     const s = document.createElement('script');
     s.src = 'https://checkout.razorpay.com/v1/checkout.js';
     s.onload = () => {
       state.razorpayLoaded = true;
       resolve();
     };
-    s.onerror = () => reject(new Error('Failed to load Razorpay Checkout script.'));
+    s.onerror = () => {
+      state.razorpayLoadPromise = null;
+      reject(new Error('Failed to load Razorpay Checkout script.'));
+    };
     document.body.appendChild(s);
   });
+  return state.razorpayLoadPromise;
 }
 
 function getOrderPayload() {
@@ -647,14 +752,24 @@ function getOrderPayload() {
 }
 
 async function startRazorpayPayment() {
-  if (!state.orderUuid) return;
+  if (!state.orderUuid || state.isPaymentBusy) return;
+  state.isPaymentBusy = true;
   hideAlert();
   stopCashPolling();
   stopUpiPolling();
   document.getElementById('scanCashBox').classList.add('d-none');
   document.getElementById('scanUpiBox').classList.add('d-none');
   document.getElementById('scanUpiStatusBox').classList.add('d-none');
+  clearAllPayBtnLoading();
   updatePaymentButtonsState(false);
+  const rzpBtn = document.getElementById('btnScanPayRazorpay');
+  setBtnLoading(rzpBtn, true, 'Connecting to Razorpay...');
+
+  const restorePayBtns = () => {
+    state.isPaymentBusy = false;
+    clearAllPayBtnLoading();
+    updatePaymentButtonsState(state.latestCanPay);
+  };
 
   try {
     const orderData = await apiFetch('/api/payment/create-order', {
@@ -664,6 +779,7 @@ async function startRazorpayPayment() {
     });
 
     setActiveStep(3);
+    setBtnLoading(rzpBtn, true, 'Opening Checkout...');
     await loadRazorpayScript();
 
     const rzp = new window.Razorpay({
@@ -687,10 +803,12 @@ async function startRazorpayPayment() {
           }).catch(() => { });
           showAlert('Payment cancelled. You can retry whenever ready.', 'warning');
           setActiveStep(2);
-          updatePaymentButtonsState(state.latestCanPay);
+          restorePayBtns();
         },
       },
       handler: async (response) => {
+        setBtnLoading(rzpBtn, true, 'Verifying Payment & Starting Print...');
+        showAlert('Payment received! Verifying and sending your PDF to the printer...', 'info');
         try {
           await apiFetch('/api/payment/verify', {
             method: 'POST',
@@ -701,11 +819,12 @@ async function startRazorpayPayment() {
               razorpay_signature: response.razorpay_signature,
             }),
           });
+          hideAlert();
           await showCompletedOrder(state.orderUuid);
         } catch (verifyErr) {
           showAlert(`Payment verification notice: ${verifyErr.message}`, 'warning');
           setActiveStep(2);
-          updatePaymentButtonsState(state.latestCanPay);
+          restorePayBtns();
         }
       },
     });
@@ -723,14 +842,15 @@ async function startRazorpayPayment() {
       }).catch(() => { });
       showAlert(`Payment failed: ${resp?.error?.description || 'Transaction declined'}.`, 'danger');
       setActiveStep(2);
-      updatePaymentButtonsState(state.latestCanPay);
+      restorePayBtns();
     });
 
+    setBtnLoading(rzpBtn, true, 'Waiting for Razorpay Payment...');
     rzp.open();
   } catch (err) {
     showAlert(err.message, 'danger');
     setActiveStep(2);
-    updatePaymentButtonsState(state.latestCanPay);
+    restorePayBtns();
   }
 }
 
@@ -750,13 +870,17 @@ function cancelScanCashSelection() {
 }
 
 async function startCashCounterPayment() {
-  if (!state.orderUuid) return;
+  if (!state.orderUuid || state.isPaymentBusy) return;
+  state.isPaymentBusy = true;
   hideAlert();
   stopCashPolling();
   stopUpiPolling();
   document.getElementById('scanUpiBox').classList.add('d-none');
   document.getElementById('scanUpiStatusBox').classList.add('d-none');
+  clearAllPayBtnLoading();
   updatePaymentButtonsState(false);
+  const cashBtn = document.getElementById('btnScanPayCash');
+  setBtnLoading(cashBtn, true, 'Generating Cash Token...');
 
   try {
     const res = await apiFetch('/api/payment/create-cash-order', {
@@ -770,8 +894,8 @@ async function startCashCounterPayment() {
     document.getElementById('scanCashCode').textContent = res.cashCode || 'CASH';
     document.getElementById('scanCashAmount').textContent = `\u20B9${res.amount}`;
     const statusBox = document.getElementById('scanCashStatusBox');
-    statusBox.className = 'alert alert-info mb-2 py-2 small';
-    statusBox.textContent = `Show Cash Token "${res.cashCode}" at the counter and pay \u20B9${res.amount}. Auto-printing starts right after staff confirms.`;
+    statusBox.className = 'alert alert-info mb-2 py-2 small d-flex align-items-center';
+    statusBox.innerHTML = `<span class="spinner-border spinner-border-sm me-2 flex-shrink-0" role="status" aria-hidden="true"></span><span>Show Cash Token "<strong>${esc(res.cashCode)}</strong>" at the counter and pay &#8377;${esc(res.amount)}. Auto-printing starts right after staff confirms.</span>`;
     const scanCashBox = document.getElementById('scanCashBox');
     scanCashBox.classList.remove('d-none');
     scanCashBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -786,11 +910,13 @@ async function startCashCounterPayment() {
       } catch {
         // Ignore transient poll error
       }
-    }, 2500);
+    }, 1200);
   } catch (err) {
     showAlert(err.message, 'danger');
     setActiveStep(2);
   } finally {
+    state.isPaymentBusy = false;
+    clearAllPayBtnLoading();
     updatePaymentButtonsState(state.latestCanPay);
   }
 }
@@ -803,12 +929,16 @@ function stopUpiPolling() {
 }
 
 async function startUpiCounterPayment() {
-  if (!state.orderUuid) return;
+  if (!state.orderUuid || state.isPaymentBusy) return;
+  state.isPaymentBusy = true;
   hideAlert();
   stopCashPolling();
   stopUpiPolling();
   document.getElementById('scanCashBox').classList.add('d-none');
+  clearAllPayBtnLoading();
   updatePaymentButtonsState(false);
+  const upiBtn = document.getElementById('btnScanPayUpi');
+  setBtnLoading(upiBtn, true, 'Generating UPI QR...');
 
   try {
     const res = await apiFetch('/api/payment/create-upi-order', {
@@ -832,8 +962,8 @@ async function startUpiCounterPayment() {
     });
 
     const statusBox = document.getElementById('scanUpiStatusBox');
-    statusBox.textContent =
-      'Scan this QR with any UPI app, pay exact amount, then enter your UTR/Ref ID and click Notify Counter. Auto-print starts as soon as the counter confirms!';
+    statusBox.className = 'alert alert-info mt-3 mb-0 py-2 small d-flex align-items-center';
+    statusBox.innerHTML = `<span class="spinner-border spinner-border-sm me-2 flex-shrink-0" role="status" aria-hidden="true"></span><span>Scan this QR with any UPI app, pay exact amount, then enter your UTR/Ref ID and click Notify Counter.</span>`;
     statusBox.classList.remove('d-none');
 
     // Start polling order status in case admin approves from Payments tab
@@ -847,11 +977,13 @@ async function startUpiCounterPayment() {
       } catch {
         // Ignore transient poll error
       }
-    }, 2500);
+    }, 1200);
   } catch (err) {
     showAlert(err.message, 'danger');
     setActiveStep(2);
   } finally {
+    state.isPaymentBusy = false;
+    clearAllPayBtnLoading();
     updatePaymentButtonsState(state.latestCanPay);
   }
 }
@@ -861,7 +993,7 @@ async function submitUpiUtr(e) {
   if (!state.upiOrder) return;
   const utr = document.getElementById('scanUpiUtrInput').value.trim();
   const btn = document.getElementById('btnScanSubmitUtr');
-  btn.disabled = true;
+  setBtnLoading(btn, true, 'Notifying...');
   try {
     await apiFetch('/api/payment/upi-utr', {
       method: 'POST',
@@ -873,17 +1005,20 @@ async function submitUpiUtr(e) {
       }),
     });
     const statusBox = document.getElementById('scanUpiStatusBox');
-    statusBox.className = 'alert alert-warning mt-3 mb-0 py-2 small';
-    statusBox.textContent = `UTR "${utr}" submitted to counter! Waiting for staff approval — printing will start automatically.`;
+    statusBox.className = 'alert alert-warning mt-3 mb-0 py-2 small d-flex align-items-center';
+    statusBox.innerHTML = `<span class="spinner-border spinner-border-sm me-2 flex-shrink-0" role="status" aria-hidden="true"></span><span>UTR "<strong>${esc(utr)}</strong>" submitted to counter! Waiting for staff approval &mdash; printing will start automatically.</span>`;
     statusBox.classList.remove('d-none');
   } catch (err) {
     showAlert(err.message, 'danger');
   } finally {
+    setBtnLoading(btn, false);
     btn.disabled = false;
   }
 }
 
 async function showCompletedOrder(orderIdentifier) {
+  state.isPaymentBusy = false;
+  clearAllPayBtnLoading();
   stopCashPolling();
   stopUpiPolling();
   stopCameraScanner();
@@ -892,7 +1027,7 @@ async function showCompletedOrder(orderIdentifier) {
   if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
   await pollCompletedOrderStatus();
   if (state.pollTimer) clearInterval(state.pollTimer);
-  state.pollTimer = setInterval(pollCompletedOrderStatus, 2500);
+  state.pollTimer = setInterval(pollCompletedOrderStatus, 1200);
 }
 
 async function pollCompletedOrderStatus() {
@@ -975,10 +1110,18 @@ function renderPrintProgress(order) {
     .map((s, idx) => {
       const stepRank = idx + 1;
       let cls = '';
-      if (isErr && stepRank === 4) cls = 'failed';
-      else if (stepRank < rank || (jobStatus === 'completed' && stepRank === 5)) cls = 'done';
-      else if (stepRank === rank) cls = 'active';
-      return `<li class="${cls}">${esc(s.label)}</li>`;
+      let iconHtml = '<span class="text-muted flex-shrink-0">&bull;</span>';
+      if (isErr && stepRank === 4) {
+        cls = 'failed';
+        iconHtml = '<span class="fw-bold flex-shrink-0">&#10005;</span>';
+      } else if (stepRank < rank || (jobStatus === 'completed' && stepRank === 5)) {
+        cls = 'done';
+        iconHtml = '<span class="fw-bold flex-shrink-0">&#10003;</span>';
+      } else if (stepRank === rank) {
+        cls = 'active';
+        iconHtml = '<span class="spinner-border spinner-border-sm text-primary flex-shrink-0" role="status" aria-hidden="true"></span>';
+      }
+      return `<li class="${cls}">${iconHtml}<span>${esc(s.label)}</span></li>`;
     })
     .join('');
 
@@ -1001,6 +1144,8 @@ function resetToScanEntry() {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
   }
+  state.isPaymentBusy = false;
+  clearAllPayBtnLoading();
   state.barcode = null;
   state.preloadedOrder = null;
   state.orderUuid = null;

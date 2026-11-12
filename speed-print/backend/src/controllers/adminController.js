@@ -8,6 +8,7 @@ const razorpayConfig = require('../config/razorpay');
 const { generateToken, sha256Hex } = require('../utils/crypto');
 const { parseDecimalToPaise } = require('../utils/money');
 const printerService = require('../services/printerService');
+const pricingService = require('../services/pricingService');
 const localPrinterService = require('../services/localPrinterService');
 const orderService = require('../services/orderService');
 const paymentService = require('../services/paymentService');
@@ -1180,6 +1181,7 @@ async function createPricingRule(req, res, next) {
         userAgent: req.headers['user-agent'],
         details: body,
       });
+      pricingService.invalidatePricingCache();
       const rows = await db.query('SELECT * FROM print_pricing WHERE id = ?', [resInsert.insertId]);
       return res.status(201).json({ rule: rows[0] });
     } catch (err) {
@@ -1231,6 +1233,7 @@ async function updatePricingRule(req, res, next) {
       userAgent: req.headers['user-agent'],
       details: body,
     });
+    pricingService.invalidatePricingCache();
     const rows = await db.query('SELECT * FROM print_pricing WHERE id = ?', [id]);
     return res.json({ rule: rows[0] });
   } catch (err) {
@@ -1272,6 +1275,7 @@ async function bulkUpdatePricing(req, res, next) {
         conn,
       });
     });
+    pricingService.invalidatePricingCache();
     return res.json({ ok: true, updatedCount: rules.length });
   } catch (err) {
     return next(err);
@@ -1308,13 +1312,20 @@ async function updateSystemSettings(req, res, next) {
       'upi_vpa',
       'upi_merchant_name',
     ]);
+    const settingUpdateTasks = [];
     for (const [k, v] of Object.entries(updates)) {
       if (!allowedKeys.has(k)) continue;
-      await db.query(
-        `UPDATE system_settings SET setting_value = ?, updated_by = ? WHERE setting_key = ? `,
-        [String(v), req.user.id, k]
+      settingUpdateTasks.push(
+        db.query(
+          `UPDATE system_settings SET setting_value = ?, updated_by = ? WHERE setting_key = ? `,
+          [String(v), req.user.id, k]
+        )
       );
     }
+    if (settingUpdateTasks.length > 0) {
+      await Promise.all(settingUpdateTasks);
+    }
+    pricingService.invalidatePricingCache();
     await logAdminActivity({
       userId: req.user.id,
       action: 'SETTINGS_UPDATED',

@@ -47,23 +47,32 @@
         document.getElementById('tSummary').innerHTML = `
           <div class="sp-price-row"><span>Printer</span><strong>${esc(data.printerName || '-')}</strong></div>
           <div class="sp-price-row"><span>Configuration</span><strong>${esc(
-            String(data.colorMode || '').toUpperCase()
-          )} &bull; ${esc(data.paperSize)} &bull; ${esc(data.sides)} &bull; ${Number(
+          String(data.colorMode || '').toUpperCase()
+        )} &bull; ${esc(data.paperSize)} &bull; ${esc(data.sides)} &bull; ${Number(
           data.copies || 1
         )} copies</strong></div>
           <div class="sp-price-row"><span>Total Paid</span><strong>&#8377;${esc(
-            data.totalAmount
-          )}</strong></div>
+          data.totalAmount
+        )}</strong></div>
         `;
+        if (data.orderStatus === 'completed' || data.orderStatus === 'failed') {
+          return true;
+        }
+        return false;
       } catch (err) {
         loading.classList.add('d-none');
         errBox.textContent = err.message;
         errBox.classList.remove('d-none');
+        return false;
       }
     }
 
-    await load();
-    setInterval(load, 4000);
+    const done = await load();
+    if (!done) {
+      const timer = setInterval(async () => {
+        if (await load()) clearInterval(timer);
+      }, 2000);
+    }
   }
 
   initTracker();

@@ -4,7 +4,7 @@ const path = require('path');
 const db = require('../config/database');
 const env = require('../config/env');
 const logger = require('../config/logger');
-const { sha256File } = require('../utils/crypto');
+const { sha256File, sha256Hex } = require('../utils/crypto');
 
 function dbStorageEnabled() {
   return !env.isTest || process.env.FORCE_DB_DOC_STORAGE === 'true';
@@ -24,13 +24,13 @@ async function moveFileSafe(srcPath, destPath) {
   }
 }
 
-async function saveStoredDocument({ docKey, kind, filePath, sha256 = null }) {
-  if (!docKey || !filePath || !dbStorageEnabled()) {
+async function saveStoredDocument({ docKey, kind, filePath, contentBuffer = null, sha256 = null }) {
+  if (!docKey || (!filePath && !contentBuffer) || !dbStorageEnabled()) {
     return false;
   }
   try {
-    const content = await fsp.readFile(filePath);
-    const digest = sha256 || (await sha256File(filePath));
+    const content = contentBuffer || (await fsp.readFile(filePath));
+    const digest = sha256 || (contentBuffer ? sha256Hex(content) : await sha256File(filePath));
     await db.query(
       `INSERT INTO stored_documents (doc_key, kind, mime_type, byte_size, sha256, content)
        VALUES (?, ?, 'application/pdf', ?, ?, ?)
