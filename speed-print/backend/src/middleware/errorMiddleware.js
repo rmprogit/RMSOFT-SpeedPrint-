@@ -40,9 +40,13 @@ function errorHandler(err, req, res, _next) {
     });
   }
 
+  const isExplicitOperational503 = status === 503 && Boolean(err.code);
   return res.status(status).json({
     error: err.code || (status >= 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR'),
-    message: status >= 500 && env.isProd ? 'An internal server error occurred' : err.message,
+    message:
+      status >= 500 && env.isProd && !isExplicitOperational503
+        ? 'An internal server error occurred'
+        : err.message,
   });
 }
 

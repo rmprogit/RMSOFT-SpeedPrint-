@@ -42,12 +42,21 @@ function normalizePrinterRow(row) {
  * Never silently substitutes a B&W printer for Color or forces unsupported duplex/paper size.
  */
 async function selectPrinterForJob({ colorMode, paperSize, sides }) {
-  const rows = await db.query(
+  let rows = await db.query(
     `SELECT * FROM printers
      WHERE printer_type = ? AND is_enabled = 1
      ORDER BY is_default DESC, id ASC`,
     [colorMode]
   );
+  // A color printer can safely print B&W (monochrome) jobs when no dedicated B&W printer is enabled,
+  // whereas a B&W printer must NEVER be substituted for a Color job.
+  if (rows.length === 0 && colorMode === 'bw') {
+    rows = await db.query(
+      `SELECT * FROM printers
+       WHERE printer_type = 'color' AND is_enabled = 1
+       ORDER BY is_default DESC, id ASC`
+    );
+  }
   const candidates = rows.map(normalizePrinterRow);
 
   if (candidates.length === 0) {
