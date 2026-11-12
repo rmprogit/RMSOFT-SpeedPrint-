@@ -412,7 +412,7 @@ async function discoverPrinters(req, res, next) {
           printers = Array.isArray(resp?.printers) ? resp.printers : [];
           liveRefreshed = true;
           await db.query(
-            `UPDATE printer_agents SET discovered_printers_json = ? WHERE id = ?`,
+            `UPDATE printer_agents SET discovered_printers_json = ? WHERE id = ? `,
             [JSON.stringify(printers), agent.id]
           ).catch(() => { });
         } catch (e) {
@@ -582,27 +582,27 @@ async function controlPrinterSpooler(req, res, next) {
 
     if (body.action === 'pause') {
       await db.query(
-        `UPDATE printers SET status = 'paused', status_message = 'Paused via Admin Spooler Control' WHERE id = ?`,
+        `UPDATE printers SET status = 'paused', status_message = 'Paused via Admin Spooler Control' WHERE id = ? `,
         [id]
       );
     } else if (body.action === 'resume') {
       await db.query(
-        `UPDATE printers SET status = 'online', status_message = 'Resumed via Admin Spooler Control' WHERE id = ?`,
+        `UPDATE printers SET status = 'online', status_message = 'Resumed via Admin Spooler Control' WHERE id = ? `,
         [id]
       );
     }
 
     await logPrintEvent({
       printerId: id,
-      eventType: `SPOOLER_${body.action.toUpperCase()}`,
+      eventType: `SPOOLER_${ body.action.toUpperCase() }`,
       level: 'info',
-      message: `Executed spooler action "${body.action}" on ${printer.windows_printer_name}`,
+      message: `Executed spooler action "${body.action}" on ${ printer.windows_printer_name }`,
       details: body,
     });
 
     await logAdminActivity({
       userId: req.user.id,
-      action: `PRINTER_SPOOLER_${body.action.toUpperCase()}`,
+      action: `PRINTER_SPOOLER_${ body.action.toUpperCase() }`,
       entityType: 'printer',
       entityId: id,
       ipAddress: req.ip,
@@ -652,13 +652,13 @@ async function createPrinter(req, res, next) {
 
     const insertedId = await db.withTransaction(async (conn) => {
       if (body.isDefault) {
-        await conn.execute(`UPDATE printers SET is_default = 0 WHERE printer_type = ?`, [body.printerType]);
+        await conn.execute(`UPDATE printers SET is_default = 0 WHERE printer_type = ? `, [body.printerType]);
       }
       const [result] = await conn.execute(
         `INSERT INTO printers
-          (printer_code, display_name, windows_printer_name, driver_name, port_name, printer_type,
-           supports_color, supports_duplex, supported_paper_sizes, capabilities_json, is_enabled, is_default)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (printer_code, display_name, windows_printer_name, driver_name, port_name, printer_type,
+          supports_color, supports_duplex, supported_paper_sizes, capabilities_json, is_enabled, is_default)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           body.printerCode,
           body.displayName,
@@ -713,14 +713,14 @@ async function updatePrinter(req, res, next) {
 
     await db.withTransaction(async (conn) => {
       if (body.isDefault === true) {
-        await conn.execute(`UPDATE printers SET is_default = 0 WHERE printer_type = ? AND id != ?`, [nextType, id]);
+        await conn.execute(`UPDATE printers SET is_default = 0 WHERE printer_type = ? AND id != ? `, [nextType, id]);
       }
       await conn.execute(
         `UPDATE printers
          SET printer_code = ?, display_name = ?, windows_printer_name = ?, driver_name = ?, port_name = ?,
-             printer_type = ?, supports_color = ?, supports_duplex = ?,
-             supported_paper_sizes = ?, capabilities_json = ?, is_enabled = ?, is_default = ?
-         WHERE id = ?`,
+      printer_type = ?, supports_color = ?, supports_duplex = ?,
+      supported_paper_sizes = ?, capabilities_json = ?, is_enabled = ?, is_default = ?
+        WHERE id = ? `,
         [
           body.printerCode ?? cur.printer_code,
           body.displayName ?? cur.display_name,
@@ -759,7 +759,7 @@ async function deletePrinter(req, res, next) {
   try {
     const id = Number(req.params.id);
     const activeJobs = await db.query(
-      `SELECT COUNT(*) AS cnt FROM print_jobs WHERE printer_id = ? AND status IN ('pending','claimed','downloading','spooling','printing')`,
+      `SELECT COUNT(*) AS cnt FROM print_jobs WHERE printer_id = ? AND status IN('pending', 'claimed', 'downloading', 'spooling', 'printing')`,
       [id]
     );
     if (Number(activeJobs[0]?.cnt || 0) > 0) {
@@ -843,7 +843,7 @@ async function testPrinter(req, res, next) {
         printerId: printer.id,
         eventType: 'TEST_PRINT_REQUESTED',
         level: 'info',
-        message: `Sent test print for ${printer.windows_printer_name} to ${sentCount} Print Agent(s)`,
+        message: `Sent test print for ${ printer.windows_printer_name } to ${ sentCount } Print Agent(s)`,
         details: testOptions,
       });
       await logAdminActivity({
@@ -859,7 +859,7 @@ async function testPrinter(req, res, next) {
       return res.json({
         ok: true,
         mode: 'agent',
-        message: `Test print command dispatched to ${printer.windows_printer_name} via Print Agent.`,
+        message: `Test print command dispatched to ${ printer.windows_printer_name } via Print Agent.`,
       });
     }
 
@@ -901,8 +901,8 @@ async function testPrinter(req, res, next) {
           list = list.filter((c) => new Date(c.createdAt || 0).getTime() >= cutoff).slice(-19);
           list.push(cmd);
           await conn.execute(
-            `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public)
-             VALUES ('pending_agent_commands', ?, 'json', 'Pending HTTP poll commands for counter print agents', 0)
+            `INSERT INTO system_settings(setting_key, setting_value, value_type, description, is_public)
+    VALUES('pending_agent_commands', ?, 'json', 'Pending HTTP poll commands for counter print agents', 0)
              ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
             [JSON.stringify(list)]
           );
@@ -912,7 +912,7 @@ async function testPrinter(req, res, next) {
           agentId: httpAgent.id,
           eventType: 'TEST_PRINT_REQUESTED',
           level: 'info',
-          message: `Queued HTTP test print for ${printer.windows_printer_name} on Print Agent ${httpAgent.agent_name}`,
+          message: `Queued HTTP test print for ${ printer.windows_printer_name } on Print Agent ${ httpAgent.agent_name } `,
           details: testOptions,
         });
         await logAdminActivity({
@@ -928,7 +928,7 @@ async function testPrinter(req, res, next) {
         return res.json({
           ok: true,
           mode: 'agent_http',
-          message: `Test print queued for ${printer.windows_printer_name} via ${httpAgent.agent_name}. It will print within ~4 seconds.`,
+          message: `Test print queued for ${ printer.windows_printer_name } via ${ httpAgent.agent_name }. It will print within ~4 seconds.`,
         });
       }
     }
@@ -940,7 +940,7 @@ async function testPrinter(req, res, next) {
           printerId: printer.id,
           eventType: 'TEST_PRINT_LOCAL_SENT',
           level: 'info',
-          message: `Executed local host test print for ${printer.windows_printer_name}`,
+          message: `Executed local host test print for ${ printer.windows_printer_name }`,
           details: localRes,
         });
         await logAdminActivity({
@@ -956,14 +956,14 @@ async function testPrinter(req, res, next) {
         return res.json({
           ok: true,
           mode: 'local_host',
-          message: `Test page sent directly to ${printer.windows_printer_name} via SumatraPDF.`,
+          message: `Test page sent directly to ${ printer.windows_printer_name } via SumatraPDF.`,
         });
       } catch (err) {
         await logPrintEvent({
           printerId: printer.id,
           eventType: 'TEST_PRINT_FAILED',
           level: 'error',
-          message: `Local host test print failed: ${err.message}`,
+          message: `Local host test print failed: ${ err.message } `,
         });
         err.statusCode = 500;
         throw err;
@@ -1001,7 +1001,7 @@ async function listAgents(req, res, next) {
   try {
     const agents = await db.query(
       `SELECT id, agent_code, agent_name, hostname, token_prefix, status, is_paused,
-              app_version, discovered_printers_json, last_ip, last_heartbeat_at, revoked_at, created_at
+      app_version, discovered_printers_json, last_ip, last_heartbeat_at, revoked_at, created_at
        FROM printer_agents
        ORDER BY id DESC`
     );
@@ -1039,13 +1039,13 @@ const registerAgentSchema = z.object({
 async function registerAgent(req, res, next) {
   try {
     const body = registerAgentSchema.parse(req.body);
-    const rawToken = `sp_agent_${generateToken(24)}`;
+    const rawToken = `sp_agent_${ generateToken(24) } `;
     const tokenHash = sha256Hex(rawToken);
     const tokenPrefix = rawToken.slice(0, 14);
 
     const result = await db.query(
-      `INSERT INTO printer_agents (agent_code, agent_name, token_prefix, token_hash, status, created_by)
-       VALUES (?, ?, ?, ?, 'active', ?)`,
+      `INSERT INTO printer_agents(agent_code, agent_name, token_prefix, token_hash, status, created_by)
+    VALUES(?, ?, ?, ?, 'active', ?)`,
       [body.agentCode, body.agentName, tokenPrefix, tokenHash, req.user.id]
     );
 
@@ -1083,7 +1083,7 @@ async function setAgentState(req, res, next) {
       agentSocket.sendToAgent(agentId, { type: 'command:resume' });
     } else if (mode === 'revoke') {
       await db.query(
-        `UPDATE printer_agents SET status = 'revoked', revoked_at = NOW(), revoked_by = ? WHERE id = ?`,
+        `UPDATE printer_agents SET status = 'revoked', revoked_at = NOW(), revoked_by = ? WHERE id = ? `,
         [req.user.id, agentId]
       );
       agentSocket.disconnectAgent(agentId);
@@ -1093,7 +1093,7 @@ async function setAgentState(req, res, next) {
 
     await logAdminActivity({
       userId: req.user.id,
-      action: `AGENT_${mode.toUpperCase()}`,
+      action: `AGENT_${ mode.toUpperCase() } `,
       entityType: 'printer_agent',
       entityId: agentId,
       ipAddress: req.ip,
@@ -1157,8 +1157,8 @@ async function createPricingRule(req, res, next) {
     try {
       const resInsert = await db.query(
         `INSERT INTO print_pricing
-          (color_mode, sides, paper_size, pricing_unit, unit_price, min_order_amount, discount_percent, is_active, updated_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (color_mode, sides, paper_size, pricing_unit, unit_price, min_order_amount, discount_percent, is_active, updated_by)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           body.colorMode,
           body.sides,
@@ -1186,7 +1186,7 @@ async function createPricingRule(req, res, next) {
       if (err.code === 'ER_DUP_ENTRY') {
         return res.status(409).json({
           error: 'PRICING_RULE_EXISTS',
-          message: `A rule for ${body.paperSize} ${body.colorMode.toUpperCase()} (${body.sides}) already exists. Edit the existing row instead.`,
+          message: `A rule for ${ body.paperSize } ${ body.colorMode.toUpperCase() } (${ body.sides }) already exists.Edit the existing row instead.`,
         });
       }
       throw err;
@@ -1211,7 +1211,7 @@ async function updatePricingRule(req, res, next) {
     await db.query(
       `UPDATE print_pricing
        SET pricing_unit = ?, unit_price = ?, min_order_amount = ?, discount_percent = ?, is_active = ?, updated_by = ?
-       WHERE id = ?`,
+      WHERE id = ? `,
       [
         body.pricingUnit,
         body.unitPrice,
@@ -1250,7 +1250,7 @@ async function bulkUpdatePricing(req, res, next) {
         await conn.execute(
           `UPDATE print_pricing
            SET pricing_unit = ?, unit_price = ?, min_order_amount = ?, discount_percent = ?, is_active = ?, updated_by = ?
-           WHERE id = ?`,
+      WHERE id = ? `,
           [
             r.pricingUnit,
             r.unitPrice,
@@ -1311,7 +1311,7 @@ async function updateSystemSettings(req, res, next) {
     for (const [k, v] of Object.entries(updates)) {
       if (!allowedKeys.has(k)) continue;
       await db.query(
-        `UPDATE system_settings SET setting_value = ?, updated_by = ? WHERE setting_key = ?`,
+        `UPDATE system_settings SET setting_value = ?, updated_by = ? WHERE setting_key = ? `,
         [String(v), req.user.id, k]
       );
     }
@@ -1451,8 +1451,8 @@ async function updateBarcode(req, res, next) {
     await db.query(
       `UPDATE print_barcodes
        SET title = ?, description = ?, is_active = ?, allow_customer_config = ?, auto_print_on_pay = ?,
-           custom_unit_price = ?, fixed_amount = ?, max_uses = ?
-       WHERE id = ?`,
+      custom_unit_price = ?, fixed_amount = ?, max_uses = ?
+        WHERE id = ? `,
       [
         body.title ?? cur.title,
         body.description !== undefined ? body.description : cur.description,
@@ -1519,7 +1519,7 @@ async function getPaymentGatewaySettings(req, res, next) {
     const rows = await db.query(
       `SELECT setting_key, setting_value
        FROM system_settings
-       WHERE setting_key IN ('cash_counter_enabled', 'upi_fallback_enabled', 'upi_vpa', 'upi_merchant_name')`
+       WHERE setting_key IN('cash_counter_enabled', 'upi_fallback_enabled', 'upi_vpa', 'upi_merchant_name')`
     );
     const upi = Object.fromEntries(rows.map((r) => [r.setting_key, r.setting_value]));
     return res.json({
@@ -1530,7 +1530,7 @@ async function getPaymentGatewaySettings(req, res, next) {
         hasWebhookSecret: Boolean(creds.webhookSecret),
         mode: creds.mode,
         source: creds.source,
-        webhookUrl: `${env.appBaseUrl}/api/payment/webhook`,
+        webhookUrl: `${ env.appBaseUrl } /api/payment / webhook`,
       },
       cash: {
         enabled:
@@ -1573,32 +1573,32 @@ async function updatePaymentGatewaySettings(req, res, next) {
 
     if (body.cashCounterEnabled !== undefined) {
       await db.query(
-        `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public, updated_by)
-         VALUES ('cash_counter_enabled', ?, 'boolean', 'Enable pay-by-cash at shop counter with staff confirmation', 1, ?)
+        `INSERT INTO system_settings(setting_key, setting_value, value_type, description, is_public, updated_by)
+    VALUES('cash_counter_enabled', ?, 'boolean', 'Enable pay-by-cash at shop counter with staff confirmation', 1, ?)
          ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_by = VALUES(updated_by)`,
         [String(Boolean(body.cashCounterEnabled)), req.user.id]
       );
     }
     if (body.upiFallbackEnabled !== undefined) {
       await db.query(
-        `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public, updated_by)
-         VALUES ('upi_fallback_enabled', ?, 'boolean', 'Enable merchant UPI QR fallback', 1, ?)
+        `INSERT INTO system_settings(setting_key, setting_value, value_type, description, is_public, updated_by)
+    VALUES('upi_fallback_enabled', ?, 'boolean', 'Enable merchant UPI QR fallback', 1, ?)
          ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_by = VALUES(updated_by)`,
         [String(Boolean(body.upiFallbackEnabled)), req.user.id]
       );
     }
     if (body.upiVpa !== undefined) {
       await db.query(
-        `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public, updated_by)
-         VALUES ('upi_vpa', ?, 'string', 'Merchant UPI VPA ID', 1, ?)
+        `INSERT INTO system_settings(setting_key, setting_value, value_type, description, is_public, updated_by)
+    VALUES('upi_vpa', ?, 'string', 'Merchant UPI VPA ID', 1, ?)
          ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_by = VALUES(updated_by)`,
         [body.upiVpa, req.user.id]
       );
     }
     if (body.upiMerchantName !== undefined) {
       await db.query(
-        `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public, updated_by)
-         VALUES ('upi_merchant_name', ?, 'string', 'Merchant display name on UPI QR', 1, ?)
+        `INSERT INTO system_settings(setting_key, setting_value, value_type, description, is_public, updated_by)
+    VALUES('upi_merchant_name', ?, 'string', 'Merchant display name on UPI QR', 1, ?)
          ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_by = VALUES(updated_by)`,
         [body.upiMerchantName, req.user.id]
       );
@@ -1650,18 +1650,18 @@ async function listPayments(req, res, next) {
     const [payments, webhooks] = await Promise.all([
       db.query(
         `SELECT p.*, o.order_number, o.order_uuid, o.order_status, o.payment_status AS order_payment_status,
-                c.name AS customer_name, c.phone AS customer_phone
+      c.name AS customer_name, c.phone AS customer_phone
          FROM print_payments p
          JOIN print_orders o ON o.id = p.order_id
          LEFT JOIN customers c ON c.id = o.customer_id
-         ${statusFilter}
+         ${ statusFilter }
          ORDER BY p.id DESC
          LIMIT 120`,
         params
       ),
       db.query(
         `SELECT id, event_id, event_type, razorpay_order_id, razorpay_payment_id,
-                signature_valid, processing_status, error_message, processed_at, created_at
+      signature_valid, processing_status, error_message, processed_at, created_at
          FROM payment_webhook_events
          ORDER BY id DESC
          LIMIT 50`
@@ -1741,11 +1741,11 @@ async function refundPayment(req, res, next) {
       await conn.execute(
         `UPDATE print_payments
          SET status = 'refunded', refund_id = ?, refund_amount = ?, refunded_at = NOW()
-         WHERE id = ?`,
+         WHERE id = ? `,
         [refund.id, payment.amount, payment.id]
       );
       await conn.execute(
-        `UPDATE print_orders SET payment_status = 'refunded' WHERE id = ?`,
+        `UPDATE print_orders SET payment_status = 'refunded' WHERE id = ? `,
         [payment.order_id]
       );
       await logAdminActivity({
@@ -1774,7 +1774,7 @@ async function listUsers(req, res, next) {
   try {
     const users = await db.query(
       `SELECT id, full_name, email, role, is_active, failed_login_attempts,
-              locked_until, last_login_at, last_login_ip, created_at
+      locked_until, last_login_at, last_login_ip, created_at
        FROM users
        ORDER BY id ASC`
     );
@@ -1800,7 +1800,7 @@ async function createUser(req, res, next) {
     let insertId;
     try {
       const result = await db.query(
-        `INSERT INTO users (full_name, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO users(full_name, email, password_hash, role, is_active) VALUES(?, ?, ?, ?, ?)`,
         [body.fullName, normalizedEmail, passHash, body.role, body.isActive ? 1 : 0]
       );
       insertId = result.insertId;
@@ -1866,9 +1866,9 @@ async function updateUser(req, res, next) {
     await db.query(
       `UPDATE users
        SET full_name = ?, role = ?, is_active = ?, password_hash = ?,
-           failed_login_attempts = IF(? = 1, 0, failed_login_attempts),
-           locked_until = IF(? = 1, NULL, locked_until)
-       WHERE id = ?`,
+      failed_login_attempts = IF(? = 1, 0, failed_login_attempts),
+      locked_until = IF(? = 1, NULL, locked_until)
+       WHERE id = ? `,
       [
         body.fullName ?? target.full_name,
         body.role ?? target.role,
@@ -1914,7 +1914,7 @@ async function getAuditLogs(req, res, next) {
         `SELECT a.*, u.full_name, u.email
          FROM admin_activity_logs a
          LEFT JOIN users u ON u.id = a.user_id
-         WHERE a.action IN ('AUTH_LOGIN', 'AUTH_LOGOUT', 'AUTH_PASSWORD_CHANGED')
+         WHERE a.action IN('AUTH_LOGIN', 'AUTH_LOGOUT', 'AUTH_PASSWORD_CHANGED')
          ORDER BY a.id DESC LIMIT 100`
       );
       return res.json({ logs });
@@ -1944,7 +1944,7 @@ async function getAuditLogs(req, res, next) {
          FROM print_logs l
          LEFT JOIN print_orders o ON o.id = l.order_id
          LEFT JOIN printers pr ON pr.id = l.printer_id
-         WHERE l.level IN ('warn', 'error')
+         WHERE l.level IN('warn', 'error')
          ORDER BY l.id DESC LIMIT 100`
       );
       return res.json({ logs });

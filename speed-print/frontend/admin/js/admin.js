@@ -237,15 +237,14 @@ function syncOrderQuickChips() {
   document.querySelectorAll('.order-quick-chip').forEach((btn) => {
     const match = btn.dataset.chip === activeChip;
     const isDanger = btn.dataset.chip === 'uncertain';
-    btn.className = `btn btn-sm ad-filter-chip order-quick-chip ${
-      match
+    btn.className = `btn btn-sm ad-filter-chip order-quick-chip ${match
         ? isDanger
           ? 'btn-danger'
           : 'btn-primary'
         : isDanger
           ? 'btn-outline-danger'
           : 'btn-outline-secondary'
-    }`;
+      }`;
   });
 }
 
@@ -800,8 +799,8 @@ async function runPrinterDiscovery() {
       const statusBadge = ag.wsConnected
         ? '<span class="badge bg-success ms-1">Online</span>'
         : ag.httpConnected || recentHb
-          ? '<span class="badge bg-success ms-1">Online (HTTP)</span>'
-          : '<span class="badge bg-secondary ms-1">Offline</span>';
+        ? '<span class="badge bg-success ms-1">Online (HTTP)</span>'
+        : '<span class="badge bg-secondary ms-1">Offline</span>';
       const header = `<div class="fw-bold mb-1 mt-3">Counter PC: ${esc(ag.agentName)} ${statusBadge}</div>`;
       if (ag.printers && ag.printers.length > 0) {
         sections.push(header + renderDiscoveredPrinterTable(ag.printers, `agent_${ag.agentId}`));
@@ -1450,8 +1449,8 @@ async function loadPayments() {
             </div>
             <div class="d-flex gap-2 flex-wrap">
               ${can('payments:approve')
-                ? `<button type="button" class="btn btn-success fw-bold flex-fill approve-counter-btn" data-id="${p.id}">${approveLabel}</button>`
-                : '<span class="small text-muted">Requires Admin/Operator approval</span>'}
+            ? `<button type="button" class="btn btn-success fw-bold flex-fill approve-counter-btn" data-id="${p.id}">${approveLabel}</button>`
+            : '<span class="small text-muted">Requires Admin/Operator approval</span>'}
               <button type="button" class="btn btn-outline-secondary open-order-link" data-ref="${esc(orderRef)}">Inspect Order</button>
             </div>
           </div>
@@ -1572,12 +1571,12 @@ function renderPaymentsTable() {
           <td class="small text-muted text-nowrap">${timeStr}</td>
           <td>
             ${isCounterPending && can('payments:approve')
-              ? `<button type="button" class="btn btn-sm btn-success fw-semibold approve-counter-btn text-nowrap" data-id="${p.id}">${p.method === 'cash_counter' ? 'Confirm Cash' : 'Approve UPI'}</button>`
-              : isRzpPending
-                ? `<button type="button" class="btn btn-sm btn-outline-primary reconcile-btn text-nowrap" data-id="${p.id}">Check Status</button>`
-                : p.status === 'captured' && p.razorpay_payment_id && !String(p.razorpay_payment_id).startsWith('counter_') && can('payments:refund')
-                  ? `<button type="button" class="btn btn-sm btn-outline-danger refund-btn" data-id="${p.id}">Refund</button>`
-                  : '<span class="text-muted small">-</span>'}
+            ? `<button type="button" class="btn btn-sm btn-success fw-semibold approve-counter-btn text-nowrap" data-id="${p.id}">${p.method === 'cash_counter' ? 'Confirm Cash' : 'Approve UPI'}</button>`
+            : isRzpPending
+              ? `<button type="button" class="btn btn-sm btn-outline-primary reconcile-btn text-nowrap" data-id="${p.id}">Check Status</button>`
+              : p.status === 'captured' && p.razorpay_payment_id && !String(p.razorpay_payment_id).startsWith('counter_') && can('payments:refund')
+                ? `<button type="button" class="btn btn-sm btn-outline-danger refund-btn" data-id="${p.id}">Refund</button>`
+                : '<span class="text-muted small">-</span>'}
           </td>
         </tr>`;
       })
