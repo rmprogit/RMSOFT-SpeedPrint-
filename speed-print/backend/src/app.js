@@ -162,7 +162,9 @@ app.use('/vendor/chartjs', express.static(path.join(nmDir, 'chart.js/dist')));
 // Static Frontends (Customer Kiosk at /, Admin Dashboard at /admin)
 // Note: storage/ directory is intentionally NEVER mounted statically!
 const frontendRoot = path.resolve(__dirname, '../../frontend');
+const publicDownloadsDir = path.resolve(__dirname, '../../../public/downloads');
 app.get('/scan', (_req, res) => res.sendFile(path.join(frontendRoot, 'customer/scan.html')));
+app.use('/downloads', express.static(publicDownloadsDir));
 app.use('/assets', express.static(path.join(frontendRoot, 'assets')));
 app.use('/admin', express.static(path.join(frontendRoot, 'admin'), { extensions: ['html'] }));
 app.use('/', express.static(path.join(frontendRoot, 'customer')));

@@ -55,8 +55,13 @@
         <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
           <small class="text-muted">Connect a remote shop Counter PC when printers are not plugged directly into this
             server.</small>
-          <button id="btnOpenRegisterAgent" type="button" class="btn btn-dark btn-sm fw-semibold perm-write"
-            data-req-perm="agents:write">+ Register Print Agent</button>
+          <div class="d-flex gap-2 flex-wrap">
+            <button id="btnDownloadGenericInstaller" type="button" class="btn btn-outline-success btn-sm fw-semibold">
+              Download 1-Click Installer (.bat)
+            </button>
+            <button id="btnOpenRegisterAgent" type="button" class="btn btn-dark btn-sm fw-semibold perm-write"
+              data-req-perm="agents:write">+ Register Print Agent</button>
+          </div>
         </div>
         <div id="newAgentTokenBanner" class="alert alert-warning d-none"></div>
         <div class="table-responsive">

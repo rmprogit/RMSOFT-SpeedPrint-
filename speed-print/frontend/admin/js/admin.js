@@ -921,8 +921,12 @@ async function loadPrintersAndAgents() {
   if (agentsBody) {
     agentsBody.innerHTML =
       agents
-        .map(
-          (a) => `<tr>
+        .map((a) => {
+          const recentHb =
+            a.last_heartbeat_at && Date.now() - new Date(a.last_heartbeat_at).getTime() < 60000;
+          const isOnline = Boolean(a.wsConnected || recentHb);
+          const connLabel = a.wsConnected ? 'Online' : recentHb ? 'Online (HTTP)' : 'Offline';
+          return `<tr>
             <td>
               <div class="fw-bold">${esc(a.agent_name)}</div>
               <small class="text-muted">${esc(a.agent_code)}</small>
@@ -931,7 +935,7 @@ async function loadPrintersAndAgents() {
               <div>${esc(a.hostname || '-')}</div>
               ${Array.isArray(a.discovered_printers_json) && a.discovered_printers_json.length ? `<span class="badge bg-info-subtle text-info-emphasis">${a.discovered_printers_json.length} printer(s)</span>` : ''}
             </td>
-            <td><span class="badge bg-${a.wsConnected ? 'success' : 'secondary'}">${a.wsConnected ? 'Online' : 'Offline'}</span></td>
+            <td><span class="badge bg-${isOnline ? 'success' : 'secondary'}">${connLabel}</span></td>
             <td>
               <span class="badge bg-${a.status === 'active' ? 'success' : a.status === 'paused' ? 'warning text-dark' : 'danger'}">${esc(a.status)}</span>
               <div class="small text-muted">${fmtDate(a.last_heartbeat_at)}</div>
@@ -943,8 +947,8 @@ async function loadPrintersAndAgents() {
               : '<span class="text-muted small">Read-only</span>'
             }
             </td>
-          </tr>`
-        )
+          </tr>`;
+        })
         .join('') || '<tr><td colspan="5" class="text-muted text-center py-3">No remote Counter PC agents registered.</td></tr>';
   }
 }
@@ -1977,6 +1981,51 @@ onEl('testPrintForm', 'submit', async (e) => {
   }
 });
 
+function downloadOneClickAgentBat({ backendUrl, agentCode = '', agentToken = '' }) {
+  const cleanUrl = String(backendUrl || window.location.origin).replace(/["%&\r\n]/g, '').replace(/\/+$/, '');
+  const cleanCode = String(agentCode || '').replace(/["%&\r\n]/g, '').trim();
+  const cleanToken = String(agentToken || '').replace(/["%&\r\n]/g, '').trim();
+
+  const psArgs = [
+    `-BackendUrl '${cleanUrl}'`,
+    cleanCode ? `-AgentCode '${cleanCode}'` : '',
+    cleanToken ? `-AgentToken '${cleanToken}'` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const batLines = [
+    '@echo off',
+    'title RMSoftSpeed Print Agent - 1-Click Installer',
+    'echo Starting RMSoftSpeed 1-Click Print Agent Setup...',
+    `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $ps = Join-Path $env:TEMP 'rmsoftspeed-install-agent.ps1'; Invoke-WebRequest -UseBasicParsing -Uri '${cleanUrl}/downloads/install-print-agent.ps1' -OutFile $ps; & $ps ${psArgs}"`,
+    'echo.',
+    'pause',
+  ];
+
+  const blob = new Blob([batLines.join('\r\n') + '\r\n'], { type: 'application/x-bat' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = cleanCode
+    ? `RMSoftSpeed-Install-${cleanCode}.bat`
+    : 'RMSoftSpeed-Install-PrintAgent.bat';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+}
+
+onEl('btnDownloadGenericInstaller', 'click', () => {
+  const last = state.lastCreatedAgentCreds;
+  downloadOneClickAgentBat({
+    backendUrl: window.location.origin,
+    agentCode: last?.agentCode || '',
+    agentToken: last?.agentToken || '',
+  });
+  notifyToast('Downloaded 1-Click Windows Installer (.bat). Double-click it on the shop PC!', 'success');
+});
+
 onEl('btnOpenRegisterAgent', 'click', () => {
   document.getElementById('agentForm')?.reset();
   getModal('agentModal')?.show();
@@ -1994,14 +2043,22 @@ onEl('agentForm', 'submit', async (e) => {
       }),
     });
     getModal('agentModal')?.hide();
+    state.lastCreatedAgentCreds = {
+      backendUrl: window.location.origin,
+      agentCode: res.agentCode,
+      agentToken: res.agentToken,
+    };
     const banner = document.getElementById('newAgentTokenBanner');
     banner.innerHTML = `
       <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-2">
         <div>
-          <div class="fw-bold">One-Time Credentials Generated for ${esc(res.agentCode)}</div>
-          <div class="small">${esc(res.note)}</div>
+          <div class="fw-bold">1-Click Setup Ready for ${esc(res.agentCode)}</div>
+          <div class="small">Click <strong>Download 1-Click Installer (.bat)</strong>, then double-click that file on the shop Windows PC. It installs Node.js, SumatraPDF, and auto-start automatically!</div>
         </div>
-        <button type="button" class="btn btn-sm btn-dark fw-semibold copy-agent-env-btn">Copy .env Config</button>
+        <div class="d-flex gap-2 flex-wrap">
+          <button type="button" class="btn btn-sm btn-success fw-bold download-agent-bat-btn">Download 1-Click Installer (.bat)</button>
+          <button type="button" class="btn btn-sm btn-dark fw-semibold copy-agent-env-btn">Copy .env Config</button>
+        </div>
       </div>
       <pre id="agentEnvBlock" class="bg-dark text-light p-2 rounded small mb-0">BACKEND_URL=${esc(window.location.origin)}
 AGENT_CODE=${esc(res.agentCode)}
@@ -2381,6 +2438,18 @@ document.body.addEventListener('click', async (e) => {
       const show = inp.type === 'password';
       inp.type = show ? 'text' : 'password';
       pwdToggleBtn.textContent = show ? 'Hide' : 'Show';
+    }
+    return;
+  }
+
+  const downloadAgentBatBtn = e.target.closest('.download-agent-bat-btn');
+  if (downloadAgentBatBtn) {
+    const creds = state.lastCreatedAgentCreds;
+    if (creds && creds.agentToken) {
+      downloadOneClickAgentBat(creds);
+      notifyToast('1-Click Windows Installer (.bat) downloaded! Double-click it on the shop PC.', 'success');
+    } else {
+      notifyToast('Credentials expired from memory. Register a new agent to embed the token.', 'warning');
     }
     return;
   }
