@@ -251,9 +251,7 @@ function syncOrderQuickChips() {
 
 async function checkAuthAndBoot() {
   if (!state.token) {
-    document.getElementById('loginView').classList.remove('d-none');
-    document.getElementById('dashboardView').classList.add('d-none');
-    stopAutoRefresh();
+    _redirectToLogin();
     return;
   }
   try {
@@ -261,7 +259,6 @@ async function checkAuthAndBoot() {
     state.user = user;
     document.getElementById('sidebarUserName').textContent = user.fullName;
     document.getElementById('sidebarUserRole').textContent = user.role.replace('_', ' ');
-    document.getElementById('loginView').classList.add('d-none');
     document.getElementById('dashboardView').classList.remove('d-none');
     applyRbacVisibility();
     initPageQueryFilters();
@@ -284,8 +281,12 @@ function logout() {
   state.token = '';
   state.user = null;
   sessionStorage.removeItem('sp_admin_jwt');
-  document.getElementById('loginView').classList.remove('d-none');
-  document.getElementById('dashboardView').classList.add('d-none');
+  _redirectToLogin();
+}
+
+function _redirectToLogin() {
+  const next = encodeURIComponent(window.location.pathname + window.location.search);
+  window.location.replace('/admin/login.html?next=' + next);
 }
 
 function startAutoRefresh() {
@@ -1796,45 +1797,8 @@ document.querySelectorAll('.ad-nav-btn').forEach((link) => {
   });
 });
 
-onEl('btnToggleLoginPwd', 'click', () => {
-  const inp = document.getElementById('loginPassword');
-  const btn = document.getElementById('btnToggleLoginPwd');
-  const show = inp.type === 'password';
-  inp.type = show ? 'text' : 'password';
-  btn.textContent = show ? 'Hide' : 'Show';
-});
+// Login form is now handled in /admin/login.html + /admin/js/login.js
 
-onEl('loginForm', 'submit', async (e) => {
-  e.preventDefault();
-  const alertEl = document.getElementById('loginAlert');
-  const submitBtn = document.getElementById('btnLoginSubmit');
-  alertEl.classList.add('d-none');
-  if (submitBtn) {
-    submitBtn.disabled = true;
-    submitBtn.textContent = 'Signing in...';
-  }
-  try {
-    const data = await api('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: document.getElementById('loginEmail').value.trim(),
-        password: document.getElementById('loginPassword').value,
-      }),
-    });
-    state.token = data.token;
-    sessionStorage.setItem('sp_admin_jwt', data.token);
-    await checkAuthAndBoot();
-  } catch (err) {
-    alertEl.textContent = err.message;
-    alertEl.classList.remove('d-none');
-  } finally {
-    if (submitBtn) {
-      submitBtn.disabled = false;
-      submitBtn.textContent = 'Sign In to Admin Panel';
-    }
-  }
-});
 
 onEl('btnLogout', 'click', logout);
 onEl('btnLogoutMobile', 'click', logout);

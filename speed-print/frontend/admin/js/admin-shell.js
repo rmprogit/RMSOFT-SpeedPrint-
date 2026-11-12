@@ -83,41 +83,6 @@
   };
 
   const shellHtml = `
-    <!-- LOGIN VIEW -->
-    <div id="loginView" class="ad-login-wrap">
-      <div class="ad-login-card">
-        <div class="mb-4 text-center">
-          <span class="badge bg-primary-subtle text-primary border border-primary-subtle mb-2 px-3 py-2 fw-bold">ADMIN PORTAL</span>
-          <h3 class="fw-bold mb-1">RMSoftSpeed</h3>
-          <p class="text-muted small mb-0">Sign in to manage orders, counter cash approvals, printers &amp; pricing</p>
-        </div>
-        <div id="loginAlert" class="alert alert-danger d-none small"></div>
-        <form id="loginForm">
-          <div class="mb-3">
-            <label class="form-label fw-semibold" for="loginEmail">Admin Email</label>
-            <input id="loginEmail" type="email" class="form-control form-control-lg" placeholder="admin@example.com" required autocomplete="username" />
-          </div>
-          <div class="mb-4">
-            <label class="form-label fw-semibold" for="loginPassword">Password</label>
-            <div class="input-group input-group-lg">
-              <input id="loginPassword" type="password" class="form-control" placeholder="Enter your password" required autocomplete="current-password" />
-              <button id="btnToggleLoginPwd" type="button" class="btn btn-outline-secondary fs-6">Show</button>
-            </div>
-          </div>
-          <button id="btnLoginSubmit" type="submit" class="btn btn-primary btn-lg w-100 fw-bold">
-            Sign In to Admin Panel
-          </button>
-        </form>
-        <div class="text-center text-muted mt-3" style="font-size: 0.78rem;">
-          Need help? Check your backend <code>.env</code> for default admin credentials.
-        </div>
-        <div class="d-flex justify-content-between mt-3 pt-3 border-top small">
-          <a href="/" class="text-decoration-none fw-semibold">&larr; Customer Kiosk</a>
-          <a href="/scan.html" class="text-decoration-none fw-semibold">Scan-to-Print Page &rarr;</a>
-        </div>
-      </div>
-    </div>
-
     <!-- DASHBOARD SHELL -->
     <div id="dashboardView" class="ad-shell d-none">
       <aside class="ad-sidebar">
