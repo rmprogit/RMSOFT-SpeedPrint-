@@ -1,0 +1,431 @@
+const fs = require('fs');
+const db = require('../config/database');
+const queueService = require('./queueService');
+const printerService = require('./printerService');
+const printBarcodeService = require('./printBarcodeService');
+const { logAdminActivity, logPrintEvent } = require('./auditService');
+
+async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null, trackingToken = null }) {
+  const rows = await db.query(
+    `SELECT o.*,
+            b.barcode_value, b.barcode_format, b.qr_payload, b.tracking_token,
+            p.display_name AS printer_display_name, p.printer_type,
+            pay.razorpay_order_id, pay.razorpay_payment_id, pay.status AS gateway_payment_status, pay.method AS payment_method
+     FROM print_orders o
+     LEFT JOIN barcode_records b ON b.order_id = o.id
+     LEFT JOIN printers p ON p.id = o.assigned_printer_id
+     LEFT JOIN print_payments pay ON pay.order_id = o.id
+     WHERE (o.order_uuid = ? OR o.order_number = ?)
+     ORDER BY pay.id DESC
+     LIMIT 1`,
+    [orderIdentifier, orderIdentifier]
+  );
+
+  if (rows.length === 0) {
+    const err = new Error('Order not found');
+    err.statusCode = 404;
+    err.code = 'ORDER_NOT_FOUND';
+    throw err;
+  }
+  const order = rows[0];
+
+  const authorizedBySession = sessionTokenHash && order.session_token_hash === sessionTokenHash;
+  const authorizedByTrackingToken = trackingToken && order.tracking_token && order.tracking_token === trackingToken;
+
+  if (!authorizedBySession && !authorizedByTrackingToken) {
+    const err = new Error('Unauthorized to view this order');
+    err.statusCode = 403;
+    err.code = 'ORDER_ACCESS_DENIED';
+    throw err;
+  }
+
+  const jobs = await db.query(
+    `SELECT id, job_number, status, spooler_job_id, error_code, error_message, requires_manual_recovery,
+            claimed_at, spooled_at, completed_at, created_at
+     FROM print_jobs
+     WHERE order_id = ?
+     ORDER BY id DESC`,
+    [order.id]
+  );
+
+  const items = await db.query(
+    `SELECT original_filename, total_pages, page_range_spec, selected_page_count,
+            color_mode, paper_size, sides, copies, printable_pages, physical_sheets
+     FROM print_order_items
+     WHERE order_id = ?`,
+    [order.id]
+  );
+
+  // Never expose internal filesystem paths or raw session hashes
+  return {
+    orderUuid: order.order_uuid,
+    orderNumber: order.order_number,
+    orderStatus: order.order_status,
+    paymentStatus: order.payment_status,
+    gatewayPaymentStatus: order.gateway_payment_status,
+    razorpayOrderId: order.razorpay_order_id,
+    razorpayPaymentId: order.razorpay_payment_id,
+    paymentMethod: order.payment_method,
+    colorMode: order.color_mode,
+    paperSize: order.paper_size,
+    sides: order.sides,
+    copies: order.copies,
+    pageRangeSpec: order.page_range_spec,
+    totalPdfPages: order.total_pdf_pages,
+    selectedPageCount: order.selected_page_count,
+    printablePages: order.printable_pages,
+    physicalSheets: order.physical_sheets,
+    pricingUnit: order.pricing_unit,
+    unitPrice: order.unit_price,
+    subtotalAmount: order.subtotal_amount,
+    discountAmount: order.discount_amount,
+    minOrderAdjustment: order.min_order_adjustment,
+    taxableAmount: order.taxable_amount,
+    gstRate: order.gst_rate,
+    gstAmount: order.gst_amount,
+    totalAmount: order.total_amount,
+    currency: order.currency,
+    printerName: order.printer_display_name,
+    barcode: order.barcode_value
+      ? {
+          value: order.barcode_value,
+          format: order.barcode_format,
+          qrPayload: order.qr_payload,
+        }
+      : null,
+    items,
+    jobs,
+    paidAt: order.paid_at,
+    completedAt: order.completed_at,
+    createdAt: order.created_at,
+  };
+}
+
+/**
+ * Admin-only barcode scan lookup.
+ */
+async function scanBarcodeForAdmin({ barcodeValue, adminUserId, ipAddress, userAgent }) {
+  const rows = await db.query(
+    `SELECT b.*, o.id AS order_id, o.order_uuid, o.order_number, o.order_status, o.payment_status,
+            o.total_amount, o.color_mode, o.paper_size, o.sides, o.copies, o.printable_pages, o.physical_sheets,
+            o.paid_at, o.completed_at, o.created_at,
+            c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email,
+            pay.razorpay_order_id, pay.razorpay_payment_id, pay.status AS pay_status
+     FROM barcode_records b
+     JOIN print_orders o ON o.id = b.order_id
+     JOIN customers c ON c.id = o.customer_id
+     LEFT JOIN print_payments pay ON pay.order_id = o.id
+     WHERE b.barcode_value = ?
+     ORDER BY pay.id DESC
+     LIMIT 1`,
+    [barcodeValue]
+  );
+
+  if (rows.length === 0) {
+    const pb = await printBarcodeService.getBarcodeByCode(barcodeValue).catch(() => null);
+    if (pb) {
+      await logAdminActivity({
+        userId: adminUserId,
+        action: 'PRINT_BARCODE_SCAN_LOOKUP',
+        entityType: 'print_barcode',
+        entityId: pb.barcode_code,
+        ipAddress,
+        userAgent,
+        details: { barcodeType: pb.barcode_type, orderId: pb.order_id },
+      });
+      return {
+        kind: 'print_barcode',
+        printBarcode: pb,
+      };
+    }
+
+    const err = new Error(`Barcode "${barcodeValue}" not found`);
+    err.statusCode = 404;
+    err.code = 'BARCODE_NOT_FOUND';
+    throw err;
+  }
+
+  const record = rows[0];
+  await db.query(
+    `UPDATE barcode_records
+     SET scan_count = scan_count + 1, last_scanned_at = NOW(), last_scanned_by = ?
+     WHERE id = ?`,
+    [adminUserId, record.id]
+  );
+
+  const [jobs, reprints, items] = await Promise.all([
+    db.query('SELECT * FROM print_jobs WHERE order_id = ? ORDER BY id DESC', [record.order_id]),
+    db.query(
+      `SELECT r.*, u.full_name AS approved_by_name
+       FROM reprint_logs r
+       JOIN users u ON u.id = r.approved_by
+       WHERE r.order_id = ?
+       ORDER BY r.id DESC`,
+      [record.order_id]
+    ),
+    db.query('SELECT * FROM print_order_items WHERE order_id = ?', [record.order_id]),
+  ]);
+
+  await logAdminActivity({
+    userId: adminUserId,
+    action: 'BARCODE_SCAN',
+    entityType: 'barcode_record',
+    entityId: barcodeValue,
+    ipAddress,
+    userAgent,
+    details: { orderId: record.order_id, paymentStatus: record.payment_status },
+  });
+
+  return {
+    order: record,
+    items,
+    jobs,
+    reprints,
+  };
+}
+
+/**
+ * Authorized Reprint:
+ * - Strictly refuses unpaid, failed, cancelled, or refunded orders.
+ * - Verifies PDF still exists on disk (has not been purged by retention job).
+ * - Writes audit + reprint log and enqueues new print_queue + print_jobs row inside transaction.
+ */
+async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddress, userAgent }) {
+  if (!reason || String(reason).trim().length < 3) {
+    const err = new Error('A clear reprint reason (minimum 3 characters) is required');
+    err.statusCode = 400;
+    err.code = 'REPRINT_REASON_REQUIRED';
+    throw err;
+  }
+
+  let jobToBroadcast = null;
+  const result = await db.withTransaction(async (conn) => {
+    const [orderRows] = await conn.execute(
+      `SELECT * FROM print_orders WHERE id = ? OR order_number = ? OR order_uuid = ? FOR UPDATE`,
+      [Number(orderIdentifier) || 0, String(orderIdentifier), String(orderIdentifier)]
+    );
+    if (orderRows.length === 0) {
+      const err = new Error('Order not found');
+      err.statusCode = 404;
+      err.code = 'ORDER_NOT_FOUND';
+      throw err;
+    }
+    const order = orderRows[0];
+
+    if (order.payment_status !== 'paid') {
+      await logAdminActivity({
+        userId: adminUserId,
+        action: 'ORDER_REPRINT_ATTEMPT',
+        entityType: 'print_order',
+        entityId: order.id,
+        ipAddress,
+        userAgent,
+        status: 'denied',
+        details: { reason, paymentStatus: order.payment_status },
+        conn,
+      });
+      const err = new Error(`Reprint denied: payment status is "${order.payment_status}", not verified paid`);
+      err.statusCode = 403;
+      err.code = 'REPRINT_PAYMENT_NOT_VERIFIED';
+      throw err;
+    }
+
+    const [capturedPayments] = await conn.execute(
+      `SELECT id FROM print_payments WHERE order_id = ? AND status = 'captured' LIMIT 1`,
+      [order.id]
+    );
+    if (capturedPayments.length === 0) {
+      const err = new Error('Reprint denied: no captured Razorpay transaction found for this order');
+      err.statusCode = 403;
+      err.code = 'REPRINT_NO_CAPTURED_PAYMENT';
+      throw err;
+    }
+
+    const [items] = await conn.execute(
+      'SELECT * FROM print_order_items WHERE order_id = ? ORDER BY id ASC LIMIT 1',
+      [order.id]
+    );
+    const item = items[0];
+    const pdfPath = item?.processed_pdf_path || item?.original_pdf_path;
+    if (!pdfPath || !fs.existsSync(pdfPath)) {
+      const err = new Error('Reprint unavailable: PDF file has already been purged under retention policy');
+      err.statusCode = 410;
+      err.code = 'DOCUMENT_PURGED';
+      throw err;
+    }
+
+    const [origJobs] = await conn.execute(
+      'SELECT id FROM print_jobs WHERE order_id = ? ORDER BY id ASC LIMIT 1',
+      [order.id]
+    );
+
+    const printer = await printerService.selectPrinterForJob({
+      colorMode: item.color_mode,
+      paperSize: item.paper_size,
+      sides: item.sides,
+    });
+
+    const [reprintRes] = await conn.execute(
+      `INSERT INTO reprint_logs
+        (order_id, original_job_id, requested_by, approved_by, reason, payment_verified, status)
+       VALUES (?, ?, ?, ?, ?, 1, 'authorized')`,
+      [order.id, origJobs[0]?.id || null, adminUserId, adminUserId, String(reason).trim().slice(0, 255)]
+    );
+    const reprintLogId = reprintRes.insertId;
+
+    const enqueued = await queueService.enqueuePrintJobInTx(conn, {
+      order,
+      orderItem: item,
+      printer,
+      isReprint: true,
+      reprintLogId,
+    });
+
+    await conn.execute(`UPDATE print_orders SET order_status = 'queued' WHERE id = ?`, [order.id]);
+
+    await logAdminActivity({
+      userId: adminUserId,
+      action: 'ORDER_REPRINT',
+      entityType: 'print_order',
+      entityId: order.order_number || order.id,
+      ipAddress,
+      userAgent,
+      status: 'success',
+      details: { reprintLogId, newJobNumber: enqueued.job.job_number, reason },
+      conn,
+    });
+
+    jobToBroadcast = enqueued.job;
+    return { reprintLogId, job: enqueued.job, orderNumber: order.order_number };
+  });
+
+  if (jobToBroadcast) {
+    queueService.notifyAgentsJobAvailable(jobToBroadcast);
+  }
+
+  return result;
+}
+
+/**
+ * Manual recovery for uncertain / stalled spooler jobs.
+ * Actions: 'confirm_printed' | 'retry_print' | 'mark_failed'
+ */
+async function recoverUncertainJob({ jobId, action, note, adminUserId, ipAddress, userAgent }) {
+  let jobToBroadcast = null;
+
+  const result = await db.withTransaction(async (conn) => {
+    const [jobs] = await conn.execute('SELECT * FROM print_jobs WHERE id = ? FOR UPDATE', [jobId]);
+    if (jobs.length === 0) {
+      const err = new Error('Print job not found');
+      err.statusCode = 404;
+      throw err;
+    }
+    const job = jobs[0];
+
+    if (!['uncertain', 'failed', 'printing', 'spooling'].includes(job.status)) {
+      const err = new Error(`Job status "${job.status}" cannot be manually recovered`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    if (action === 'confirm_printed') {
+      await conn.execute(
+        `UPDATE print_jobs
+         SET status = 'completed', requires_manual_recovery = 0, recovered_by = ?, recovery_note = ?, completed_at = NOW()
+         WHERE id = ?`,
+        [adminUserId, note || 'Admin confirmed physical output', job.id]
+      );
+      await conn.execute(`UPDATE print_queue SET status = 'completed' WHERE id = ?`, [job.queue_id]);
+      await conn.execute(
+        `UPDATE print_orders SET order_status = 'completed', completed_at = NOW() WHERE id = ?`,
+        [job.order_id]
+      );
+      await logPrintEvent({
+        printJobId: job.id,
+        orderId: job.order_id,
+        printerId: job.printer_id,
+        eventType: 'MANUAL_RECOVERY_CONFIRMED',
+        level: 'info',
+        message: `Admin confirmed job ${job.job_number} printed physically`,
+        details: { note, adminUserId },
+        conn,
+      });
+    } else if (action === 'mark_failed') {
+      await conn.execute(
+        `UPDATE print_jobs
+         SET status = 'failed', requires_manual_recovery = 0, recovered_by = ?, recovery_note = ?
+         WHERE id = ?`,
+        [adminUserId, note || 'Admin marked job failed', job.id]
+      );
+      await conn.execute(`UPDATE print_queue SET status = 'failed' WHERE id = ?`, [job.queue_id]);
+      await conn.execute(`UPDATE print_orders SET order_status = 'failed' WHERE id = ?`, [job.order_id]);
+      await logPrintEvent({
+        printJobId: job.id,
+        orderId: job.order_id,
+        printerId: job.printer_id,
+        eventType: 'MANUAL_RECOVERY_FAILED',
+        level: 'error',
+        message: `Admin marked job ${job.job_number} as failed: ${note || 'N/A'}`,
+        details: { note, adminUserId },
+        conn,
+      });
+    } else if (action === 'retry_print') {
+      // Re-queue same job safely only upon explicit admin instruction
+      await conn.execute(
+        `UPDATE print_jobs
+         SET status = 'pending', agent_id = NULL, spooler_job_id = NULL,
+             error_code = NULL, error_message = NULL,
+             requires_manual_recovery = 0, recovered_by = ?, recovery_note = ?
+         WHERE id = ?`,
+        [adminUserId, note || 'Admin authorized retry', job.id]
+      );
+      await conn.execute(
+        `UPDATE print_queue SET status = 'queued', attempts = attempts + 1 WHERE id = ?`,
+        [job.queue_id]
+      );
+      await conn.execute(`UPDATE print_orders SET order_status = 'queued' WHERE id = ?`, [job.order_id]);
+      const [refreshed] = await conn.execute('SELECT * FROM print_jobs WHERE id = ? LIMIT 1', [job.id]);
+      jobToBroadcast = refreshed[0];
+      await logPrintEvent({
+        printJobId: job.id,
+        orderId: job.order_id,
+        printerId: job.printer_id,
+        eventType: 'MANUAL_RECOVERY_RETRY',
+        level: 'warn',
+        message: `Admin re-queued job ${job.job_number} for printing`,
+        details: { note, adminUserId },
+        conn,
+      });
+    } else {
+      const err = new Error('Invalid recovery action');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    await logAdminActivity({
+      userId: adminUserId,
+      action: `JOB_RECOVERY_${action.toUpperCase()}`,
+      entityType: 'print_job',
+      entityId: job.job_number,
+      ipAddress,
+      userAgent,
+      details: { jobId: job.id, note },
+      conn,
+    });
+
+    return { jobId: job.id, action };
+  });
+
+  if (jobToBroadcast) {
+    queueService.notifyAgentsJobAvailable(jobToBroadcast);
+  }
+  return result;
+}
+
+module.exports = {
+  getCustomerOrderStatus,
+  scanBarcodeForAdmin,
+  authorizeReprint,
+  recoverUncertainJob,
+};
+

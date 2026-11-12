@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Audit &amp; Failure Logs – RMSoftSpeed Admin</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="/admin/css/admin.css" />
+</head>
+<body data-page="audit" data-page-perm="audit:read">
+  <main id="pageContent" class="d-none">
+    <div class="ad-panel" id="auditLogsPanel">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+        <div>
+          <h5 class="fw-bold mb-0">System Audit &amp; Print Failure History</h5>
+          <small class="text-muted">Switch tabs to inspect admin edits, staff logins, manual reprints, payments &amp; printer errors</small>
+        </div>
+        <div class="d-flex flex-wrap gap-1" role="group">
+          <button type="button" class="btn btn-outline-primary btn-sm active audit-sub-btn" data-audit="admin">Admin Activity</button>
+          <button type="button" class="btn btn-outline-primary btn-sm audit-sub-btn" data-audit="login">Login History</button>
+          <button type="button" class="btn btn-outline-primary btn-sm audit-sub-btn" data-audit="reprint">Reprint History</button>
+          <button type="button" class="btn btn-outline-primary btn-sm audit-sub-btn" data-audit="payment">Payment History</button>
+          <button type="button" class="btn btn-outline-danger btn-sm audit-sub-btn" data-audit="print_failures">Print Failures</button>
+        </div>
+      </div>
+      <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0" id="auditTable"></table>
+      </div>
+    </div>
+  </main>
+
+  <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+  <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
+  <script src="/assets/js/qrcode-helper.js"></script>
+  <script src="/admin/js/admin-shell.js"></script>
+  <script src="/admin/js/admin.js"></script>
+</body>
+</html>

@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Payments &amp; Cash Approvals – RMSoftSpeed Admin</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="/admin/css/admin.css" />
+</head>
+
+<body data-page="payments">
+  <main id="pageContent" class="d-none">
+    <!-- COUNTER CLEAR STATUS (shown when no cash/UPI orders are waiting) -->
+    <div id="counterEmptyNotice"
+      class="ad-panel mb-3 py-2 px-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
+      <div class="small text-success fw-semibold">
+        &#10003; No Cash or UPI payments waiting for approval right now.
+      </div>
+      <a href="/admin/gateway.html" class="btn btn-sm btn-outline-secondary fw-semibold">Payment Settings &rarr;</a>
+    </div>
+
+    <!-- PENDING COUNTER CASH & UPI APPROVAL CARDS -->
+    <div id="counterApprovalsPanel" class="ad-panel mb-4 border-warning d-none">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+        <div>
+          <h5 class="fw-bold text-warning-emphasis mb-0">Cash / UPI Waiting at Counter</h5>
+          <small class="text-muted">Match the customer's <code>CASH-XXXX</code> token, collect payment, and click
+            Approve to start printing</small>
+        </div>
+        <span class="badge bg-warning text-dark">Action Needed</span>
+      </div>
+      <div id="counterApprovalsList" class="row g-3"></div>
+    </div>
+
+    <!-- CLEAN PAYMENT HISTORY -->
+    <div class="ad-panel mb-4">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+          <h5 class="fw-bold mb-0">Payment History</h5>
+          <span id="paySummaryBadge" class="badge bg-light text-dark border fw-semibold">Loading...</span>
+        </div>
+        <div class="d-flex gap-2 flex-wrap align-items-center">
+          <input id="paySearchInput" type="text" class="form-control form-control-sm" style="width: 230px;"
+            placeholder="Search CASH-..., Order #, Phone..." />
+          <select id="filterPayTxStatus" class="form-select form-select-sm" style="width: 170px;">
+            <option value="">All Statuses</option>
+            <option value="created">Waiting Approval</option>
+            <option value="captured">Paid</option>
+            <option value="authorized">Authorized</option>
+            <option value="failed">Failed</option>
+            <option value="refunded">Refunded</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="d-flex align-items-center gap-2 flex-wrap mb-3 pb-3 border-bottom">
+        <button type="button" class="btn btn-sm btn-primary ad-filter-chip pay-quick-chip" data-chip="all">All</button>
+        <button type="button" class="btn btn-sm btn-outline-warning ad-filter-chip pay-quick-chip text-dark"
+          data-chip="pending">Waiting Approval</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary ad-filter-chip pay-quick-chip"
+          data-chip="cash">Cash at Counter</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary ad-filter-chip pay-quick-chip"
+          data-chip="online">Online Razorpay</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary ad-filter-chip pay-quick-chip"
+          data-chip="captured">Paid</button>
+        <button type="button" class="btn btn-sm btn-outline-danger ad-filter-chip pay-quick-chip"
+          data-chip="failed">Failed</button>
+      </div>
+
+      <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+          <thead>
+            <tr>
+              <th>Order &amp; Customer</th>
+              <th>Method &amp; Token</th>
+              <th>Amount</th>
+              <th>Status</th>
+              <th>Time</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="paymentsTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- COLLAPSED TECHNICAL WEBHOOK LOG (OUT OF THE WAY BY DEFAULT) -->
+    <details id="webhookLogDetails" class="ad-panel py-2 px-3">
+      <summary class="fw-semibold small text-muted" style="cursor: pointer;">
+        Advanced: Razorpay Technical Webhook Logs (<span id="webhookCountBadge">0</span>)
+      </summary>
+      <div class="table-responsive mt-3">
+        <table class="table table-sm table-hover align-middle mb-0">
+          <thead>
+            <tr>
+              <th>Event ID</th>
+              <th>Type</th>
+              <th>Razorpay Order</th>
+              <th>Signature</th>
+              <th>Status</th>
+              <th>Error</th>
+              <th>Processed</th>
+            </tr>
+          </thead>
+          <tbody id="webhooksTableBody"></tbody>
+        </table>
+      </div>
+    </details>
+  </main>
+
+  <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+  <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
+  <script src="/assets/js/qrcode-helper.js"></script>
+  <script src="/admin/js/admin-shell.js"></script>
+  <script src="/admin/js/admin.js"></script>
+</body>
+
+</html>

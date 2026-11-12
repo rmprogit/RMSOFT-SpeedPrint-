@@ -1,0 +1,1117 @@
+import * as pdfjsLib from '/vendor/pdfjs/pdf.min.mjs';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+
+const state = {
+  csrfToken: '',
+  settings: {},
+  pricing: [],
+  printers: [],
+  paymentCapabilities: {
+    razorpayConfigured: false,
+    razorpayMode: 'unconfigured',
+    cashCounterEnabled: true,
+    upiFallbackEnabled: false,
+    upiVpa: '',
+    upiMerchantName: 'RMSoftSpeed',
+  },
+  barcode: null,
+  preloadedOrder: null,
+  orderUuid: null,
+  trackingToken: null,
+  totalPages: 0,
+  pdfDocProxy: null,
+  currentPreviewPage: 1,
+  config: {
+    colorMode: 'bw',
+    paperSize: 'A4',
+    sides: 'single',
+    copies: 1,
+    pageRangeSpec: 'all',
+    isCustomRange: false,
+  },
+  latestCanPay: false,
+  cashOrder: null,
+  cashPollTimer: null,
+  upiOrder: null,
+  upiPollTimer: null,
+  pollTimer: null,
+  completedOrderId: null,
+  razorpayLoaded: false,
+  cameraStream: null,
+  cameraRafId: null,
+  detector: null,
+};
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showAlert(message, type = 'danger') {
+  const el = document.getElementById('scanAlert');
+  el.textContent = message;
+  el.className = `alert alert-${type}`;
+  el.classList.remove('d-none');
+}
+
+function hideAlert() {
+  document.getElementById('scanAlert').classList.add('d-none');
+}
+
+function setActiveStep(stepNum) {
+  document.querySelectorAll('.sp-step-pill').forEach((pill) => {
+    const n = Number(pill.dataset.step);
+    pill.classList.remove('active', 'done');
+    if (n < stepNum) pill.classList.add('done');
+    else if (n === stepNum) pill.classList.add('active');
+  });
+  document.getElementById('scanEntrySection').classList.toggle('d-none', stepNum !== 1);
+  document
+    .getElementById('barcodeWorkspaceSection')
+    .classList.toggle('d-none', stepNum !== 2 && stepNum !== 3);
+  document.getElementById('scanCompletedSection').classList.toggle('d-none', stepNum !== 4);
+}
+
+async function apiFetch(url, opts = {}) {
+  const headers = new Headers(opts.headers || {});
+  if (state.csrfToken && opts.method && opts.method !== 'GET') {
+    headers.set('X-CSRF-Token', state.csrfToken);
+  }
+  const resp = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
+  const contentType = resp.headers.get('content-type') || '';
+  const data = contentType.includes('application/json') ? await resp.json() : await resp.text();
+  if (!resp.ok) {
+    const err = new Error(data?.message || `Request failed (${resp.status})`);
+    err.code = data?.error;
+    err.status = resp.status;
+    throw err;
+  }
+  return data;
+}
+
+function extractBarcodeCode(rawValue) {
+  const trimmed = String(rawValue || '').trim();
+  if (!trimmed) return '';
+  try {
+    if (/^https?:\/\//i.test(trimmed)) {
+      const u = new URL(trimmed);
+      if (u.pathname.endsWith('/track.html') && u.searchParams.get('code') && u.searchParams.get('token')) {
+        window.location.href = `${u.pathname}${u.search}`;
+        return '';
+      }
+      const c = u.searchParams.get('code');
+      if (c) return c.trim();
+    }
+  } catch {
+    // fallback to trimmed string
+  }
+  return trimmed;
+}
+
+function renderStandardRates() {
+  const a4Rules = state.pricing.filter((r) => r.paper_size === 'A4');
+  const html = a4Rules
+    .map((r) => {
+      const mode = r.color_mode === 'color' ? 'Color' : 'B&W';
+      const side = r.sides === 'double' ? 'Double' : 'Single';
+      const unit = r.pricing_unit === 'per_sheet' ? 'sheet' : 'page';
+      return `<div class="d-flex justify-content-between py-1 border-bottom">
+        <span>${mode} (${side})</span>
+        <strong>&#8377;${esc(r.unit_price)}/${unit}</strong>
+      </div>`;
+    })
+    .join('');
+  document.getElementById('scanRatePreview').innerHTML =
+    html || '<div class="text-muted">Rates loaded from server.</div>';
+}
+
+function updateCameraAvailabilityHint() {
+  const card = document.getElementById('cameraScannerCard');
+  const statusEl = document.getElementById('cameraStatusText');
+  const btn = document.getElementById('btnToggleCamera');
+  const supported =
+    Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) &&
+    'BarcodeDetector' in window;
+
+  if (!supported) {
+    if (card) card.classList.add('d-none');
+    btn.disabled = true;
+    return;
+  }
+
+  if (card) card.classList.remove('d-none');
+  statusEl.textContent = 'Ready to scan QR codes and barcode stickers.';
+  btn.disabled = false;
+}
+
+function stopCameraScanner() {
+  if (state.cameraRafId) {
+    cancelAnimationFrame(state.cameraRafId);
+    state.cameraRafId = null;
+  }
+  if (state.cameraStream) {
+    state.cameraStream.getTracks().forEach((t) => t.stop());
+    state.cameraStream = null;
+  }
+  const video = document.getElementById('cameraVideo');
+  if (video) video.srcObject = null;
+  document.getElementById('cameraPreviewWrap').classList.add('d-none');
+  document.getElementById('btnToggleCamera').textContent = 'Start Camera Scan';
+}
+
+async function startCameraScanner() {
+  hideAlert();
+  if (state.cameraStream) {
+    stopCameraScanner();
+    return;
+  }
+  if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) {
+    showAlert('Camera BarcodeDetector is not supported on this browser.', 'warning');
+    return;
+  }
+
+  try {
+    let formats = ['qr_code', 'code_128', 'code_39', 'ean_13'];
+    if (typeof window.BarcodeDetector.getSupportedFormats === 'function') {
+      const supported = await window.BarcodeDetector.getSupportedFormats();
+      const filtered = formats.filter((f) => supported.includes(f));
+      if (filtered.length > 0) formats = filtered;
+    }
+    state.detector = new window.BarcodeDetector({ formats });
+    state.cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false,
+    });
+    const video = document.getElementById('cameraVideo');
+    video.srcObject = state.cameraStream;
+    await video.play();
+    document.getElementById('cameraPreviewWrap').classList.remove('d-none');
+    document.getElementById('btnToggleCamera').textContent = 'Stop Camera';
+
+    const scanFrame = async () => {
+      if (!state.cameraStream) return;
+      try {
+        if (video.readyState >= 2) {
+          const hits = await state.detector.detect(video);
+          if (hits && hits.length > 0) {
+            const raw = hits[0].rawValue;
+            const code = extractBarcodeCode(raw);
+            if (code) {
+              stopCameraScanner();
+              document.getElementById('barcodeCodeInput').value = code;
+              await lookupBarcode(code);
+              return;
+            }
+          }
+        }
+      } catch {
+        // Ignore transient frame decode error
+      }
+      state.cameraRafId = requestAnimationFrame(scanFrame);
+    };
+    state.cameraRafId = requestAnimationFrame(scanFrame);
+  } catch (err) {
+    stopCameraScanner();
+    showAlert(`Unable to start camera scanner: ${err.message}`, 'warning');
+  }
+}
+
+async function initSession() {
+  const data = await apiFetch('/api/customer/session');
+  state.csrfToken = data.csrfToken;
+  state.settings = data.settings || {};
+  state.pricing = data.pricing || [];
+  state.printers = data.printers || [];
+  state.paymentCapabilities = data.paymentCapabilities || state.paymentCapabilities;
+
+  document.getElementById('scanShopTitle').textContent = state.settings.shop_name || 'RMSoftSpeed';
+  document.getElementById('scanMaxSizeLabel').textContent = state.settings.max_pdf_size_mb || 50;
+
+  renderStandardRates();
+  updateCameraAvailabilityHint();
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const codeParam = urlParams.get('code');
+  if (codeParam) {
+    document.getElementById('barcodeCodeInput').value = codeParam.trim();
+    await lookupBarcode(codeParam.trim());
+  }
+}
+
+function updatePaymentButtonsState(canPay) {
+  const rzpBtn = document.getElementById('btnScanPayRazorpay');
+  const cashBtn = document.getElementById('btnScanPayCash');
+  const upiBtn = document.getElementById('btnScanPayUpi');
+  const caps = state.paymentCapabilities || {};
+  const rzpEnabled = Boolean(caps.razorpayConfigured);
+  const cashEnabled = caps.cashCounterEnabled !== false;
+  const upiEnabled = Boolean(caps.upiFallbackEnabled);
+
+  if (rzpEnabled) {
+    rzpBtn.className = 'btn btn-success sp-btn-xl';
+    rzpBtn.textContent = 'Pay via Razorpay & Auto-Print \u2192';
+    rzpBtn.disabled = !canPay;
+    rzpBtn.classList.remove('d-none');
+  } else if (cashEnabled || upiEnabled) {
+    rzpBtn.classList.add('d-none');
+    rzpBtn.disabled = true;
+  } else {
+    rzpBtn.className = 'btn btn-secondary sp-btn-xl';
+    rzpBtn.textContent = 'Payment Gateway Not Configured (Ask Counter Admin)';
+    rzpBtn.disabled = true;
+    rzpBtn.classList.remove('d-none');
+  }
+
+  if (cashBtn) {
+    if (cashEnabled) {
+      cashBtn.classList.remove('d-none');
+      cashBtn.className = rzpEnabled
+        ? 'btn btn-outline-dark sp-btn-xl'
+        : 'btn btn-success sp-btn-xl';
+      cashBtn.disabled = !canPay;
+    } else {
+      cashBtn.classList.add('d-none');
+      cashBtn.disabled = true;
+    }
+  }
+
+  if (upiEnabled) {
+    upiBtn.classList.remove('d-none');
+    upiBtn.className =
+      rzpEnabled || cashEnabled
+        ? 'btn btn-outline-primary fw-bold py-2'
+        : 'btn btn-success sp-btn-xl';
+    upiBtn.disabled = !canPay;
+  } else {
+    upiBtn.classList.add('d-none');
+    upiBtn.disabled = true;
+  }
+}
+
+function applyBarcodeConfigLocks() {
+  const b = state.barcode;
+  if (!b) return;
+  const allowEdit = Boolean(b.allowCustomerConfig);
+  const isPreloaded = b.barcodeType === 'preloaded_job';
+
+  const lockBadge = document.getElementById('configLockBadge');
+  if (allowEdit) {
+    lockBadge.className = 'badge bg-primary';
+    lockBadge.textContent = 'Customer Editable Options';
+  } else if (isPreloaded) {
+    lockBadge.className = 'badge bg-dark';
+    lockBadge.textContent = 'Pre-Loaded Fixed Job';
+  } else {
+    lockBadge.className = 'badge bg-secondary';
+    lockBadge.textContent = 'Color / Paper / Sides Locked by Barcode';
+  }
+
+  document.querySelectorAll('.scan-opt-btn').forEach((btn) => {
+    const group = btn.dataset.group;
+    const val = btn.dataset.value;
+    btn.classList.toggle('selected', state.config[group] === val);
+    btn.disabled = !allowEdit;
+  });
+
+  const lockCopiesAndRange = isPreloaded && !allowEdit;
+  document.getElementById('scanCopiesInput').value = String(state.config.copies);
+  document.getElementById('scanCopiesInput').disabled = lockCopiesAndRange;
+  document.getElementById('btnScanCopiesMinus').disabled = lockCopiesAndRange;
+  document.getElementById('btnScanCopiesPlus').disabled = lockCopiesAndRange;
+  document.getElementById('btnScanRangeAll').disabled = lockCopiesAndRange;
+  document.getElementById('btnScanRangeCustom').disabled = lockCopiesAndRange;
+  document.getElementById('scanPageRangeInput').disabled = lockCopiesAndRange;
+}
+
+async function lookupBarcode(rawCode) {
+  hideAlert();
+  stopCashPolling();
+  stopUpiPolling();
+  const code = extractBarcodeCode(rawCode);
+  if (!code) return;
+
+  const btn = document.getElementById('btnLookupBarcode');
+  btn.disabled = true;
+  try {
+    const res = await apiFetch(`/api/customer/barcodes/${encodeURIComponent(code)}`);
+    if (res.kind === 'order_receipt') {
+      state.barcode = null;
+      state.preloadedOrder = null;
+      state.orderUuid = res.orderUuid;
+      state.trackingToken = res.trackingToken || null;
+      await showCompletedOrder(res.orderUuid || res.barcodeCode);
+      return;
+    }
+
+    const b = res.barcode;
+    state.barcode = b;
+    state.preloadedOrder = res.preloadedOrder || null;
+    state.orderUuid = res.preloadedOrder ? res.preloadedOrder.orderUuid : null;
+    state.trackingToken = null;
+    state.cashOrder = null;
+    state.upiOrder = null;
+    document.getElementById('scanCashBox').classList.add('d-none');
+    document.getElementById('scanUpiBox').classList.add('d-none');
+    document.getElementById('scanUpiStatusBox').classList.add('d-none');
+
+    state.config = {
+      colorMode: b.colorMode || 'bw',
+      paperSize: b.paperSize || 'A4',
+      sides: b.sides || 'single',
+      copies: Number(b.copies || 1),
+      pageRangeSpec: res.preloadedOrder?.pageRangeSpec || 'all',
+      isCustomRange:
+        Boolean(res.preloadedOrder?.pageRangeSpec) && res.preloadedOrder.pageRangeSpec !== 'all',
+    };
+
+    document.getElementById('activeBarcodeCode').textContent = b.code;
+    document.getElementById('activeBarcodeTitle').textContent = b.title || 'Print Pass';
+    document.getElementById('activeBarcodeDesc').textContent =
+      b.description ||
+      (b.barcodeType === 'preloaded_job'
+        ? 'Counter pre-loaded PDF print order ready for instant payment and automatic printing.'
+        : 'Upload your PDF below to automatically apply these print & rate settings.');
+
+    const typeBadge = document.getElementById('activeBarcodeTypeBadge');
+    if (b.barcodeType === 'preloaded_job') {
+      typeBadge.className = 'badge bg-success';
+      typeBadge.textContent = 'Pre-Loaded PDF Order';
+    } else {
+      typeBadge.className = 'badge bg-primary';
+      typeBadge.textContent = 'Pricing Pass • Upload PDF';
+    }
+
+    const priceBadge = document.getElementById('activePriceRuleBadge');
+    if (b.fixedAmount) {
+      priceBadge.textContent = `Fixed Total: \u20B9${b.fixedAmount}`;
+    } else {
+      const u = b.pricingUnit === 'per_sheet' ? 'sheet' : 'page';
+      priceBadge.textContent = `\u20B9${b.effectiveUnitPrice} / ${u} (${b.paperSize} ${b.colorMode.toUpperCase()} ${b.sides})`;
+    }
+
+    const autoBadge = document.getElementById('activeAutoPrintBadge');
+    autoBadge.textContent = b.autoPrintOnPay ? 'Auto-Print Immediately on Pay' : 'Queued on Pay';
+
+    if (b.barcodeType === 'preloaded_job' && res.preloadedOrder) {
+      document.getElementById('scanUploadCard').classList.add('d-none');
+      document.getElementById('scanPreviewCard').classList.remove('d-none');
+      document.getElementById('btnScanChangePdf').classList.add('d-none');
+
+      const po = res.preloadedOrder;
+      state.totalPages = Number(po.totalPages || 1);
+      state.currentPreviewPage = 1;
+      document.getElementById('scanDocFilename').textContent = po.filename || 'document.pdf';
+      document.getElementById('scanDocMetaSummary').textContent = `${po.totalPages} page(s) • Range: ${po.pageRangeSpec || 'all'
+        } • ${po.copies || b.copies} copy(ies)`;
+      document.getElementById('scanPreviewTotalPages').textContent = String(state.totalPages);
+      document.getElementById('scanPageRangeInput').value =
+        po.pageRangeSpec && po.pageRangeSpec !== 'all' ? po.pageRangeSpec : '';
+      document.getElementById('scanPageRangeInput').classList.toggle('d-none', !state.config.isCustomRange);
+
+      applyBarcodeConfigLocks();
+      setActiveStep(2);
+
+      if (po.breakdown) {
+        renderPriceBreakdown({
+          breakdown: po.breakdown,
+          printerCompatibility: b.printerCompatibility || { available: true },
+        });
+      }
+      await loadPdfPreview(po.previewUrl);
+      if (!po.breakdown) {
+        await refreshPrice();
+      }
+    } else {
+      document.getElementById('scanUploadCard').classList.remove('d-none');
+      document.getElementById('scanPreviewCard').classList.add('d-none');
+      document.getElementById('btnScanChangePdf').classList.remove('d-none');
+      document.getElementById('scanPageRangeInput').value = '';
+      document.getElementById('scanPageRangeInput').classList.add('d-none');
+      document.getElementById('scanPageRangeHint').textContent = 'Printing all pages';
+      document.getElementById('scanPriceBreakdown').innerHTML =
+        '<div class="text-muted">Upload your PDF document on the left to calculate exact total &amp; pay.</div>';
+      document.getElementById('scanPrinterWarning').classList.add('d-none');
+      state.latestCanPay = false;
+      updatePaymentButtonsState(false);
+      applyBarcodeConfigLocks();
+      setActiveStep(2);
+    }
+
+    // Reflect scanned code cleanly in URL without reloading
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.set('code', b.code);
+    window.history.replaceState({}, '', nextUrl.toString());
+  } catch (err) {
+    showAlert(err.message, 'danger');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleFileSelected(file) {
+  hideAlert();
+  if (!state.barcode || !file) return;
+  if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+    showAlert('Only PDF files (.pdf) are accepted.');
+    return;
+  }
+  const maxBytes = Number(state.settings.max_pdf_size_mb || 50) * 1024 * 1024;
+  if (file.size > maxBytes) {
+    showAlert(`File exceeds ${state.settings.max_pdf_size_mb || 50} MB limit.`);
+    return;
+  }
+
+  document.getElementById('scanUploadSpinner').classList.remove('d-none');
+  try {
+    const fd = new FormData();
+    fd.append('pdf', file);
+    const uploaded = await apiFetch(
+      `/api/customer/barcodes/${encodeURIComponent(state.barcode.code)}/upload-pdf`,
+      {
+        method: 'POST',
+        body: fd,
+      }
+    );
+
+    state.orderUuid = uploaded.orderUuid;
+    state.totalPages = uploaded.totalPages;
+    state.currentPreviewPage = 1;
+    state.cashOrder = null;
+    state.upiOrder = null;
+    stopCashPolling();
+    stopUpiPolling();
+    document.getElementById('scanCashBox').classList.add('d-none');
+    document.getElementById('scanUpiBox').classList.add('d-none');
+    document.getElementById('scanUpiStatusBox').classList.add('d-none');
+
+    document.getElementById('scanDocFilename').textContent = uploaded.originalFilename;
+    const kb = Math.round(uploaded.fileSizeBytes / 1024);
+    document.getElementById('scanDocMetaSummary').textContent = `${uploaded.totalPages} page(s) • ${kb} KB • Detected: ${uploaded.detectedPaperSize}`;
+    document.getElementById('scanPreviewTotalPages').textContent = String(uploaded.totalPages);
+    document.getElementById('scanPageRangeHint').textContent = `Printing all ${uploaded.totalPages} pages`;
+
+    document.getElementById('scanUploadCard').classList.add('d-none');
+    document.getElementById('scanPreviewCard').classList.remove('d-none');
+
+    applyBarcodeConfigLocks();
+    await Promise.all([loadPdfPreview(uploaded.previewUrl), refreshPrice()]);
+  } catch (err) {
+    showAlert(err.message, 'danger');
+  } finally {
+    document.getElementById('scanUploadSpinner').classList.add('d-none');
+  }
+}
+
+async function loadPdfPreview(previewUrl) {
+  const loadingTask = pdfjsLib.getDocument({ url: previewUrl, withCredentials: true });
+  state.pdfDocProxy = await loadingTask.promise;
+  await renderPreviewPage(1);
+}
+
+async function renderPreviewPage(pageNum) {
+  if (!state.pdfDocProxy) return;
+  const clamped = Math.max(1, Math.min(pageNum, state.pdfDocProxy.numPages));
+  state.currentPreviewPage = clamped;
+  document.getElementById('scanPreviewPageNum').textContent = String(clamped);
+
+  const page = await state.pdfDocProxy.getPage(clamped);
+  const viewport = page.getViewport({ scale: 1.25 });
+  const canvas = document.getElementById('scanPdfCanvas');
+  const ctx = canvas.getContext('2d');
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  await page.render({ canvasContext: ctx, viewport }).promise;
+}
+
+async function refreshPrice() {
+  if (!state.orderUuid || !state.barcode) return;
+  hideAlert();
+  if (state.cashPollTimer || state.upiPollTimer) {
+    stopCashPolling();
+    stopUpiPolling();
+    document.getElementById('scanCashBox').classList.add('d-none');
+    document.getElementById('scanUpiBox').classList.add('d-none');
+    document.getElementById('scanUpiStatusBox').classList.add('d-none');
+    setActiveStep(2);
+  }
+  const rangeSpec = state.config.isCustomRange
+    ? document.getElementById('scanPageRangeInput').value.trim() || 'all'
+    : 'all';
+
+  try {
+    const data = await apiFetch('/api/print/calculate-price', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderUuid: state.orderUuid,
+        barcodeCode: state.barcode.code,
+        pageRangeSpec: rangeSpec,
+        colorMode: state.config.colorMode,
+        paperSize: state.config.paperSize,
+        sides: state.config.sides,
+        copies: state.config.copies,
+      }),
+    });
+    renderPriceBreakdown(data);
+  } catch (err) {
+    document.getElementById('scanPriceBreakdown').innerHTML = `<div class="text-danger fw-semibold">${esc(
+      err.message
+    )}</div>`;
+    state.latestCanPay = false;
+    updatePaymentButtonsState(false);
+  }
+}
+
+function renderPriceBreakdown(data) {
+  const b = data.breakdown;
+  const compat = data.printerCompatibility || { available: true };
+  const warnEl = document.getElementById('scanPrinterWarning');
+
+  document.getElementById('scanPageRangeHint').textContent = `Selected: ${b.selectedPageCount} page(s) (${b.pageRangeSpec})`;
+
+  if (!compat.available) {
+    warnEl.textContent = compat.message || 'Target printer unavailable for selected configuration.';
+    warnEl.classList.remove('d-none');
+    state.latestCanPay = false;
+    updatePaymentButtonsState(false);
+  } else {
+    warnEl.classList.add('d-none');
+    state.latestCanPay = true;
+    updatePaymentButtonsState(true);
+  }
+
+  const unitLabel = b.pricingUnit === 'per_sheet' ? 'sheet' : 'page';
+  let html = `
+    <div class="sp-price-row"><span>Assigned Printer</span><strong>${esc(compat.printer?.displayName || '-')}</strong></div>
+    <div class="sp-price-row"><span>Pages &times; Copies</span><span>${b.selectedPageCount} &times; ${b.copies} = <strong>${b.totalPrintablePages} pages</strong></span></div>
+    <div class="sp-price-row"><span>Physical Sheets</span><strong>${b.totalPhysicalSheets} sheet(s)</strong></div>
+    <div class="sp-price-row"><span>Rate (${esc(b.paperSize)} ${esc(b.colorMode.toUpperCase())} ${esc(b.sides)})</span><span>&#8377;${esc(b.unitPrice)} / ${unitLabel}</span></div>
+    <div class="sp-price-row"><span>Subtotal (${b.billableUnits} ${unitLabel}s)</span><span>&#8377;${esc(b.subtotalAmount)}</span></div>
+  `;
+  if (b.pricingOverride === 'fixed_barcode_amount') {
+    html += `<div class="sp-price-row text-primary"><span>Barcode Pass Override</span><strong>Fixed Package Total</strong></div>`;
+  }
+  if (Number(b.discountAmount) > 0) {
+    html += `<div class="sp-price-row text-success"><span>Discount (${b.effectiveDiscountPercent}%)</span><span>-&#8377;${esc(b.discountAmount)}</span></div>`;
+  }
+  if (Number(b.minOrderAdjustment) > 0) {
+    html += `<div class="sp-price-row"><span>Min Order Adjustment</span><span>&#8377;${esc(b.minOrderAdjustment)}</span></div>`;
+  }
+  if (b.gstEnabled) {
+    html += `<div class="sp-price-row"><span>Taxable Value</span><span>&#8377;${esc(b.taxableAmount)}</span></div>`;
+    html += `<div class="sp-price-row"><span>GST (${b.gstRatePercent}%)</span><span>&#8377;${esc(b.gstAmount)}</span></div>`;
+  }
+  html += `<div class="sp-price-row total"><span>Total Payable</span><span>&#8377;${esc(b.totalAmount)}</span></div>`;
+
+  document.getElementById('scanPriceBreakdown').innerHTML = html;
+}
+
+function loadRazorpayScript() {
+  if (state.razorpayLoaded || window.Razorpay) {
+    state.razorpayLoaded = true;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    s.onload = () => {
+      state.razorpayLoaded = true;
+      resolve();
+    };
+    s.onerror = () => reject(new Error('Failed to load Razorpay Checkout script.'));
+    document.body.appendChild(s);
+  });
+}
+
+function getOrderPayload() {
+  const rangeSpec = state.config.isCustomRange
+    ? document.getElementById('scanPageRangeInput').value.trim() || 'all'
+    : 'all';
+  return {
+    orderUuid: state.orderUuid,
+    barcodeCode: state.barcode?.code || null,
+    colorMode: state.config.colorMode,
+    paperSize: state.config.paperSize,
+    sides: state.config.sides,
+    copies: state.config.copies,
+    pageRangeSpec: rangeSpec,
+    customerName: document.getElementById('scanCustomerName').value.trim(),
+    customerPhone: document.getElementById('scanCustomerPhone').value.trim(),
+  };
+}
+
+async function startRazorpayPayment() {
+  if (!state.orderUuid) return;
+  hideAlert();
+  stopCashPolling();
+  stopUpiPolling();
+  document.getElementById('scanCashBox').classList.add('d-none');
+  document.getElementById('scanUpiBox').classList.add('d-none');
+  document.getElementById('scanUpiStatusBox').classList.add('d-none');
+  updatePaymentButtonsState(false);
+
+  try {
+    const orderData = await apiFetch('/api/payment/create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(getOrderPayload()),
+    });
+
+    setActiveStep(3);
+    await loadRazorpayScript();
+
+    const rzp = new window.Razorpay({
+      key: orderData.keyId,
+      amount: orderData.amountPaise,
+      currency: orderData.currency,
+      name: state.settings.shop_name || 'RMSoftSpeed',
+      description: `Print Pass ${state.barcode?.code || ''} (${orderData.breakdown.totalPrintablePages} pages)`,
+      order_id: orderData.razorpayOrderId,
+      theme: { color: '#1d4ed8' },
+      modal: {
+        ondismiss: async () => {
+          await apiFetch('/api/payment/failed', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              razorpay_order_id: orderData.razorpayOrderId,
+              error_code: 'CHECKOUT_DISMISSED',
+              error_description: 'Customer closed checkout window',
+            }),
+          }).catch(() => { });
+          showAlert('Payment cancelled. You can retry whenever ready.', 'warning');
+          setActiveStep(2);
+          updatePaymentButtonsState(state.latestCanPay);
+        },
+      },
+      handler: async (response) => {
+        try {
+          await apiFetch('/api/payment/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+            }),
+          });
+          await showCompletedOrder(state.orderUuid);
+        } catch (verifyErr) {
+          showAlert(`Payment verification notice: ${verifyErr.message}`, 'warning');
+          setActiveStep(2);
+          updatePaymentButtonsState(state.latestCanPay);
+        }
+      },
+    });
+
+    rzp.on('payment.failed', async (resp) => {
+      await apiFetch('/api/payment/failed', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          razorpay_order_id: orderData.razorpayOrderId,
+          razorpay_payment_id: resp?.error?.metadata?.payment_id,
+          error_code: resp?.error?.code || 'PAYMENT_FAILED',
+          error_description: resp?.error?.description || 'Payment failed',
+        }),
+      }).catch(() => { });
+      showAlert(`Payment failed: ${resp?.error?.description || 'Transaction declined'}.`, 'danger');
+      setActiveStep(2);
+      updatePaymentButtonsState(state.latestCanPay);
+    });
+
+    rzp.open();
+  } catch (err) {
+    showAlert(err.message, 'danger');
+    setActiveStep(2);
+    updatePaymentButtonsState(state.latestCanPay);
+  }
+}
+
+function stopCashPolling() {
+  if (state.cashPollTimer) {
+    clearInterval(state.cashPollTimer);
+    state.cashPollTimer = null;
+  }
+}
+
+function cancelScanCashSelection() {
+  stopCashPolling();
+  state.cashOrder = null;
+  document.getElementById('scanCashBox').classList.add('d-none');
+  setActiveStep(2);
+  updatePaymentButtonsState(state.latestCanPay);
+}
+
+async function startCashCounterPayment() {
+  if (!state.orderUuid) return;
+  hideAlert();
+  stopCashPolling();
+  stopUpiPolling();
+  document.getElementById('scanUpiBox').classList.add('d-none');
+  document.getElementById('scanUpiStatusBox').classList.add('d-none');
+  updatePaymentButtonsState(false);
+
+  try {
+    const res = await apiFetch('/api/payment/create-cash-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(getOrderPayload()),
+    });
+    state.cashOrder = res;
+    setActiveStep(3);
+
+    document.getElementById('scanCashCode').textContent = res.cashCode || 'CASH';
+    document.getElementById('scanCashAmount').textContent = `\u20B9${res.amount}`;
+    const statusBox = document.getElementById('scanCashStatusBox');
+    statusBox.className = 'alert alert-info mb-2 py-2 small';
+    statusBox.textContent = `Show Cash Token "${res.cashCode}" at the counter and pay \u20B9${res.amount}. Auto-printing starts right after staff confirms.`;
+    document.getElementById('scanCashBox').classList.remove('d-none');
+
+    state.cashPollTimer = setInterval(async () => {
+      try {
+        const order = await apiFetch(`/api/orders/${encodeURIComponent(state.orderUuid)}`);
+        if (order.paymentStatus === 'paid') {
+          stopCashPolling();
+          await showCompletedOrder(state.orderUuid);
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 2500);
+  } catch (err) {
+    showAlert(err.message, 'danger');
+    setActiveStep(2);
+  } finally {
+    updatePaymentButtonsState(state.latestCanPay);
+  }
+}
+
+function stopUpiPolling() {
+  if (state.upiPollTimer) {
+    clearInterval(state.upiPollTimer);
+    state.upiPollTimer = null;
+  }
+}
+
+async function startUpiCounterPayment() {
+  if (!state.orderUuid) return;
+  hideAlert();
+  stopCashPolling();
+  stopUpiPolling();
+  document.getElementById('scanCashBox').classList.add('d-none');
+  updatePaymentButtonsState(false);
+
+  try {
+    const res = await apiFetch('/api/payment/create-upi-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(getOrderPayload()),
+    });
+    state.upiOrder = res;
+    setActiveStep(3);
+
+    document.getElementById('scanUpiBox').classList.remove('d-none');
+    document.getElementById('scanUpiVpa').textContent = res.upiVpa;
+    document.getElementById('scanUpiAmount').textContent = `\u20B9${res.amount}`;
+    document.getElementById('scanUpiDeepLink').href = res.upiUri;
+    document.getElementById('scanUpiUtrInput').value = '';
+    new window.QRCode(document.getElementById('scanUpiQr'), {
+      text: res.upiUri,
+      width: 170,
+    });
+
+    const statusBox = document.getElementById('scanUpiStatusBox');
+    statusBox.textContent =
+      'Scan this QR with any UPI app, pay exact amount, then enter your UTR/Ref ID and click Notify Counter. Auto-print starts as soon as the counter confirms!';
+    statusBox.classList.remove('d-none');
+
+    // Start polling order status in case admin approves from Payments tab
+    state.upiPollTimer = setInterval(async () => {
+      try {
+        const order = await apiFetch(`/api/orders/${encodeURIComponent(state.orderUuid)}`);
+        if (order.paymentStatus === 'paid') {
+          stopUpiPolling();
+          await showCompletedOrder(state.orderUuid);
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 2500);
+  } catch (err) {
+    showAlert(err.message, 'danger');
+    setActiveStep(2);
+  } finally {
+    updatePaymentButtonsState(state.latestCanPay);
+  }
+}
+
+async function submitUpiUtr(e) {
+  e.preventDefault();
+  if (!state.upiOrder) return;
+  const utr = document.getElementById('scanUpiUtrInput').value.trim();
+  const btn = document.getElementById('btnScanSubmitUtr');
+  btn.disabled = true;
+  try {
+    await apiFetch('/api/payment/upi-utr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderUuid: state.upiOrder.orderUuid,
+        gatewayOrderId: state.upiOrder.gatewayOrderId,
+        utr,
+      }),
+    });
+    const statusBox = document.getElementById('scanUpiStatusBox');
+    statusBox.className = 'alert alert-warning mt-3 mb-0 py-2 small';
+    statusBox.textContent = `UTR "${utr}" submitted to counter! Waiting for staff approval — printing will start automatically.`;
+    statusBox.classList.remove('d-none');
+  } catch (err) {
+    showAlert(err.message, 'danger');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function showCompletedOrder(orderIdentifier) {
+  stopCashPolling();
+  stopUpiPolling();
+  stopCameraScanner();
+  state.completedOrderId = orderIdentifier;
+  setActiveStep(4);
+  await pollCompletedOrderStatus();
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  state.pollTimer = setInterval(pollCompletedOrderStatus, 2500);
+}
+
+async function pollCompletedOrderStatus() {
+  if (!state.completedOrderId) return;
+  try {
+    const tokenQs = state.trackingToken ? `?token=${encodeURIComponent(state.trackingToken)}` : '';
+    const order = await apiFetch(`/api/orders/${encodeURIComponent(state.completedOrderId)}${tokenQs}`);
+    const payRefDisplay =
+      order.paymentMethod === 'cash_counter'
+        ? `Cash at Counter (${order.razorpayPaymentId || '-'})`
+        : order.paymentMethod === 'upi_counter'
+          ? `UPI at Counter (${order.razorpayPaymentId || '-'})`
+          : order.razorpayPaymentId || '-';
+    document.getElementById('scanReceiptOrderNumber').textContent = order.orderNumber || order.orderUuid;
+    document.getElementById('scanReceiptPaymentId').textContent = payRefDisplay;
+    document.getElementById('scanLivePrinterName').textContent = order.printerName || '-';
+    document.getElementById('scanReceiptInvoiceBtn').href = `/api/orders/${encodeURIComponent(
+      order.orderUuid
+    )}/invoice${tokenQs}`;
+
+    if (order.barcode?.value) {
+      window.JsBarcode('#scanReceiptBarcodeSvg', order.barcode.value, {
+        format: 'CODE128',
+        lineColor: '#0f172a',
+        width: 2,
+        height: 64,
+        displayValue: true,
+      });
+      new window.QRCode(document.getElementById('scanReceiptQrContainer'), {
+        text: order.barcode.qrPayload,
+        width: 130,
+      });
+    }
+
+    document.getElementById('scanReceiptSummaryRows').innerHTML = `
+      <div class="sp-price-row"><span>Mode / Paper / Sides</span><strong>${esc(
+      order.colorMode.toUpperCase()
+    )} &bull; ${esc(order.paperSize)} &bull; ${esc(order.sides)}</strong></div>
+      <div class="sp-price-row"><span>Pages &times; Copies</span><strong>${order.selectedPageCount} &times; ${order.copies
+      } (${order.physicalSheets} sheets)</strong></div>
+      <div class="sp-price-row"><span>Total Paid (incl. GST)</span><strong>&#8377;${esc(order.totalAmount)}</strong></div>
+    `;
+
+    renderPrintProgress(order);
+
+    if (order.orderStatus === 'completed' || order.orderStatus === 'failed') {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  } catch {
+    // Retry on next tick
+  }
+}
+
+function renderPrintProgress(order) {
+  const latestJob = order.jobs?.[0];
+  const jobStatus = latestJob?.status || order.orderStatus;
+  const steps = [
+    { label: 'Payment Verified & Order Barcode Issued' },
+    { label: 'Job Queued for Assigned Printer' },
+    { label: 'Claimed by Print Spooler Worker' },
+    { label: 'Spooling PDF & Printing Pages' },
+    { label: 'Printing Completed — Collect Your Pages!' },
+  ];
+
+  const rankMap = {
+    paid: 1,
+    pending: 2,
+    queued: 2,
+    claimed: 3,
+    downloading: 3,
+    spooling: 4,
+    printing: 4,
+    completed: 5,
+  };
+  const rank = rankMap[jobStatus] || 1;
+  const isErr = jobStatus === 'failed' || jobStatus === 'uncertain';
+
+  document.getElementById('scanProgressSteps').innerHTML = steps
+    .map((s, idx) => {
+      const stepRank = idx + 1;
+      let cls = '';
+      if (isErr && stepRank === 4) cls = 'failed';
+      else if (stepRank < rank || (jobStatus === 'completed' && stepRank === 5)) cls = 'done';
+      else if (stepRank === rank) cls = 'active';
+      return `<li class="${cls}">${esc(s.label)}</li>`;
+    })
+    .join('');
+
+  const errBox = document.getElementById('scanLiveErrorBox');
+  if (isErr) {
+    errBox.textContent =
+      latestJob?.error_message ||
+      'Printer reported an issue. Please show your Order Barcode at the counter.';
+    errBox.classList.remove('d-none');
+  } else {
+    errBox.classList.add('d-none');
+  }
+}
+
+function resetToScanEntry() {
+  stopCameraScanner();
+  stopCashPolling();
+  stopUpiPolling();
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  state.barcode = null;
+  state.preloadedOrder = null;
+  state.orderUuid = null;
+  state.trackingToken = null;
+  state.pdfDocProxy = null;
+  state.latestCanPay = false;
+  state.cashOrder = null;
+  state.upiOrder = null;
+  state.completedOrderId = null;
+
+  document.getElementById('barcodeCodeInput').value = '';
+  document.getElementById('scanPdfFileInput').value = '';
+  document.getElementById('scanCashBox').classList.add('d-none');
+  document.getElementById('scanUpiBox').classList.add('d-none');
+  document.getElementById('scanUpiStatusBox').classList.add('d-none');
+  hideAlert();
+  setActiveStep(1);
+
+  const nextUrl = new URL(window.location.href);
+  nextUrl.searchParams.delete('code');
+  window.history.replaceState({}, '', nextUrl.toString());
+  document.getElementById('barcodeCodeInput').focus();
+}
+
+function bindEvents() {
+  document.getElementById('barcodeLookupForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await lookupBarcode(document.getElementById('barcodeCodeInput').value);
+  });
+
+  document.getElementById('btnToggleCamera').addEventListener('click', startCameraScanner);
+  document.getElementById('btnResetScan').addEventListener('click', resetToScanEntry);
+  document.getElementById('btnSwitchBarcode').addEventListener('click', resetToScanEntry);
+  document.getElementById('btnScanDoneAnother').addEventListener('click', resetToScanEntry);
+
+  const dropzone = document.getElementById('scanDropzone');
+  const fileInput = document.getElementById('scanPdfFileInput');
+  dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') fileInput.click();
+  });
+  dropzone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropzone.classList.add('dragover');
+  });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+  dropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.classList.remove('dragover');
+    handleFileSelected(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener('change', (e) => handleFileSelected(e.target.files[0]));
+
+  document.getElementById('btnScanChangePdf').addEventListener('click', () => {
+    document.getElementById('scanUploadCard').classList.remove('d-none');
+    document.getElementById('scanPreviewCard').classList.add('d-none');
+  });
+
+  document.getElementById('btnScanPrevPage').addEventListener('click', () =>
+    renderPreviewPage(state.currentPreviewPage - 1)
+  );
+  document.getElementById('btnScanNextPage').addEventListener('click', () =>
+    renderPreviewPage(state.currentPreviewPage + 1)
+  );
+
+  document.querySelectorAll('.scan-opt-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!state.barcode?.allowCustomerConfig) return;
+      state.config[btn.dataset.group] = btn.dataset.value;
+      applyBarcodeConfigLocks();
+      refreshPrice();
+    });
+  });
+
+  document.getElementById('btnScanCopiesMinus').addEventListener('click', () => {
+    state.config.copies = Math.max(1, state.config.copies - 1);
+    document.getElementById('scanCopiesInput').value = String(state.config.copies);
+    refreshPrice();
+  });
+  document.getElementById('btnScanCopiesPlus').addEventListener('click', () => {
+    state.config.copies = Math.min(200, state.config.copies + 1);
+    document.getElementById('scanCopiesInput').value = String(state.config.copies);
+    refreshPrice();
+  });
+  document.getElementById('scanCopiesInput').addEventListener('input', (e) => {
+    state.config.copies = Math.max(1, Math.min(200, Number(e.target.value || 1)));
+    refreshPrice();
+  });
+
+  document.getElementById('btnScanRangeAll').addEventListener('click', () => {
+    state.config.isCustomRange = false;
+    document.getElementById('scanPageRangeInput').classList.add('d-none');
+    document.getElementById('btnScanRangeAll').className = 'btn btn-sm btn-primary fw-semibold flex-fill';
+    document.getElementById('btnScanRangeCustom').className =
+      'btn btn-sm btn-outline-primary fw-semibold flex-fill';
+    refreshPrice();
+  });
+
+  document.getElementById('btnScanRangeCustom').addEventListener('click', () => {
+    state.config.isCustomRange = true;
+    const inp = document.getElementById('scanPageRangeInput');
+    inp.classList.remove('d-none');
+    inp.focus();
+    document.getElementById('btnScanRangeCustom').className = 'btn btn-sm btn-primary fw-semibold flex-fill';
+    document.getElementById('btnScanRangeAll').className =
+      'btn btn-sm btn-outline-primary fw-semibold flex-fill';
+  });
+
+  document.getElementById('scanPageRangeInput').addEventListener('input', () => refreshPrice());
+  document.getElementById('btnScanPayRazorpay').addEventListener('click', startRazorpayPayment);
+  const btnScanPayCash = document.getElementById('btnScanPayCash');
+  if (btnScanPayCash) btnScanPayCash.addEventListener('click', startCashCounterPayment);
+  const btnScanCashCancel = document.getElementById('btnScanCashCancel');
+  if (btnScanCashCancel) btnScanCashCancel.addEventListener('click', cancelScanCashSelection);
+  document.getElementById('btnScanPayUpi').addEventListener('click', startUpiCounterPayment);
+  document.getElementById('scanUtrForm').addEventListener('submit', submitUpiUtr);
+}
+
+bindEvents();
+initSession().catch((err) => showAlert(`Failed to initialize scanner page: ${err.message}`));
+

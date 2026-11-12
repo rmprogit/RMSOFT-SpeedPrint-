@@ -1,0 +1,17 @@
+{
+  "name": "speed-print",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RMSoftSpeed Automated Barcode PDF Printing Management System",
+  "scripts": {
+    "start": "npm --prefix backend start",
+    "dev": "npm --prefix backend run dev",
+    "migrate": "npm --prefix backend run migrate",
+    "seed": "npm --prefix backend run seed",
+    "test": "npm --prefix backend test && npm --prefix print-agent test",
+    "test:unit": "npm --prefix backend run test:unit && npm --prefix print-agent test",
+    "agent": "npm --prefix print-agent start",
+    "agent:register": "npm --prefix print-agent run register"
+  }
+}
+

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Staff &amp; Security – RMSoftSpeed Admin</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="/admin/css/admin.css" />
+</head>
+
+<body data-page="staff">
+  <main id="pageContent" class="d-none">
+    <div class="row g-4">
+      <div class="col-lg-5 d-flex flex-column gap-4">
+        <div class="ad-panel">
+          <h5 class="fw-bold mb-1">My Account &amp; Password</h5>
+          <small class="text-muted d-block mb-3">Update your own admin sign-in password safely</small>
+          <form id="changePasswordForm">
+            <div class="mb-2">
+              <label class="form-label small fw-bold" for="cpCurrent">Current Password</label>
+              <div class="input-group input-group-sm">
+                <input id="cpCurrent" type="password" class="form-control" required autocomplete="current-password" />
+                <button type="button" id="btnToggleCpCurrent" class="btn btn-outline-secondary toggle-pwd-btn"
+                  data-target="cpCurrent">Show</button>
+              </div>
+            </div>
+            <div class="mb-3">
+              <label class="form-label small fw-bold" for="cpNew">New Password (min 8 chars)</label>
+              <div class="input-group input-group-sm">
+                <input id="cpNew" type="password" class="form-control" minlength="8" required
+                  autocomplete="new-password" />
+                <button type="button" id="btnToggleCpNew" class="btn btn-outline-secondary toggle-pwd-btn"
+                  data-target="cpNew">Show</button>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-dark btn-sm fw-bold">Update My Password</button>
+          </form>
+        </div>
+
+        <div class="ad-panel">
+          <h6 class="fw-bold mb-2">Staff Role Permissions Guide</h6>
+          <div class="small d-flex flex-column gap-2 text-muted">
+            <div><span class="badge bg-success me-1">Operator</span> Daily counter work: inspect orders, approve
+              Cash/UPI payments, reprint &amp; recover failed jobs.</div>
+            <div><span class="badge bg-primary me-1">Admin</span> Printers, pricing rules, Barcode Studio, refunds,
+              settings &amp; daily operations.</div>
+            <div><span class="badge bg-secondary me-1">Auditor</span> View-only access to reports, exports &amp; audit
+              trails (cannot modify settings).</div>
+            <div><span class="badge bg-dark me-1">Super Admin</span> Full control including adding, unlocking &amp;
+              editing staff accounts.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-lg-7" id="staffUsersPanelWrap">
+        <div class="ad-panel h-100">
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+            <div>
+              <h5 class="fw-bold mb-0">Staff &amp; Role Management</h5>
+              <small class="text-muted">Create counter operators or admins without sharing your Super Admin
+                password</small>
+            </div>
+            <button id="btnOpenAddUser" type="button" class="btn btn-primary btn-sm fw-semibold perm-write"
+              data-req-perm="users:write">+ Add Staff User</button>
+          </div>
+          <div class="table-responsive">
+            <table class="table table-sm table-hover align-middle mb-0">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Email</th>
+                  <th>Role</th>
+                  <th>Status</th>
+                  <th>Last Login</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="usersTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- STAFF USER MODAL -->
+  <div class="modal fade" id="userModal" tabindex="-1">
+    <div class="modal-dialog">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title fw-bold" id="userModalTitle">Add Staff Account</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <form id="userForm" class="modal-body">
+          <input type="hidden" id="uId" />
+          <div class="mb-2"><label class="form-label small fw-bold" for="uFullName">Full Name *</label><input
+              id="uFullName" class="form-control" required /></div>
+          <div class="mb-2"><label class="form-label small fw-bold" for="uEmail">Email *</label><input id="uEmail"
+              type="email" class="form-control" required /></div>
+          <div class="mb-2"><label class="form-label small fw-bold" for="uRole">Role</label>
+            <select id="uRole" class="form-select">
+              <option value="operator">Operator (Counter / Reprint / Recovery)</option>
+              <option value="admin">Admin (Printers, Pricing, Barcodes, Refunds)</option>
+              <option value="auditor">Auditor (Read-Only + Exports)</option>
+              <option value="super_admin">Super Admin (Full + Staff Management)</option>
+            </select>
+          </div>
+          <div class="mb-2">
+            <label class="form-label small fw-bold" id="uPasswordLabel" for="uPassword">Password (min 8 chars)</label>
+            <div class="input-group">
+              <input id="uPassword" type="password" class="form-control" minlength="8" autocomplete="new-password" />
+              <button type="button" id="btnToggleUserPwd" class="btn btn-outline-secondary toggle-pwd-btn"
+                data-target="uPassword">Show</button>
+            </div>
+          </div>
+          <div class="form-check mb-2"><input id="uIsActive" type="checkbox" class="form-check-input" checked /><label
+              class="form-check-label" for="uIsActive">Account Active</label></div>
+          <div class="form-check mb-3 d-none" id="uUnlockWrap"><input id="uUnlock" type="checkbox"
+              class="form-check-input" /><label class="form-check-label" for="uUnlock">Unlock Account (clear failed
+              login lockout)</label></div>
+          <button type="submit" class="btn btn-primary w-100 fw-bold">Save Staff Account</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+  <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
+  <script src="/assets/js/qrcode-helper.js"></script>
+  <script src="/admin/js/admin-shell.js"></script>
+  <script src="/admin/js/admin.js"></script>
+</body>
+
+</html>

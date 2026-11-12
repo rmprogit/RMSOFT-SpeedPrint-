@@ -1,0 +1,891 @@
+import * as pdfjsLib from '/vendor/pdfjs/pdf.min.mjs';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+
+const state = {
+  csrfToken: '',
+  settings: {},
+  pricing: [],
+  printers: [],
+  paymentCapabilities: {
+    razorpayConfigured: false,
+    razorpayMode: 'unconfigured',
+    cashCounterEnabled: true,
+    upiFallbackEnabled: false,
+    upiVpa: '',
+  },
+  orderUuid: null,
+  documentToken: null,
+  totalPages: 0,
+  pdfDocProxy: null,
+  currentPreviewPage: 1,
+  config: {
+    colorMode: 'bw',
+    paperSize: 'A4',
+    sides: 'single',
+    copies: 1,
+    pageRangeSpec: 'all',
+    isCustomRange: false,
+  },
+  latestCalculation: null,
+  cashOrder: null,
+  cashPollTimer: null,
+  upiOrder: null,
+  upiPollTimer: null,
+  completedOrderId: null,
+  pollTimer: null,
+  idleSecondsLeft: 90,
+  idleTimer: null,
+  razorpayLoaded: false,
+};
+
+const els = {
+  globalAlert: document.getElementById('globalAlert'),
+  stepUpload: document.getElementById('stepUpload'),
+  stepConfigure: document.getElementById('stepConfigure'),
+  stepCompleted: document.getElementById('stepCompleted'),
+  pdfFileInput: document.getElementById('pdfFileInput'),
+  dropzone: document.getElementById('dropzone'),
+  uploadSpinner: document.getElementById('uploadSpinner'),
+  docFilename: document.getElementById('docFilename'),
+  docMetaSummary: document.getElementById('docMetaSummary'),
+  pdfPreviewCanvas: document.getElementById('pdfPreviewCanvas'),
+  previewPageNum: document.getElementById('previewPageNum'),
+  previewTotalPages: document.getElementById('previewTotalPages'),
+  copiesInput: document.getElementById('copiesInput'),
+  pageRangeInput: document.getElementById('pageRangeInput'),
+  pageRangeHint: document.getElementById('pageRangeHint'),
+  priceBreakdownContainer: document.getElementById('priceBreakdownContainer'),
+  printerWarningBox: document.getElementById('printerWarningBox'),
+  btnProceedToPay: document.getElementById('btnProceedToPay'),
+  btnProceedCash: document.getElementById('btnProceedCash'),
+  btnProceedUpi: document.getElementById('btnProceedUpi'),
+  idleCountdownBadge: document.getElementById('idleCountdownBadge'),
+  idleCountdownSec: document.getElementById('idleCountdownSec'),
+};
+
+function showAlert(message, type = 'danger') {
+  els.globalAlert.textContent = message;
+  els.globalAlert.className = `alert alert-${type}`;
+  els.globalAlert.classList.remove('d-none');
+}
+
+function hideAlert() {
+  els.globalAlert.classList.add('d-none');
+}
+
+function setActiveStep(stepNum) {
+  document.querySelectorAll('.sp-step-pill').forEach((pill) => {
+    const n = Number(pill.dataset.step);
+    pill.classList.remove('active', 'done');
+    if (n < stepNum) pill.classList.add('done');
+    else if (n === stepNum) pill.classList.add('active');
+  });
+  els.stepUpload.classList.toggle('d-none', stepNum !== 1);
+  els.stepConfigure.classList.toggle('d-none', stepNum !== 2 && stepNum !== 3);
+  els.stepCompleted.classList.toggle('d-none', stepNum !== 4);
+}
+
+async function apiFetch(url, opts = {}) {
+  const headers = new Headers(opts.headers || {});
+  if (state.csrfToken && opts.method && opts.method !== 'GET') {
+    headers.set('X-CSRF-Token', state.csrfToken);
+  }
+  const resp = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
+  const contentType = resp.headers.get('content-type') || '';
+  const data = contentType.includes('application/json') ? await resp.json() : await resp.text();
+  if (!resp.ok) {
+    const err = new Error(data?.message || `Request failed (${resp.status})`);
+    err.code = data?.error;
+    err.status = resp.status;
+    throw err;
+  }
+  return data;
+}
+
+async function initSession() {
+  const data = await apiFetch('/api/customer/session');
+  state.csrfToken = data.csrfToken;
+  state.settings = data.settings || {};
+  state.pricing = data.pricing || [];
+  state.printers = data.printers || [];
+  state.paymentCapabilities = data.paymentCapabilities || state.paymentCapabilities;
+
+  document.getElementById('shopTitle').textContent = state.settings.shop_name || 'RMSoftSpeed';
+  document.getElementById('shopTagline').textContent =
+    state.settings.shop_tagline || 'Automated Self-Service PDF Printing';
+  document.getElementById('maxSizeLabel').textContent = state.settings.max_pdf_size_mb || 50;
+
+  renderRatePreviewTable();
+  new window.QRCode(document.getElementById('kioskEntryQr'), {
+    text: window.location.origin,
+    width: 150,
+  });
+
+  resetIdleTimer();
+}
+
+function renderRatePreviewTable() {
+  const a4Rules = state.pricing.filter((r) => r.paper_size === 'A4');
+  const rows = a4Rules
+    .map((r) => {
+      const mode = r.color_mode === 'color' ? 'Color' : 'Black & White';
+      const side = r.sides === 'double' ? 'Double-sided' : 'Single-sided';
+      const unit = r.pricing_unit === 'per_sheet' ? 'sheet' : 'page';
+      return `<div class="d-flex justify-content-between py-2 border-bottom">
+        <span>${mode} (${side})</span>
+        <strong>₹${r.unit_price}/${unit}</strong>
+      </div>`;
+    })
+    .join('');
+  document.getElementById('ratePreviewTable').innerHTML =
+    rows || '<div class="text-muted">Pricing loaded from server</div>';
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function handleFileSelected(file) {
+  hideAlert();
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+    showAlert('Only PDF files (.pdf) are accepted.');
+    return;
+  }
+  const maxBytes = Number(state.settings.max_pdf_size_mb || 50) * 1024 * 1024;
+  if (file.size > maxBytes) {
+    showAlert(`File is too large. Maximum allowed size is ${state.settings.max_pdf_size_mb || 50} MB.`);
+    return;
+  }
+
+  els.uploadSpinner.classList.remove('d-none');
+  try {
+    const fd = new FormData();
+    fd.append('pdf', file);
+    const uploaded = await apiFetch('/api/customer/upload-pdf', {
+      method: 'POST',
+      body: fd,
+    });
+
+    state.orderUuid = uploaded.orderUuid;
+    state.documentToken = uploaded.documentToken;
+    state.totalPages = uploaded.totalPages;
+    state.currentPreviewPage = 1;
+    state.cashOrder = null;
+    state.upiOrder = null;
+    stopKioskCashPolling();
+    stopKioskUpiPolling();
+    document.getElementById('kioskCashBox').classList.add('d-none');
+    document.getElementById('kioskUpiBox').classList.add('d-none');
+    document.getElementById('kioskUpiStatusBox').classList.add('d-none');
+    state.config.paperSize = uploaded.recommendedPaperSize || 'A4';
+    state.config.pageRangeSpec = 'all';
+    state.config.isCustomRange = false;
+    state.config.copies = 1;
+    els.copiesInput.value = '1';
+    els.pageRangeInput.classList.add('d-none');
+    els.pageRangeInput.value = '';
+    els.pageRangeHint.textContent = `Printing all ${uploaded.totalPages} pages`;
+
+    els.docFilename.textContent = uploaded.originalFilename;
+    const kb = Math.round(uploaded.fileSizeBytes / 1024);
+    els.docMetaSummary.textContent = `${uploaded.totalPages} page(s) • ${kb} KB • Detected: ${uploaded.detectedPaperSize}`;
+    els.previewTotalPages.textContent = String(uploaded.totalPages);
+
+    syncOptionButtons();
+    setActiveStep(2);
+    await Promise.all([loadPdfPreview(uploaded.previewUrl), refreshPrice()]);
+  } catch (err) {
+    showAlert(err.message);
+  } finally {
+    els.uploadSpinner.classList.add('d-none');
+  }
+}
+
+async function loadPdfPreview(previewUrl) {
+  const loadingTask = pdfjsLib.getDocument({ url: previewUrl, withCredentials: true });
+  state.pdfDocProxy = await loadingTask.promise;
+  await renderPreviewPage(1);
+}
+
+async function renderPreviewPage(pageNum) {
+  if (!state.pdfDocProxy) return;
+  const clamped = Math.max(1, Math.min(pageNum, state.pdfDocProxy.numPages));
+  state.currentPreviewPage = clamped;
+  els.previewPageNum.textContent = String(clamped);
+
+  const page = await state.pdfDocProxy.getPage(clamped);
+  const viewport = page.getViewport({ scale: 1.25 });
+  const canvas = els.pdfPreviewCanvas;
+  const ctx = canvas.getContext('2d');
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  await page.render({ canvasContext: ctx, viewport }).promise;
+}
+
+function syncOptionButtons() {
+  document.querySelectorAll('.sp-option-btn').forEach((btn) => {
+    const group = btn.dataset.group;
+    const val = btn.dataset.value;
+    btn.classList.toggle('selected', state.config[group] === val);
+  });
+}
+
+async function refreshPrice() {
+  if (!state.orderUuid) return;
+  hideAlert();
+  if (state.cashPollTimer || state.upiPollTimer) {
+    stopKioskCashPolling();
+    stopKioskUpiPolling();
+    document.getElementById('kioskCashBox').classList.add('d-none');
+    document.getElementById('kioskUpiBox').classList.add('d-none');
+    setActiveStep(2);
+  }
+  const rangeSpec = state.config.isCustomRange
+    ? els.pageRangeInput.value.trim() || 'all'
+    : 'all';
+
+  try {
+    const data = await apiFetch('/api/print/calculate-price', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderUuid: state.orderUuid,
+        pageRangeSpec: rangeSpec,
+        colorMode: state.config.colorMode,
+        paperSize: state.config.paperSize,
+        sides: state.config.sides,
+        copies: state.config.copies,
+      }),
+    });
+    state.latestCalculation = data;
+    renderPriceBreakdown(data);
+  } catch (err) {
+    els.priceBreakdownContainer.innerHTML = `<div class="text-danger fw-semibold">${escapeHtml(err.message)}</div>`;
+    updateKioskPayButtons(false);
+  }
+}
+
+function updateKioskPayButtons(canPay) {
+  const caps = state.paymentCapabilities || {};
+  const rzpEnabled = Boolean(caps.razorpayConfigured);
+  const cashEnabled = caps.cashCounterEnabled !== false;
+  const upiEnabled = Boolean(caps.upiFallbackEnabled);
+
+  if (rzpEnabled) {
+    els.btnProceedToPay.className = 'btn btn-success sp-btn-xl w-100';
+    els.btnProceedToPay.textContent = 'Proceed to Razorpay Payment \u2192';
+    els.btnProceedToPay.disabled = !canPay;
+    els.btnProceedToPay.classList.remove('d-none');
+  } else if (cashEnabled || upiEnabled) {
+    els.btnProceedToPay.classList.add('d-none');
+    els.btnProceedToPay.disabled = true;
+  } else {
+    els.btnProceedToPay.className = 'btn btn-secondary sp-btn-xl w-100';
+    els.btnProceedToPay.textContent = 'Payment Gateway Not Configured (Configure in Admin)';
+    els.btnProceedToPay.disabled = true;
+    els.btnProceedToPay.classList.remove('d-none');
+  }
+
+  if (els.btnProceedCash) {
+    if (cashEnabled) {
+      els.btnProceedCash.classList.remove('d-none');
+      els.btnProceedCash.className = rzpEnabled
+        ? 'btn btn-outline-dark sp-btn-xl w-100'
+        : 'btn btn-success sp-btn-xl w-100';
+      els.btnProceedCash.disabled = !canPay;
+    } else {
+      els.btnProceedCash.classList.add('d-none');
+      els.btnProceedCash.disabled = true;
+    }
+  }
+
+  if (upiEnabled) {
+    els.btnProceedUpi.classList.remove('d-none');
+    els.btnProceedUpi.className =
+      rzpEnabled || cashEnabled
+        ? 'btn btn-outline-primary fw-bold py-2'
+        : 'btn btn-success sp-btn-xl w-100';
+    els.btnProceedUpi.disabled = !canPay;
+  } else {
+    els.btnProceedUpi.classList.add('d-none');
+    els.btnProceedUpi.disabled = true;
+  }
+}
+
+function renderPriceBreakdown(data) {
+  const b = data.breakdown;
+  const compat = data.printerCompatibility;
+  els.pageRangeHint.textContent = `Selected: ${b.selectedPageCount} page(s) (${b.pageRangeSpec})`;
+
+  if (!compat.available) {
+    els.printerWarningBox.textContent = compat.message || 'Target printer unavailable for selected options.';
+    els.printerWarningBox.classList.remove('d-none');
+    updateKioskPayButtons(false);
+  } else {
+    els.printerWarningBox.classList.add('d-none');
+    updateKioskPayButtons(true);
+  }
+
+  const unitLabel = b.pricingUnit === 'per_sheet' ? 'sheet' : 'page';
+  let html = `
+    <div class="sp-price-row"><span>Assigned Printer</span><strong>${escapeHtml(compat.printer?.displayName || '-')}</strong></div>
+    <div class="sp-price-row"><span>Selected Pages &times; Copies</span><span>${b.selectedPageCount} &times; ${b.copies} = <strong>${b.totalPrintablePages} pages</strong></span></div>
+    <div class="sp-price-row"><span>Physical Sheets Used</span><strong>${b.totalPhysicalSheets} sheet(s)</strong></div>
+    <div class="sp-price-row"><span>Rate (${escapeHtml(b.paperSize)} ${b.colorMode.toUpperCase()} ${b.sides})</span><span>₹${b.unitPrice} / ${unitLabel}</span></div>
+    <div class="sp-price-row"><span>Subtotal (${b.billableUnits} ${unitLabel}s)</span><span>₹${b.subtotalAmount}</span></div>
+  `;
+  if (Number(b.discountAmount) > 0) {
+    html += `<div class="sp-price-row text-success"><span>Discount (${b.effectiveDiscountPercent}%)</span><span>-₹${b.discountAmount}</span></div>`;
+  }
+  if (Number(b.minOrderAdjustment) > 0) {
+    html += `<div class="sp-price-row"><span>Minimum Order Adjustment</span><span>₹${b.minOrderAdjustment}</span></div>`;
+  }
+  if (b.gstEnabled) {
+    html += `<div class="sp-price-row"><span>Taxable Value</span><span>₹${b.taxableAmount}</span></div>`;
+    html += `<div class="sp-price-row"><span>GST (${b.gstRatePercent}%)</span><span>₹${b.gstAmount}</span></div>`;
+  }
+  html += `<div class="sp-price-row total"><span>Total Payable</span><span>₹${b.totalAmount}</span></div>`;
+
+  els.priceBreakdownContainer.innerHTML = html;
+}
+
+function loadRazorpayScript() {
+  if (state.razorpayLoaded || window.Razorpay) {
+    state.razorpayLoaded = true;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    s.onload = () => {
+      state.razorpayLoaded = true;
+      resolve();
+    };
+    s.onerror = () => reject(new Error('Failed to load Razorpay Checkout script. Check internet connectivity.'));
+    document.body.appendChild(s);
+  });
+}
+
+async function startPaymentFlow() {
+  if (!state.orderUuid) return;
+  hideAlert();
+  stopKioskCashPolling();
+  stopKioskUpiPolling();
+  document.getElementById('kioskCashBox').classList.add('d-none');
+  document.getElementById('kioskUpiBox').classList.add('d-none');
+  document.getElementById('kioskUpiStatusBox').classList.add('d-none');
+  updateKioskPayButtons(false);
+
+  const restorePayButtons = () => {
+    updateKioskPayButtons(Boolean(state.latestCalculation?.printerCompatibility?.available ?? true));
+  };
+
+  try {
+    const rangeSpec = state.config.isCustomRange ? els.pageRangeInput.value.trim() || 'all' : 'all';
+    const orderData = await apiFetch('/api/payment/create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderUuid: state.orderUuid,
+        colorMode: state.config.colorMode,
+        paperSize: state.config.paperSize,
+        sides: state.config.sides,
+        copies: state.config.copies,
+        pageRangeSpec: rangeSpec,
+        customerName: document.getElementById('customerNameInput').value.trim(),
+        customerPhone: document.getElementById('customerPhoneInput').value.trim(),
+      }),
+    });
+
+    setActiveStep(3);
+    await loadRazorpayScript();
+
+    const rzp = new window.Razorpay({
+      key: orderData.keyId,
+      amount: orderData.amountPaise,
+      currency: orderData.currency,
+      name: state.settings.shop_name || 'RMSoftSpeed',
+      description: `Print Order (${orderData.breakdown.totalPrintablePages} pages)`,
+      order_id: orderData.razorpayOrderId,
+      theme: { color: '#1d4ed8' },
+      modal: {
+        ondismiss: async () => {
+          await apiFetch('/api/payment/failed', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              razorpay_order_id: orderData.razorpayOrderId,
+              error_code: 'CHECKOUT_DISMISSED',
+              error_description: 'Customer closed Razorpay checkout window',
+            }),
+          }).catch(() => { });
+          showAlert('Payment was cancelled. You can review your print options and retry payment.', 'warning');
+          setActiveStep(2);
+          restorePayButtons();
+        },
+      },
+      handler: async (response) => {
+        try {
+          await apiFetch('/api/payment/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+            }),
+          });
+          await showCompletedOrder(state.orderUuid);
+        } catch (verifyErr) {
+          showAlert(`Payment verification notice: ${verifyErr.message}`, 'warning');
+          setActiveStep(2);
+          restorePayButtons();
+        }
+      },
+    });
+
+    rzp.on('payment.failed', async (resp) => {
+      await apiFetch('/api/payment/failed', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          razorpay_order_id: orderData.razorpayOrderId,
+          razorpay_payment_id: resp?.error?.metadata?.payment_id,
+          error_code: resp?.error?.code || 'PAYMENT_FAILED',
+          error_description: resp?.error?.description || 'Payment failed',
+        }),
+      }).catch(() => { });
+      showAlert(`Payment failed: ${resp?.error?.description || 'Transaction declined'}. Please try again.`, 'danger');
+      setActiveStep(2);
+      restorePayButtons();
+    });
+
+    rzp.open();
+  } catch (err) {
+    showAlert(err.message);
+    setActiveStep(2);
+    restorePayButtons();
+  }
+}
+
+function stopKioskCashPolling() {
+  if (state.cashPollTimer) {
+    clearInterval(state.cashPollTimer);
+    state.cashPollTimer = null;
+  }
+}
+
+function cancelKioskCashSelection() {
+  stopKioskCashPolling();
+  state.cashOrder = null;
+  document.getElementById('kioskCashBox').classList.add('d-none');
+  setActiveStep(2);
+  updateKioskPayButtons(Boolean(state.latestCalculation?.printerCompatibility?.available ?? true));
+}
+
+async function startKioskCashPayment() {
+  if (!state.orderUuid) return;
+  hideAlert();
+  stopKioskCashPolling();
+  stopKioskUpiPolling();
+  document.getElementById('kioskUpiBox').classList.add('d-none');
+  document.getElementById('kioskUpiStatusBox').classList.add('d-none');
+  updateKioskPayButtons(false);
+
+  try {
+    const rangeSpec = state.config.isCustomRange ? els.pageRangeInput.value.trim() || 'all' : 'all';
+    const res = await apiFetch('/api/payment/create-cash-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderUuid: state.orderUuid,
+        colorMode: state.config.colorMode,
+        paperSize: state.config.paperSize,
+        sides: state.config.sides,
+        copies: state.config.copies,
+        pageRangeSpec: rangeSpec,
+        customerName: document.getElementById('customerNameInput').value.trim(),
+        customerPhone: document.getElementById('customerPhoneInput').value.trim(),
+      }),
+    });
+    state.cashOrder = res;
+    setActiveStep(3);
+    state.idleSecondsLeft = Math.max(300, Number(state.settings.kiosk_idle_timeout_seconds || 90));
+    els.idleCountdownBadge.classList.add('d-none');
+
+    document.getElementById('kioskCashCode').textContent = res.cashCode || 'CASH';
+    document.getElementById('kioskCashAmount').textContent = `\u20B9${res.amount}`;
+    const statusBox = document.getElementById('kioskCashStatusBox');
+    statusBox.className = 'alert alert-info mb-2 py-2 small';
+    statusBox.textContent = `Show Cash Token "${res.cashCode}" at the counter and pay \u20B9${res.amount}. Your print & receipt will start automatically once staff confirms.`;
+    document.getElementById('kioskCashBox').classList.remove('d-none');
+
+    state.cashPollTimer = setInterval(async () => {
+      try {
+        const order = await apiFetch(`/api/orders/${encodeURIComponent(state.orderUuid)}`);
+        if (order.paymentStatus === 'paid') {
+          stopKioskCashPolling();
+          await showCompletedOrder(state.orderUuid);
+        }
+      } catch {
+        // retry on next tick
+      }
+    }, 2500);
+  } catch (err) {
+    showAlert(err.message);
+    setActiveStep(2);
+  } finally {
+    updateKioskPayButtons(Boolean(state.latestCalculation?.printerCompatibility?.available ?? true));
+  }
+}
+
+function stopKioskUpiPolling() {
+  if (state.upiPollTimer) {
+    clearInterval(state.upiPollTimer);
+    state.upiPollTimer = null;
+  }
+}
+
+async function startKioskUpiPayment() {
+  if (!state.orderUuid) return;
+  hideAlert();
+  stopKioskCashPolling();
+  stopKioskUpiPolling();
+  document.getElementById('kioskCashBox').classList.add('d-none');
+  updateKioskPayButtons(false);
+  try {
+    const rangeSpec = state.config.isCustomRange ? els.pageRangeInput.value.trim() || 'all' : 'all';
+    const res = await apiFetch('/api/payment/create-upi-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderUuid: state.orderUuid,
+        colorMode: state.config.colorMode,
+        paperSize: state.config.paperSize,
+        sides: state.config.sides,
+        copies: state.config.copies,
+        pageRangeSpec: rangeSpec,
+        customerName: document.getElementById('customerNameInput').value.trim(),
+        customerPhone: document.getElementById('customerPhoneInput').value.trim(),
+      }),
+    });
+    state.upiOrder = res;
+    setActiveStep(3);
+    state.idleSecondsLeft = Math.max(300, Number(state.settings.kiosk_idle_timeout_seconds || 90));
+    els.idleCountdownBadge.classList.add('d-none');
+    document.getElementById('kioskUpiBox').classList.remove('d-none');
+    document.getElementById('kioskUpiVpa').textContent = res.upiVpa;
+    document.getElementById('kioskUpiAmount').textContent = `\u20B9${res.amount}`;
+    document.getElementById('kioskUpiDeepLink').href = res.upiUri;
+    document.getElementById('kioskUpiUtrInput').value = '';
+    new window.QRCode(document.getElementById('kioskUpiQr'), {
+      text: res.upiUri,
+      width: 165,
+    });
+    const statusBox = document.getElementById('kioskUpiStatusBox');
+    statusBox.textContent =
+      'Pay exact amount via UPI QR, enter UTR below & Notify Counter. Auto-print begins right after confirmation.';
+    statusBox.classList.remove('d-none');
+
+    state.upiPollTimer = setInterval(async () => {
+      try {
+        const order = await apiFetch(`/api/orders/${encodeURIComponent(state.orderUuid)}`);
+        if (order.paymentStatus === 'paid') {
+          stopKioskUpiPolling();
+          await showCompletedOrder(state.orderUuid);
+        }
+      } catch {
+        // retry on next tick
+      }
+    }, 2500);
+  } catch (err) {
+    showAlert(err.message);
+    setActiveStep(2);
+  } finally {
+    updateKioskPayButtons(Boolean(state.latestCalculation?.printerCompatibility?.available ?? true));
+  }
+}
+
+async function submitKioskUpiUtr(e) {
+  e.preventDefault();
+  if (!state.upiOrder) return;
+  const utr = document.getElementById('kioskUpiUtrInput').value.trim();
+  const btn = document.getElementById('btnKioskSubmitUtr');
+  btn.disabled = true;
+  try {
+    await apiFetch('/api/payment/upi-utr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderUuid: state.upiOrder.orderUuid,
+        gatewayOrderId: state.upiOrder.gatewayOrderId,
+        utr,
+      }),
+    });
+    const statusBox = document.getElementById('kioskUpiStatusBox');
+    statusBox.className = 'alert alert-warning mt-3 mb-0 py-2 small';
+    statusBox.textContent = `UTR "${utr}" sent to counter! Auto-printing will begin as soon as staff confirms.`;
+    statusBox.classList.remove('d-none');
+  } catch (err) {
+    showAlert(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function showCompletedOrder(orderIdentifier) {
+  stopKioskCashPolling();
+  stopKioskUpiPolling();
+  state.idleSecondsLeft = Number(state.settings.kiosk_idle_timeout_seconds || 90);
+  els.idleCountdownBadge.classList.add('d-none');
+  state.completedOrderId = orderIdentifier;
+  setActiveStep(4);
+  await pollOrderStatus();
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  state.pollTimer = setInterval(pollOrderStatus, 2500);
+}
+
+async function pollOrderStatus() {
+  if (!state.completedOrderId) return;
+  try {
+    const order = await apiFetch(`/api/orders/${encodeURIComponent(state.completedOrderId)}`);
+    const payRefDisplay =
+      order.paymentMethod === 'cash_counter'
+        ? `Cash at Counter (${order.razorpayPaymentId || '-'})`
+        : order.paymentMethod === 'upi_counter'
+          ? `UPI at Counter (${order.razorpayPaymentId || '-'})`
+          : order.razorpayPaymentId || '-';
+    document.getElementById('receiptOrderNumber').textContent = order.orderNumber || order.orderUuid;
+    document.getElementById('receiptPaymentId').textContent = payRefDisplay;
+    document.getElementById('livePrinterName').textContent = order.printerName || '-';
+    document.getElementById('btnDownloadInvoice').href = `/api/orders/${encodeURIComponent(order.orderUuid)}/invoice`;
+
+    if (order.barcode?.value) {
+      window.JsBarcode('#receiptBarcodeSvg', order.barcode.value, {
+        format: 'CODE128',
+        lineColor: '#0f172a',
+        width: 2,
+        height: 64,
+        displayValue: true,
+      });
+      new window.QRCode(document.getElementById('receiptQrContainer'), {
+        text: order.barcode.qrPayload,
+        width: 130,
+      });
+    }
+
+    document.getElementById('receiptSummaryRows').innerHTML = `
+      <div class="sp-price-row"><span>Mode / Paper / Sides</span><strong>${order.colorMode.toUpperCase()} &bull; ${order.paperSize} &bull; ${order.sides}</strong></div>
+      <div class="sp-price-row"><span>Pages &times; Copies</span><strong>${order.selectedPageCount} &times; ${order.copies} (${order.physicalSheets} sheets)</strong></div>
+      <div class="sp-price-row"><span>Total Paid (incl. GST)</span><strong>₹${order.totalAmount}</strong></div>
+    `;
+
+    renderPrintProgress(order);
+
+    if (order.orderStatus === 'completed' || order.orderStatus === 'failed') {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  } catch {
+    // Keep polling transiently
+  }
+}
+
+function renderPrintProgress(order) {
+  const latestJob = order.jobs?.[0];
+  const jobStatus = latestJob?.status || order.orderStatus;
+  const steps = [
+    { key: 'paid', label: 'Payment Verified & Barcode Issued' },
+    { key: 'queued', label: 'Job Queued for Local Printer' },
+    { key: 'claimed', label: 'Claimed by Windows Print Agent' },
+    { key: 'printing', label: 'Sending to Printer Spooler & Printing' },
+    { key: 'completed', label: 'Printing Completed — Collect Your Pages!' },
+  ];
+
+  const rankMap = {
+    paid: 1,
+    pending: 2,
+    queued: 2,
+    claimed: 3,
+    downloading: 3,
+    spooling: 4,
+    printing: 4,
+    completed: 5,
+  };
+  const rank = rankMap[jobStatus] || 1;
+  const isErr = jobStatus === 'failed' || jobStatus === 'uncertain';
+
+  const ul = document.getElementById('printProgressSteps');
+  ul.innerHTML = steps
+    .map((s, idx) => {
+      const stepRank = idx + 1;
+      let cls = '';
+      if (isErr && stepRank === 4) cls = 'failed';
+      else if (stepRank < rank || (jobStatus === 'completed' && stepRank === 5)) cls = 'done';
+      else if (stepRank === rank) cls = 'active';
+      return `<li class="${cls}">${escapeHtml(s.label)}</li>`;
+    })
+    .join('');
+
+  const errBox = document.getElementById('liveErrorBox');
+  if (isErr) {
+    errBox.textContent =
+      latestJob?.error_message ||
+      'Printer reported an issue or uncertain status. Please show your Order Barcode at the counter for immediate assistance.';
+    errBox.classList.remove('d-none');
+  } else {
+    errBox.classList.add('d-none');
+  }
+}
+
+async function resetKioskForNextCustomer() {
+  stopKioskCashPolling();
+  stopKioskUpiPolling();
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  state.orderUuid = null;
+  state.documentToken = null;
+  state.totalPages = 0;
+  state.pdfDocProxy = null;
+  state.latestCalculation = null;
+  state.cashOrder = null;
+  state.upiOrder = null;
+  state.completedOrderId = null;
+
+  document.getElementById('kioskCashBox').classList.add('d-none');
+  document.getElementById('kioskUpiBox').classList.add('d-none');
+  document.getElementById('kioskUpiStatusBox').classList.add('d-none');
+
+  const ctx = els.pdfPreviewCanvas.getContext('2d');
+  ctx.clearRect(0, 0, els.pdfPreviewCanvas.width, els.pdfPreviewCanvas.height);
+  els.pdfFileInput.value = '';
+  document.getElementById('customerNameInput').value = '';
+  document.getElementById('customerPhoneInput').value = '';
+  hideAlert();
+
+  try {
+    const res = await apiFetch('/api/customer/session/reset', { method: 'POST' });
+    state.csrfToken = res.csrfToken;
+  } catch {
+    // Ignore
+  }
+  setActiveStep(1);
+  resetIdleTimer();
+}
+
+function resetIdleTimer() {
+  const timeoutSec = Number(state.settings.kiosk_idle_timeout_seconds || 90);
+  state.idleSecondsLeft = timeoutSec;
+  els.idleCountdownBadge.classList.add('d-none');
+  if (state.idleTimer) clearInterval(state.idleTimer);
+  state.idleTimer = setInterval(() => {
+    // Only count down when customer has active state or completed receipt
+    if (!state.orderUuid && !state.completedOrderId) return;
+    state.idleSecondsLeft -= 1;
+    if (state.idleSecondsLeft <= 20) {
+      els.idleCountdownBadge.classList.remove('d-none');
+      els.idleCountdownSec.textContent = String(Math.max(0, state.idleSecondsLeft));
+    }
+    if (state.idleSecondsLeft <= 0) {
+      resetKioskForNextCustomer();
+    }
+  }, 1000);
+}
+
+function bindEvents() {
+  ['click', 'keydown', 'touchstart', 'input'].forEach((evt) => {
+    document.addEventListener(evt, () => {
+      if (state.idleSecondsLeft < Number(state.settings.kiosk_idle_timeout_seconds || 90)) {
+        state.idleSecondsLeft = Number(state.settings.kiosk_idle_timeout_seconds || 90);
+        els.idleCountdownBadge.classList.add('d-none');
+      }
+    });
+  });
+
+  els.dropzone.addEventListener('click', () => els.pdfFileInput.click());
+  els.dropzone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') els.pdfFileInput.click();
+  });
+  els.dropzone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    els.dropzone.classList.add('dragover');
+  });
+  els.dropzone.addEventListener('dragleave', () => els.dropzone.classList.remove('dragover'));
+  els.dropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    els.dropzone.classList.remove('dragover');
+    handleFileSelected(e.dataTransfer.files[0]);
+  });
+
+  els.pdfFileInput.addEventListener('change', (e) => handleFileSelected(e.target.files[0]));
+  document.getElementById('btnChangePdf').addEventListener('click', () => setActiveStep(1));
+  document.getElementById('btnResetKiosk').addEventListener('click', resetKioskForNextCustomer);
+  document.getElementById('btnDoneNewCustomer').addEventListener('click', resetKioskForNextCustomer);
+
+  document.getElementById('btnPrevPage').addEventListener('click', () =>
+    renderPreviewPage(state.currentPreviewPage - 1)
+  );
+  document.getElementById('btnNextPage').addEventListener('click', () =>
+    renderPreviewPage(state.currentPreviewPage + 1)
+  );
+
+  document.querySelectorAll('.sp-option-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.config[btn.dataset.group] = btn.dataset.value;
+      syncOptionButtons();
+      refreshPrice();
+    });
+  });
+
+  document.getElementById('btnCopiesMinus').addEventListener('click', () => {
+    state.config.copies = Math.max(1, state.config.copies - 1);
+    els.copiesInput.value = String(state.config.copies);
+    refreshPrice();
+  });
+  document.getElementById('btnCopiesPlus').addEventListener('click', () => {
+    state.config.copies = Math.min(200, state.config.copies + 1);
+    els.copiesInput.value = String(state.config.copies);
+    refreshPrice();
+  });
+  els.copiesInput.addEventListener('input', () => {
+    const val = Math.max(1, Math.min(200, Number(els.copiesInput.value || 1)));
+    state.config.copies = val;
+    refreshPrice();
+  });
+
+  document.getElementById('btnRangeAll').addEventListener('click', () => {
+    state.config.isCustomRange = false;
+    els.pageRangeInput.classList.add('d-none');
+    document.getElementById('btnRangeAll').className = 'btn btn-sm btn-primary fw-semibold flex-fill';
+    document.getElementById('btnRangeCustom').className = 'btn btn-sm btn-outline-primary fw-semibold flex-fill';
+    refreshPrice();
+  });
+
+  document.getElementById('btnRangeCustom').addEventListener('click', () => {
+    state.config.isCustomRange = true;
+    els.pageRangeInput.classList.remove('d-none');
+    els.pageRangeInput.focus();
+    document.getElementById('btnRangeCustom').className = 'btn btn-sm btn-primary fw-semibold flex-fill';
+    document.getElementById('btnRangeAll').className = 'btn btn-sm btn-outline-primary fw-semibold flex-fill';
+  });
+
+  els.pageRangeInput.addEventListener('input', () => refreshPrice());
+  els.btnProceedToPay.addEventListener('click', startPaymentFlow);
+  if (els.btnProceedCash) els.btnProceedCash.addEventListener('click', startKioskCashPayment);
+  const btnKioskCashCancel = document.getElementById('btnKioskCashCancel');
+  if (btnKioskCashCancel) btnKioskCashCancel.addEventListener('click', cancelKioskCashSelection);
+  els.btnProceedUpi.addEventListener('click', startKioskUpiPayment);
+  document.getElementById('kioskUtrForm').addEventListener('submit', submitKioskUpiUtr);
+}
+
+bindEvents();
+initSession().catch((err) => showAlert(`Failed to initialize kiosk: ${err.message}`));
+

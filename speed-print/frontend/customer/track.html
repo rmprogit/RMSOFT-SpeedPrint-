@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RMSoftSpeed – Track Print Order</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="/css/kiosk.css" />
+</head>
+
+<body>
+  <header class="sp-header">
+    <div class="container d-flex justify-content-between align-items-center">
+      <div class="sp-brand-badge">RMSoftSpeed &bull; Order Tracker</div>
+      <div class="d-flex gap-2">
+        <a href="/" class="btn btn-outline-light btn-sm fw-semibold">New Print Order</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container py-4">
+    <div class="row justify-content-center">
+      <div class="col-lg-7">
+        <div class="sp-card p-4">
+          <div id="trackError" class="alert alert-danger d-none"></div>
+          <div id="trackContent" class="d-none">
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+              <div>
+                <h3 class="fw-bold mb-0">Order <span id="tOrderNum">-</span></h3>
+                <small class="text-muted">Paid: <span id="tPaidAt">-</span></small>
+              </div>
+              <span id="tStatusBadge" class="badge bg-primary fs-6">-</span>
+            </div>
+            <div class="text-center my-3 p-3 bg-light rounded-3 border">
+              <svg id="tBarcode"></svg>
+            </div>
+            <div id="tSummary" class="small mb-3"></div>
+            <a id="tInvoiceBtn" href="#" class="btn btn-outline-primary w-100 fw-semibold">Download Tax Invoice PDF</a>
+          </div>
+          <div id="trackLoading" class="text-center py-4 text-muted">Loading order status...</div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
+  <script src="/js/track.js"></script>
+</body>
+
+</html>

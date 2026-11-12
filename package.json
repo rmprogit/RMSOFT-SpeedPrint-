@@ -1,0 +1,17 @@
+{
+  "name": "speed-print-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Root workspace runner for SPEED PRINT",
+  "scripts": {
+    "start": "npm --prefix speed-print/backend start",
+    "dev": "npm --prefix speed-print/backend run dev",
+    "migrate": "npm --prefix speed-print/backend run migrate",
+    "seed": "npm --prefix speed-print/backend run seed",
+    "test": "npm --prefix speed-print/backend test && npm --prefix speed-print/print-agent test",
+    "test:unit": "npm --prefix speed-print/backend run test:unit && npm --prefix speed-print/print-agent test",
+    "agent": "npm --prefix speed-print/print-agent start",
+    "agent:register": "npm --prefix speed-print/print-agent run register"
+  }
+}
+

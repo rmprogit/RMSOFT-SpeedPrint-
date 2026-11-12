@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Barcode Studio – RMSoftSpeed Admin</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="/admin/css/admin.css" />
+</head>
+
+<body data-page="barcodes">
+  <main id="pageContent" class="d-none">
+    <div class="ad-panel mb-4">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+        <div>
+          <h5 class="fw-bold mb-0">Create Printable Counter Sticker / Payment Barcode</h5>
+          <small class="text-muted">Customers scan the QR or barcode sticker at your counter, pay via Razorpay or Cash,
+            and printing starts automatically.</small>
+        </div>
+        <div class="d-flex gap-2 align-items-center">
+          <a href="/admin/pricing.html" class="btn btn-outline-secondary btn-sm fw-semibold">Edit Base Pricing Rules</a>
+          <span class="badge bg-primary-subtle text-primary border border-primary-subtle px-3 py-2">QR + Code 128</span>
+        </div>
+      </div>
+
+      <form id="barcodeCreateForm" class="perm-section" data-req-perm="barcodes:write">
+        <!-- STEP 1 -->
+        <div class="ad-subcard mb-3">
+          <div class="ad-step-header">
+            <span class="ad-step-num">1</span>
+            <div>
+              <div class="fw-bold small">Choose Barcode Type</div>
+              <div class="text-muted" style="font-size: 0.78rem;">Select whether the customer uploads their own PDF or
+                pays for a file you upload right now</div>
+            </div>
+          </div>
+          <div class="row g-3">
+            <div class="col-md-6">
+              <div class="ad-mode-card active" data-bmode="pricing_preset">
+                <div class="fw-bold">Counter Pricing Sticker (<code>SPK-...</code>)</div>
+                <div class="small text-muted mt-1">Best for reusable desk stickers! Customer scans QR, uploads their own
+                  PDF, pays exact rate set below, and auto-prints.</div>
+              </div>
+            </div>
+            <div class="col-md-6">
+              <div class="ad-mode-card" data-bmode="preloaded_job">
+                <div class="fw-bold">Ready PDF Payment Slip (<code>SPP-...</code>)</div>
+                <div class="small text-muted mt-1">Staff uploads PDF &amp; sets price now. Customer scans QR, checks
+                  preview, pays, and it auto-prints immediately!</div>
+              </div>
+            </div>
+          </div>
+          <input type="hidden" id="bcTypeInput" value="pricing_preset" />
+        </div>
+
+        <!-- STEP 2 -->
+        <div class="ad-subcard mb-3">
+          <div class="ad-step-header">
+            <span class="ad-step-num">2</span>
+            <div>
+              <div class="fw-bold small">Label &amp; Printer Assignment</div>
+            </div>
+          </div>
+          <div class="row g-3">
+            <div class="col-md-4">
+              <label class="form-label small fw-bold" for="bcTitle">Sticker Heading / Name *</label>
+              <input id="bcTitle" type="text" class="form-control" placeholder="e.g. Fast A4 B&amp;W Print Pass"
+                required maxlength="120" />
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small fw-bold" for="bcPrinterSelect">Target Printer</label>
+              <select id="bcPrinterSelect" class="form-select">
+                <option value="">Auto-select compatible printer</option>
+              </select>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small fw-bold" for="bcDescription">Note Shown to Customer (Optional)</label>
+              <input id="bcDescription" type="text" class="form-control" placeholder="e.g. Counter Desk #1"
+                maxlength="255" />
+            </div>
+          </div>
+        </div>
+
+        <!-- STEP 3 -->
+        <div class="ad-subcard mb-3">
+          <div class="ad-step-header">
+            <span class="ad-step-num">3</span>
+            <div>
+              <div class="fw-bold small">Print Format, Price Override &amp; Limits</div>
+            </div>
+          </div>
+          <div class="row g-3">
+            <div class="col-6 col-md-2">
+              <label class="form-label small fw-bold" for="bcPaperSize">Paper Size</label>
+              <select id="bcPaperSize" class="form-select">
+                <option value="A4">A4</option>
+                <option value="A3">A3</option>
+                <option value="Letter">Letter</option>
+              </select>
+            </div>
+            <div class="col-6 col-md-2">
+              <label class="form-label small fw-bold" for="bcColorMode">Color Mode</label>
+              <select id="bcColorMode" class="form-select">
+                <option value="bw">Black &amp; White</option>
+                <option value="color">Full Color</option>
+              </select>
+            </div>
+            <div class="col-6 col-md-2">
+              <label class="form-label small fw-bold" for="bcSides">Sides</label>
+              <select id="bcSides" class="form-select">
+                <option value="single">Single Side</option>
+                <option value="double">Double Side</option>
+              </select>
+            </div>
+            <div class="col-6 col-md-2">
+              <label class="form-label small fw-bold" for="bcCopies">Default Copies</label>
+              <input id="bcCopies" type="number" class="form-control" value="1" min="1" max="200" />
+            </div>
+            <div class="col-6 col-md-2">
+              <label class="form-label small fw-bold" for="bcCustomUnitPrice">Custom Rate (₹)</label>
+              <input id="bcCustomUnitPrice" type="text" class="form-control" placeholder="Rule default" />
+              <div class="form-text">Per page/sheet</div>
+            </div>
+            <div class="col-6 col-md-2">
+              <label class="form-label small fw-bold" for="bcFixedAmount">Fixed Total (₹)</label>
+              <input id="bcFixedAmount" type="text" class="form-control" placeholder="Optional flat ₹" />
+              <div class="form-text">Overrides rate + GST</div>
+            </div>
+
+            <div class="col-6 col-md-2">
+              <label class="form-label small fw-bold" for="bcOptScaling">Scaling</label>
+              <select id="bcOptScaling" class="form-select">
+                <option value="fit">Fit to Page</option>
+                <option value="shrink">Shrink</option>
+                <option value="noscale">No Scale</option>
+              </select>
+            </div>
+            <div class="col-6 col-md-2">
+              <label class="form-label small fw-bold" for="bcOptOrientation">Orientation</label>
+              <select id="bcOptOrientation" class="form-select">
+                <option value="auto">Auto</option>
+                <option value="portrait">Portrait</option>
+                <option value="landscape">Landscape</option>
+              </select>
+            </div>
+            <div class="col-6 col-md-2">
+              <label class="form-label small fw-bold" for="bcMaxUses">Max Paid Uses</label>
+              <input id="bcMaxUses" type="number" class="form-control" placeholder="Unlimited" min="1" />
+            </div>
+            <div class="col-12 col-md-3 d-flex align-items-end">
+              <div class="form-check mb-2">
+                <input id="bcAllowCustomerConfig" type="checkbox" class="form-check-input" />
+                <label class="form-check-label small fw-semibold" for="bcAllowCustomerConfig">Allow customer to change
+                  copies/color</label>
+              </div>
+            </div>
+            <div class="col-12 col-md-3 d-flex align-items-end">
+              <div class="form-check mb-2">
+                <input id="bcAutoPrint" type="checkbox" class="form-check-input" checked />
+                <label class="form-check-label small fw-semibold" for="bcAutoPrint">Auto-print right after
+                  payment</label>
+              </div>
+            </div>
+
+            <div class="col-md-6 d-none" id="bcPdfUploadGroup">
+              <label class="form-label small fw-bold text-primary" for="bcPdfFile">4. Attach Pre-Loaded PDF File
+                *</label>
+              <input id="bcPdfFile" type="file" accept=".pdf,application/pdf" class="form-control" />
+            </div>
+            <div class="col-md-3 d-none" id="bcPageRangeGroup">
+              <label class="form-label small fw-bold text-primary" for="bcPageRange">Pages to Print</label>
+              <input id="bcPageRange" type="text" class="form-control" value="all" placeholder="all or 1-5" />
+            </div>
+          </div>
+        </div>
+
+        <div
+          class="d-flex justify-content-between align-items-center flex-wrap gap-2 p-3 rounded-3 bg-primary-subtle border border-primary-subtle">
+          <div id="bcRatePreviewHint" class="small text-primary-emphasis fw-bold"></div>
+          <button id="btnGenerateBarcode" type="submit" class="btn btn-primary fw-bold px-4">
+            Generate Print &amp; Payment Barcode
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div class="ad-panel">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+        <div>
+          <h5 class="fw-bold mb-0">Generated Barcodes</h5>
+          <small class="text-muted">Click <strong>Sticker / QR</strong> to print or download any counter sticker</small>
+        </div>
+        <a href="/scan.html" target="_blank" class="btn btn-outline-success btn-sm fw-semibold">Open Customer Scanner
+          &rarr;</a>
+      </div>
+      <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+          <thead>
+            <tr>
+              <th>Code</th>
+              <th>Title &amp; Mode</th>
+              <th>Spec &amp; Price</th>
+              <th>Printer</th>
+              <th>Scans / Paid Uses</th>
+              <th>Status</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="barcodesTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+  <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
+  <script src="/assets/js/qrcode-helper.js"></script>
+  <script src="/admin/js/admin-shell.js"></script>
+  <script src="/admin/js/admin.js"></script>
+</body>
+
+</html>

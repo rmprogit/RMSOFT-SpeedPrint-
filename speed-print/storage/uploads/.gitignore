@@ -1,0 +1,4 @@
+# Keep private storage directory tracked without storing customer PDFs
+*
+!.gitignore
+

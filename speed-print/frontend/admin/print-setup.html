@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Print Setup – RMSoftSpeed Admin</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="/admin/css/admin.css" />
+</head>
+
+<body data-page="print-setup">
+  <main id="pageContent" class="d-none">
+    <!-- 1. CLEAN SYSTEM READINESS CARDS -->
+    <div class="ad-panel mb-4">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+        <div>
+          <h5 class="fw-bold mb-0">System Readiness</h5>
+          <small class="text-muted">Live check of your printing software and Windows printers</small>
+        </div>
+        <div class="d-flex gap-2 flex-wrap">
+          <button id="btnRefreshDiagnostics" type="button" class="btn btn-outline-primary btn-sm fw-semibold">Re-Check
+            Health</button>
+          <a href="/admin/printers.html" class="btn btn-outline-secondary btn-sm fw-semibold">Open Printers &rarr;</a>
+        </div>
+      </div>
+
+      <div class="row g-3" id="printDiagGrid"></div>
+    </div>
+
+    <!-- 2. SIMPLE VISUAL PRINT MODE + SETTINGS -->
+    <div class="ad-panel">
+      <form id="printSetupForm">
+        <div class="mb-3">
+          <h5 class="fw-bold mb-0">Where Should Paid Orders Print?</h5>
+          <small class="text-muted">Choose how your server sends customer PDFs to your printer</small>
+        </div>
+
+        <select id="psExecutionMode" class="d-none">
+          <option value="hybrid">Hybrid</option>
+          <option value="direct_local">Direct Local</option>
+          <option value="agent_only">Remote Agent Only</option>
+        </select>
+
+        <div class="row g-3 mb-4">
+          <div class="col-md-4">
+            <div class="ad-mode-card ps-mode-card active" data-pmode="hybrid">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <span class="fw-bold">Auto / Hybrid</span>
+                <span class="badge bg-primary-subtle text-primary">Recommended</span>
+              </div>
+              <div class="small text-muted">
+                Prints via connected Counter PC Agent if online, otherwise prints directly on this Windows PC.
+              </div>
+            </div>
+          </div>
+          <div class="col-md-4">
+            <div class="ad-mode-card ps-mode-card" data-pmode="direct_local">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <span class="fw-bold">This Windows PC Only</span>
+                <span class="badge bg-light text-dark border">Single PC</span>
+              </div>
+              <div class="small text-muted">
+                Best when RMSoftSpeed and your USB / LAN printers run on the exact same shop computer.
+              </div>
+            </div>
+          </div>
+          <div class="col-md-4">
+            <div class="ad-mode-card ps-mode-card" data-pmode="agent_only">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <span class="fw-bold">Counter PC Agent Only</span>
+                <span class="badge bg-light text-dark border">Cloud Setup</span>
+              </div>
+              <div class="small text-muted">
+                Best when this website runs in the cloud and printers are plugged into a separate counter PC.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="row g-3 align-items-center mb-3">
+          <div class="col-md-5">
+            <label class="form-label small fw-bold" for="psDefaultScaling">Default Page Fit</label>
+            <select id="psDefaultScaling" class="form-select">
+              <option value="fit">Fit to Page (Recommended)</option>
+              <option value="shrink">Shrink Oversized Pages Only</option>
+              <option value="noscale">Exact Size (100%)</option>
+            </select>
+          </div>
+          <div class="col-md-7 pt-md-3">
+            <div class="form-check form-switch">
+              <input id="psDirectSpooler" type="checkbox" class="form-check-input" />
+              <label class="form-check-label fw-semibold" for="psDirectSpooler">Allow Direct Printing from This Server
+                PC</label>
+              <div class="form-text">Keep ON if printers are installed directly on this computer.</div>
+            </div>
+          </div>
+        </div>
+
+        <details class="border rounded-3 p-3 bg-light mb-4">
+          <summary class="ad-details-summary small fw-semibold text-muted">
+            Advanced: SumatraPDF Path, Orientation, Duplex Flip &amp; Timeout
+          </summary>
+          <div class="row g-3 mt-1 pt-2 border-top">
+            <div class="col-md-6">
+              <label class="form-label small fw-bold" for="psSumatraPath">SumatraPDF.exe Path</label>
+              <input id="psSumatraPath" type="text" class="form-control font-monospace-sm"
+                placeholder="C:\Program Files\SumatraPDF\SumatraPDF.exe" />
+            </div>
+            <div class="col-md-2">
+              <label class="form-label small fw-bold" for="psSpoolTimeout">Timeout (sec)</label>
+              <input id="psSpoolTimeout" type="number" class="form-control" min="15" max="600" value="120" />
+            </div>
+            <div class="col-md-2">
+              <label class="form-label small fw-bold" for="psDefaultOrientation">Orientation</label>
+              <select id="psDefaultOrientation" class="form-select">
+                <option value="auto">Auto</option>
+                <option value="portrait">Portrait</option>
+                <option value="landscape">Landscape</option>
+              </select>
+            </div>
+            <div class="col-md-2">
+              <label class="form-label small fw-bold" for="psDefaultDuplexBinding">Duplex Flip</label>
+              <select id="psDefaultDuplexBinding" class="form-select">
+                <option value="duplexlong">Book (Long Edge)</option>
+                <option value="duplexshort">Notepad (Short Edge)</option>
+              </select>
+            </div>
+          </div>
+        </details>
+
+        <div class="d-flex justify-content-end">
+          <button type="submit" class="btn btn-primary fw-bold px-4 perm-write" data-req-perm="settings:write">
+            Save Print Setup
+          </button>
+        </div>
+      </form>
+    </div>
+  </main>
+
+  <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+  <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
+  <script src="/assets/js/qrcode-helper.js"></script>
+  <script src="/admin/js/admin-shell.js"></script>
+  <script src="/admin/js/admin.js"></script>
+</body>
+
+</html>

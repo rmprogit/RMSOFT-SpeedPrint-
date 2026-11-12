@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reports &amp; Exports – RMSoftSpeed Admin</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="/admin/css/admin.css" />
+</head>
+
+<body data-page="reports" data-page-perm="reports:read">
+  <main id="pageContent" class="d-none">
+    <div class="ad-panel mb-4">
+      <div class="row g-2 align-items-end">
+        <div class="col-6 col-md-2">
+          <label class="form-label small fw-bold" for="repFromDate">From Date</label>
+          <input id="repFromDate" type="date" class="form-control" />
+        </div>
+        <div class="col-6 col-md-2">
+          <label class="form-label small fw-bold" for="repToDate">To Date</label>
+          <input id="repToDate" type="date" class="form-control" />
+        </div>
+        <div class="col-12 col-md-4 d-flex gap-1 flex-wrap align-items-center">
+          <button type="button" class="btn btn-outline-secondary btn-sm rep-preset-btn"
+            data-preset="today">Today</button>
+          <button type="button" class="btn btn-outline-secondary btn-sm rep-preset-btn" data-preset="7d">Last 7
+            Days</button>
+          <button type="button" class="btn btn-outline-secondary btn-sm rep-preset-btn" data-preset="30d">Last 30
+            Days</button>
+          <button type="button" class="btn btn-primary btn-sm rep-preset-btn active" data-preset="all">All Time</button>
+          <button id="btnRunReport" type="button" class="btn btn-dark btn-sm fw-semibold">Apply</button>
+        </div>
+        <div class="col-12 col-md-4 d-flex gap-2 perm-section" data-req-perm="reports:export">
+          <button id="btnExportExcel" type="button" class="btn btn-success btn-sm flex-fill fw-semibold">Download Excel
+            (.xlsx)</button>
+          <button id="btnExportPdf" type="button" class="btn btn-danger btn-sm flex-fill fw-semibold">Download PDF
+            Ledger</button>
+        </div>
+      </div>
+    </div>
+    <div id="reportSummaryContent" class="row g-4"></div>
+  </main>
+
+  <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+  <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
+  <script src="/assets/js/qrcode-helper.js"></script>
+  <script src="/admin/js/admin-shell.js"></script>
+  <script src="/admin/js/admin.js"></script>
+</body>
+
+</html>

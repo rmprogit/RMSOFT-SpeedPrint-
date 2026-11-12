@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pricing Rules – RMSoftSpeed Admin</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="/admin/css/admin.css" />
+</head>
+
+<body data-page="pricing">
+  <main id="pageContent" class="d-none">
+    <div class="ad-guide-box mb-4 d-flex justify-content-between align-items-center flex-wrap gap-2">
+      <div class="small">
+        <strong>Pricing Tips:</strong>
+        Edit any rate right in the table below (modified rows turn yellow until saved). Set <strong>Min Order
+          (₹)</strong> to <code>0.00</code> if you don't want a minimum bill. Test your changes anytime with the
+        <strong>Live Price Simulator</strong> on the right!
+      </div>
+      <a href="/admin/settings.html" class="btn btn-sm btn-outline-primary fw-semibold text-nowrap">Configure GST Rate
+        &rarr;</a>
+    </div>
+
+    <div class="row g-4">
+      <div class="col-xl-8">
+        <div class="ad-panel h-100">
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+            <div>
+              <h5 class="fw-bold mb-0">Print Pricing Matrix</h5>
+              <small class="text-muted">Live unit prices used across Customer Kiosk and <a
+                  href="/admin/barcodes.html">Scan-to-Print Barcodes</a></small>
+            </div>
+            <div class="d-flex gap-2 perm-section" data-req-perm="pricing:write">
+              <button id="btnOpenAddPricing" type="button" class="btn btn-outline-primary btn-sm fw-semibold">+ Add
+                Rule</button>
+              <button id="btnSaveAllPricing" type="button" class="btn btn-primary btn-sm fw-bold">Save All
+                Changes</button>
+            </div>
+          </div>
+          <div class="table-responsive">
+            <table class="table table-sm table-hover align-middle mb-0">
+              <thead>
+                <tr>
+                  <th>Paper</th>
+                  <th>Color Mode</th>
+                  <th>Sides</th>
+                  <th>Billing Unit</th>
+                  <th>Price (₹)</th>
+                  <th>Min Bill (₹)</th>
+                  <th>Discount %</th>
+                  <th>Active</th>
+                  <th>Save</th>
+                </tr>
+              </thead>
+              <tbody id="pricingTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-xl-4">
+        <div class="ad-panel h-100">
+          <h6 class="fw-bold mb-1">Live Customer Price Simulator</h6>
+          <small class="text-muted d-block mb-3">Check the exact bill a customer will see (including GST &amp; printer
+            availability)</small>
+          <div class="row g-2 mb-3">
+            <div class="col-6">
+              <label class="form-label small fw-bold" for="simPages">PDF Pages</label>
+              <input id="simPages" type="number" class="form-control form-control-sm" value="10" min="1" max="500" />
+            </div>
+            <div class="col-6">
+              <label class="form-label small fw-bold" for="simCopies">Copies</label>
+              <input id="simCopies" type="number" class="form-control form-control-sm" value="1" min="1" max="200" />
+            </div>
+            <div class="col-4">
+              <label class="form-label small fw-bold" for="simPaper">Paper</label>
+              <select id="simPaper" class="form-select form-select-sm">
+                <option value="A4">A4</option>
+                <option value="A3">A3</option>
+                <option value="Letter">Letter</option>
+              </select>
+            </div>
+            <div class="col-4">
+              <label class="form-label small fw-bold" for="simMode">Mode</label>
+              <select id="simMode" class="form-select form-select-sm">
+                <option value="bw">B&amp;W</option>
+                <option value="color">Color</option>
+              </select>
+            </div>
+            <div class="col-4">
+              <label class="form-label small fw-bold" for="simSides">Sides</label>
+              <select id="simSides" class="form-select form-select-sm">
+                <option value="single">Single</option>
+                <option value="double">Double</option>
+              </select>
+            </div>
+          </div>
+          <button id="btnRunPriceSim" type="button" class="btn btn-dark btn-sm w-100 fw-semibold mb-3">Calculate
+            Customer Total</button>
+          <div id="simResultBox" class="ad-receipt-box small text-muted">Click calculate to preview the live bill + GST.
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ADD PRICING RULE MODAL -->
+  <div class="modal fade" id="pricingAddModal" tabindex="-1">
+    <div class="modal-dialog">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title fw-bold">Add Print Pricing Rule</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <form id="pricingAddForm" class="modal-body">
+          <div class="row g-2 mb-3">
+            <div class="col-4"><label class="form-label small fw-bold" for="npPaper">Paper</label><select id="npPaper"
+                class="form-select">
+                <option value="A4">A4</option>
+                <option value="A3">A3</option>
+                <option value="Letter">Letter</option>
+              </select></div>
+            <div class="col-4"><label class="form-label small fw-bold" for="npMode">Mode</label><select id="npMode"
+                class="form-select">
+                <option value="bw">B&amp;W</option>
+                <option value="color">Color</option>
+              </select></div>
+            <div class="col-4"><label class="form-label small fw-bold" for="npSides">Sides</label><select id="npSides"
+                class="form-select">
+                <option value="single">Single</option>
+                <option value="double">Double</option>
+              </select></div>
+            <div class="col-6"><label class="form-label small fw-bold" for="npUnit">Billing Unit</label><select
+                id="npUnit" class="form-select">
+                <option value="per_page">Per Page</option>
+                <option value="per_sheet">Per Sheet</option>
+              </select></div>
+            <div class="col-6"><label class="form-label small fw-bold" for="npPrice">Unit Price (₹)</label><input
+                id="npPrice" class="form-control" value="2.00" required /></div>
+            <div class="col-6"><label class="form-label small fw-bold" for="npMin">Min Order (₹)</label><input
+                id="npMin" class="form-control" value="0.00" required /></div>
+            <div class="col-6"><label class="form-label small fw-bold" for="npDisc">Discount (%)</label><input
+                id="npDisc" class="form-control" value="0.00" required /></div>
+          </div>
+          <button type="submit" class="btn btn-primary w-100 fw-bold">Create Pricing Rule</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+  <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
+  <script src="/assets/js/qrcode-helper.js"></script>
+  <script src="/admin/js/admin-shell.js"></script>
+  <script src="/admin/js/admin.js"></script>
+</body>
+
+</html>

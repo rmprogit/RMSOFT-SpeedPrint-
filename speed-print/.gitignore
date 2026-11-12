@@ -1,0 +1,12 @@
+.env
+print-agent/.env
+node_modules/
+backend/logs/*.log
+print-agent/logs/*.log
+print-agent/work/
+print-agent/src/queue/agent-state.json
+storage/uploads/*.pdf
+storage/processed/*.pdf
+storage/invoices/*.pdf
+storage/temp/*.pdf
+

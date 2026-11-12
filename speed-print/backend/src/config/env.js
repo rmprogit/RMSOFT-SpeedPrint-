@@ -1,0 +1,101 @@
+const path = require('path');
+const crypto = require('crypto');
+const dotenv = require('dotenv');
+
+const rootEnvPath = path.resolve(__dirname, '../../../.env');
+const backendEnvPath = path.resolve(__dirname, '../../.env');
+dotenv.config({ path: rootEnvPath });
+dotenv.config({ path: backendEnvPath, override: false });
+
+const NODE_ENV = process.env.NODE_ENV || 'development';
+const isTest = NODE_ENV === 'test';
+const isProd = NODE_ENV === 'production';
+
+function requireSecret(name, fallbackDevLabel) {
+  const val = process.env[name];
+  if (val && !val.startsWith('CHANGE_ME_') && val.length >= 24) {
+    return val;
+  }
+  if (isProd) {
+    throw new Error(`FATAL: Missing or insecure ${name} environment variable in production`);
+  }
+  // Deterministic per-process ephemeral secret for local development / automated testing only
+  return crypto.createHash('sha256').update(`${fallbackDevLabel}:${process.pid}`).digest('hex');
+}
+
+const storageRoot = path.resolve(__dirname, '../../', process.env.STORAGE_ROOT || '../storage');
+
+const env = {
+  nodeEnv: NODE_ENV,
+  isTest,
+  isProd,
+  port: Number(process.env.PORT || 4000),
+  host: process.env.HOST || '0.0.0.0',
+  appBaseUrl: (process.env.APP_BASE_URL || 'http://localhost:4000').replace(/\/+$/, ''),
+  corsOrigins: (process.env.CORS_ORIGINS || 'http://localhost:4000,https://localhost:4000')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+  trustProxy: process.env.TRUST_PROXY === 'true',
+
+  httpsEnabled: process.env.HTTPS_ENABLED === 'true',
+  tlsKeyPath: process.env.TLS_KEY_PATH || '',
+  tlsCertPath: process.env.TLS_CERT_PATH || '',
+
+  db: {
+    host: process.env.DB_HOST || '127.0.0.1',
+    port: Number(process.env.DB_PORT || 3306),
+    user: process.env.DB_USER || 'root',
+    password: process.env.DB_PASSWORD || '',
+    database: process.env.DB_NAME || 'speed_print',
+    connectionLimit: Number(process.env.DB_CONNECTION_LIMIT || 20),
+    ssl:
+      process.env.DB_SSL === 'true' ||
+      (process.env.DB_SSL !== 'false' &&
+        Boolean(process.env.DB_HOST && !['127.0.0.1', 'localhost'].includes(process.env.DB_HOST))),
+    sslRejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true',
+  },
+
+  auth: {
+    jwtAccessSecret: requireSecret('JWT_ACCESS_SECRET', 'dev-jwt-access'),
+    jwtRefreshSecret: requireSecret('JWT_REFRESH_SECRET', 'dev-jwt-refresh'),
+    jwtExpiresIn: process.env.JWT_EXPIRES_IN || '8h',
+    cookieSecret: requireSecret('COOKIE_SECRET', 'dev-cookie'),
+    sessionSecret: requireSecret('SESSION_SECRET', 'dev-session'),
+    bcryptRounds: Number(process.env.BCRYPT_ROUNDS || (isTest ? 6 : 12)),
+  },
+
+  razorpay: {
+    keyId: process.env.RAZORPAY_KEY_ID || '',
+    keySecret: process.env.RAZORPAY_KEY_SECRET || '',
+    webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || '',
+  },
+
+  storage: {
+    root: storageRoot,
+    uploadsDir: path.join(storageRoot, 'uploads'),
+    processedDir: path.join(storageRoot, 'processed'),
+    invoicesDir: path.join(storageRoot, 'invoices'),
+    tempDir: path.join(storageRoot, 'temp'),
+    maxPdfSizeMb: Number(process.env.MAX_PDF_SIZE_MB || 50),
+    maxPdfPages: Number(process.env.MAX_PDF_PAGES || 1000),
+  },
+
+  bins: {
+    qpdf: process.env.QPDF_BIN || 'qpdf',
+    pdfinfo: process.env.PDFINFO_BIN || 'pdfinfo',
+    clamscanEnabled: process.env.CLAMSCAN_ENABLED === 'true',
+    clamscan: process.env.CLAMSCAN_BIN || 'clamdscan',
+  },
+
+  retention: {
+    unpaidMinutes: Number(process.env.UNPAID_RETENTION_MINUTES || 30),
+    paidHours: Number(process.env.PAID_RETENTION_HOURS || 24),
+    cleanupIntervalMinutes: Number(process.env.CLEANUP_INTERVAL_MINUTES || 10),
+  },
+
+  kioskIdleTimeoutSeconds: Number(process.env.KIOSK_IDLE_TIMEOUT_SECONDS || 90),
+};
+
+module.exports = env;
+

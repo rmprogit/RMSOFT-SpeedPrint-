@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Payment Methods &amp; Gateway – RMSoftSpeed Admin</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css" />
+  <link rel="stylesheet" href="/admin/css/admin.css" />
+</head>
+
+<body data-page="gateway">
+  <main id="pageContent" class="d-none">
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+      <div>
+        <span class="small text-muted">Choose which payment buttons appear on the Customer Kiosk &amp; Scan-to-Print
+          screens.</span>
+      </div>
+      <div class="d-flex align-items-center gap-2">
+        <span class="small text-muted fw-semibold">Razorpay Status:</span>
+        <span id="gwModeBadge" class="badge bg-secondary">CHECKING</span>
+      </div>
+    </div>
+
+    <form id="paymentGatewayForm">
+      <!-- OPTION 1: CASH AT COUNTER -->
+      <div class="ad-panel mb-4 border-success">
+        <div class="ad-step-header">
+          <span class="ad-step-num bg-success">1</span>
+          <div>
+            <h5 class="fw-bold mb-0">Cash at Counter (No API Keys Needed)</h5>
+            <small class="text-muted">Recommended for fast shop counter collection. Customers get a
+              <code>CASH-XXXX</code> token and staff approve before printing starts.</small>
+          </div>
+        </div>
+        <div
+          class="p-3 rounded-3 bg-success-subtle border border-success-subtle d-flex justify-content-between align-items-center flex-wrap gap-2">
+          <div class="form-check form-switch mb-0">
+            <input id="gwCashEnabled" type="checkbox" class="form-check-input" checked />
+            <label class="form-check-label fw-bold" for="gwCashEnabled">Enable &ldquo;Pay Cash at Counter&rdquo; Option
+              for Customers</label>
+          </div>
+          <a href="/admin/payments.html" class="btn btn-sm btn-outline-success fw-semibold">Go to Cash Approvals
+            &rarr;</a>
+        </div>
+      </div>
+
+      <!-- OPTION 2: RAZORPAY ONLINE -->
+      <div class="ad-panel mb-4">
+        <div class="ad-step-header">
+          <span class="ad-step-num">2</span>
+          <div>
+            <h5 class="fw-bold mb-0">Razorpay Online Payment (Instant Auto-Print via UPI / Cards / NetBanking)</h5>
+            <small class="text-muted">Keys &amp; secrets are AES-256-GCM encrypted in MySQL and never exposed to
+              customer browsers</small>
+          </div>
+        </div>
+
+        <div class="row g-3">
+          <div class="col-md-4">
+            <label class="form-label small fw-bold" for="gwKeyId">Razorpay Key ID</label>
+            <input id="gwKeyId" type="text" class="form-control font-monospace-sm"
+              placeholder="rzp_test_... or rzp_live_..." />
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-bold" for="gwKeySecret">Razorpay Key Secret</label>
+            <div class="input-group">
+              <input id="gwKeySecret" type="password" class="form-control font-monospace-sm"
+                placeholder="Leave blank to keep existing" autocomplete="new-password" />
+              <button type="button" id="btnToggleGwSecret" class="btn btn-outline-secondary btn-sm toggle-pwd-btn"
+                data-target="gwKeySecret">Show</button>
+            </div>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-bold" for="gwWebhookSecret">Razorpay Webhook Secret</label>
+            <div class="input-group">
+              <input id="gwWebhookSecret" type="password" class="form-control font-monospace-sm"
+                placeholder="Leave blank to keep existing" autocomplete="new-password" />
+              <button type="button" id="btnToggleGwWhSecret" class="btn btn-outline-secondary btn-sm toggle-pwd-btn"
+                data-target="gwWebhookSecret">Show</button>
+            </div>
+          </div>
+
+          <div class="col-md-7">
+            <label class="form-label small fw-bold" for="gwWebhookUrl">Webhook Endpoint URL (Paste into Razorpay
+              Dashboard &rarr; Webhooks)</label>
+            <div class="input-group input-group-sm">
+              <input id="gwWebhookUrl" type="text" class="form-control font-monospace-sm" readonly />
+              <button id="btnCopyWebhookUrl" type="button" class="btn btn-outline-secondary fw-semibold">Copy
+                URL</button>
+            </div>
+          </div>
+
+          <div class="col-md-5 d-flex align-items-end gap-2">
+            <button id="btnTestGateway" type="button" class="btn btn-outline-dark fw-semibold perm-write"
+              data-req-perm="settings:write">Test Razorpay Connection</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- OPTION 3: SHOP UPI QR FALLBACK -->
+      <div class="ad-panel mb-4">
+        <div class="ad-step-header">
+          <span class="ad-step-num bg-dark">3</span>
+          <div>
+            <h5 class="fw-bold mb-0">Shop UPI QR Fallback (Optional)</h5>
+            <small class="text-muted">Show a direct UPI QR to your shop VPA if Razorpay is offline; staff verify UTR in
+              Payments before auto-print</small>
+          </div>
+        </div>
+
+        <div class="row g-3 align-items-end">
+          <div class="col-md-4">
+            <div class="form-check form-switch mb-2">
+              <input id="gwUpiEnabled" type="checkbox" class="form-check-input" />
+              <label class="form-check-label small fw-bold" for="gwUpiEnabled">Enable Shop UPI QR Fallback</label>
+            </div>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-bold" for="gwUpiVpa">Shop UPI ID (VPA)</label>
+            <input id="gwUpiVpa" type="text" class="form-control" placeholder="shopname@okicici" />
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-bold" for="gwUpiMerchant">Merchant Name on QR</label>
+            <input id="gwUpiMerchant" type="text" class="form-control" placeholder="RMSoftSpeed" />
+          </div>
+        </div>
+      </div>
+
+      <div class="d-flex justify-content-end mb-4 perm-section" data-req-perm="settings:write">
+        <button type="submit" class="btn btn-primary btn-lg fw-bold px-4">
+          Save All Payment Settings
+        </button>
+      </div>
+    </form>
+
+    <div class="ad-panel">
+      <h6 class="fw-bold mb-2">Production Setup Checklist</h6>
+      <ul class="small text-muted mb-0 ps-3">
+        <li>For <strong>Razorpay</strong>, subscribe the Webhook URL above to <code>payment.captured</code>,
+          <code>payment.failed</code>, and <code>refund.processed</code>.</li>
+        <li>Click <strong>Test Razorpay Connection</strong> after saving credentials to verify live or test keys work.
+        </li>
+        <li>You can run <strong>Cash at Counter</strong> alone (no Razorpay keys required) or run <strong>Razorpay +
+            Cash</strong> side-by-side!</li>
+      </ul>
+    </div>
+  </main>
+
+  <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+  <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
+  <script src="/assets/js/qrcode-helper.js"></script>
+  <script src="/admin/js/admin-shell.js"></script>
+  <script src="/admin/js/admin.js"></script>
+</body>
+
+</html>

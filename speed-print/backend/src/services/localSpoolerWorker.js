@@ -1,0 +1,209 @@
+const fs = require('fs');
+const db = require('../config/database');
+const logger = require('../config/logger');
+const localPrinterService = require('./localPrinterService');
+const queueService = require('./queueService');
+const agentSocket = require('../ws/agentSocket');
+const { logPrintEvent } = require('./auditService');
+
+let pollTimer = null;
+let busy = false;
+
+async function claimPendingJobLocally(jobId) {
+  return db.withTransaction(async (conn) => {
+    const [rows] = await conn.execute(
+      `SELECT j.*, q.status AS queue_status, o.payment_status, o.order_number,
+              p.windows_printer_name, p.printer_type, p.is_enabled
+       FROM print_jobs j
+       JOIN print_queue q ON q.id = j.queue_id
+       JOIN print_orders o ON o.id = j.order_id
+       JOIN printers p ON p.id = j.printer_id
+       WHERE j.id = ?
+       FOR UPDATE`,
+      [jobId]
+    );
+    if (rows.length === 0) return null;
+    const job = rows[0];
+    if (job.payment_status !== 'paid' || !job.is_enabled) return null;
+    if (job.status !== 'pending' || job.queue_status !== 'queued') return null;
+
+    await conn.execute(`UPDATE print_jobs SET status = 'claimed', claimed_at = NOW() WHERE id = ?`, [job.id]);
+    await conn.execute(`UPDATE print_queue SET status = 'claimed' WHERE id = ?`, [job.queue_id]);
+
+    await logPrintEvent({
+      printJobId: job.id,
+      orderId: job.order_id,
+      printerId: job.printer_id,
+      eventType: 'JOB_CLAIMED_LOCAL_HOST',
+      level: 'info',
+      message: `Local Server Spooler Worker claimed job ${job.job_number}`,
+      conn,
+    });
+    return job;
+  });
+}
+
+async function finalizeLocalJobStatus(job, status, extra = {}) {
+  await db.withTransaction(async (conn) => {
+    const requiresRecovery = status === 'uncertain' ? 1 : 0;
+    await conn.execute(
+      `UPDATE print_jobs
+       SET status = ?,
+           spooler_job_id = COALESCE(?, spooler_job_id),
+           error_code = ?,
+           error_message = ?,
+           requires_manual_recovery = ?,
+           spooled_at = IF(? IN ('spooling', 'printing') AND spooled_at IS NULL, NOW(), spooled_at),
+           completed_at = IF(? = 'completed', NOW(), completed_at)
+       WHERE id = ?`,
+      [
+        status,
+        extra.spoolerJobId ?? null,
+        extra.errorCode || null,
+        extra.errorMessage || null,
+        requiresRecovery,
+        status,
+        status,
+        job.id,
+      ]
+    );
+
+    const queueStatus =
+      status === 'printing' || status === 'spooling'
+        ? 'printing'
+        : status === 'completed'
+        ? 'completed'
+        : status === 'failed'
+        ? 'failed'
+        : status === 'uncertain'
+        ? 'uncertain'
+        : 'claimed';
+
+    const orderStatus = queueStatus === 'claimed' ? 'printing' : queueStatus;
+    await conn.execute('UPDATE print_queue SET status = ? WHERE id = ?', [queueStatus, job.queue_id]);
+    await conn.execute(
+      `UPDATE print_orders
+       SET order_status = ?, completed_at = IF(? = 'completed', NOW(), completed_at)
+       WHERE id = ?`,
+      [orderStatus, orderStatus, job.order_id]
+    );
+
+    if (status === 'completed' || status === 'failed') {
+      await conn.execute(`UPDATE reprint_logs SET status = ? WHERE new_job_id = ?`, [status, job.id]);
+    }
+
+    await logPrintEvent({
+      printJobId: job.id,
+      orderId: job.order_id,
+      printerId: job.printer_id,
+      eventType: `LOCAL_JOB_${status.toUpperCase()}`,
+      level: status === 'failed' ? 'error' : status === 'uncertain' ? 'warn' : 'info',
+      message: extra.errorMessage || `Local Server Spooler transitioned ${job.job_number} -> ${status}`,
+      details: extra,
+      conn,
+    });
+  });
+}
+
+async function processLocalQueueTick() {
+  if (busy || process.platform !== 'win32') return;
+  busy = true;
+  try {
+    const settings = await localPrinterService.getPrintSettingsMap();
+    if (!settings.directSpoolerEnabled || settings.printExecutionMode === 'agent_only') {
+      return;
+    }
+
+    // In hybrid mode, let connected WS Print Agents pick up jobs first unless direct_local is chosen
+    if (settings.printExecutionMode === 'hybrid' && agentSocket.getConnectedAgentIds().length > 0) {
+      return;
+    }
+
+    const pending = await db.query(
+      `SELECT j.id
+       FROM print_jobs j
+       JOIN print_queue q ON q.id = j.queue_id
+       JOIN print_orders o ON o.id = j.order_id
+       JOIN printers p ON p.id = j.printer_id
+       WHERE j.status = 'pending'
+         AND q.status = 'queued'
+         AND o.payment_status = 'paid'
+         AND p.is_enabled = 1
+       ORDER BY q.priority ASC, q.scheduled_at ASC, j.id ASC
+       LIMIT 5`
+    );
+
+    for (const row of pending) {
+      const job = await claimPendingJobLocally(row.id);
+      if (!job) continue;
+
+      const instructions =
+        typeof job.instructions_json === 'string' ? JSON.parse(job.instructions_json) : job.instructions_json;
+
+      try {
+        if (!job.file_path || !fs.existsSync(job.file_path)) {
+          await finalizeLocalJobStatus(job, 'failed', {
+            errorCode: 'FILE_MISSING',
+            errorMessage: 'Processed PDF file missing on server',
+          });
+          continue;
+        }
+
+        const preJobs = await localPrinterService.getSpoolerJobs(job.windows_printer_name);
+        const preIds = new Set(preJobs.map((p) => p.Id));
+
+        await finalizeLocalJobStatus(job, 'spooling');
+        await localPrinterService.runLocalSumatraPrint({
+          windowsPrinterName: job.windows_printer_name,
+          pdfPath: job.file_path,
+          instructions,
+          configuredSumatraPath: settings.sumatraPdfPath,
+        });
+
+        const outcome = await localPrinterService.trackSpoolerCompletion({
+          windowsPrinterName: job.windows_printer_name,
+          preExistingJobIds: preIds,
+          timeoutMs: settings.spoolTimeoutMs,
+          onSpoolerJobDetected: async (spoolerJobId) => {
+            await finalizeLocalJobStatus(job, 'printing', { spoolerJobId });
+          },
+        });
+
+        await finalizeLocalJobStatus(job, outcome.outcome, outcome);
+      } catch (err) {
+        logger.error('Local spooler job failed', { jobId: job.id, error: err.message });
+        await finalizeLocalJobStatus(job, 'failed', {
+          errorCode: err.code || 'LOCAL_SPOOLER_ERROR',
+          errorMessage: err.message,
+        });
+      }
+    }
+  } catch (err) {
+    logger.warn('LocalSpoolerWorker tick error', { error: err.message });
+  } finally {
+    busy = false;
+  }
+}
+
+function startLocalSpoolerWorker() {
+  if (pollTimer || process.env.NODE_ENV === 'test') return;
+  queueService.queueEvents.on('job:available', () => {
+    setTimeout(() => processLocalQueueTick(), 250);
+  });
+  pollTimer = setInterval(processLocalQueueTick, 5000);
+  pollTimer.unref();
+}
+
+function stopLocalSpoolerWorker() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+module.exports = {
+  startLocalSpoolerWorker,
+  stopLocalSpoolerWorker,
+  processLocalQueueTick,
+};
+
