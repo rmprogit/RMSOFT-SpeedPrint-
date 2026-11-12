@@ -4,13 +4,26 @@ const multer = require('multer');
 const env = require('../config/env');
 const { generateUuid } = require('../utils/crypto');
 
-fs.mkdirSync(env.storage.tempDir, { recursive: true });
-fs.mkdirSync(env.storage.uploadsDir, { recursive: true });
-fs.mkdirSync(env.storage.processedDir, { recursive: true });
-fs.mkdirSync(env.storage.invoicesDir, { recursive: true });
+function ensureStorageDirs() {
+  for (const dir of [
+    env.storage.tempDir,
+    env.storage.uploadsDir,
+    env.storage.processedDir,
+    env.storage.invoicesDir,
+  ]) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch {
+      // Deferred creation on first write if unavailable at module load
+    }
+  }
+}
+
+ensureStorageDirs();
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
+    ensureStorageDirs();
     cb(null, env.storage.tempDir);
   },
   filename: (_req, _file, cb) => {

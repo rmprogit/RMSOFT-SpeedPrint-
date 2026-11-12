@@ -3,6 +3,7 @@ const db = require('../config/database');
 const queueService = require('./queueService');
 const printerService = require('./printerService');
 const printBarcodeService = require('./printBarcodeService');
+const documentStorageService = require('./documentStorageService');
 const { logAdminActivity, logPrintEvent } = require('./auditService');
 
 async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null, trackingToken = null }) {
@@ -247,7 +248,20 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
     );
     const item = items[0];
     const pdfPath = item?.processed_pdf_path || item?.original_pdf_path;
-    if (!pdfPath || !fs.existsSync(pdfPath)) {
+    const isProcessed = Boolean(item?.processed_pdf_path);
+    const resolvedPdfPath = pdfPath
+      ? await documentStorageService.ensureLocalDocument({
+          filePath: pdfPath,
+          docKey: isProcessed
+            ? `processed:${order.order_uuid}`
+            : item?.document_token
+            ? `upload:${item.document_token}`
+            : null,
+          fallbackDocKey: isProcessed && item?.document_token ? `upload:${item.document_token}` : null,
+          kind: isProcessed ? 'processed' : 'upload',
+        })
+      : null;
+    if (!resolvedPdfPath || !fs.existsSync(resolvedPdfPath)) {
       const err = new Error('Reprint unavailable: PDF file has already been purged under retention policy');
       err.statusCode = 410;
       err.code = 'DOCUMENT_PURGED';

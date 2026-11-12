@@ -1,0 +1,14 @@
+node_modules/
+public/
+.vercel/
+.env
+*.log
+speed-print/.env
+speed-print/print-agent/.env
+speed-print/backend/logs/
+speed-print/print-agent/logs/
+speed-print/storage/uploads/*.pdf
+speed-print/storage/processed/*.pdf
+speed-print/storage/invoices/*.pdf
+speed-print/storage/temp/*.pdf
+

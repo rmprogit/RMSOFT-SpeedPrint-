@@ -414,6 +414,7 @@ async function lookupBarcode(rawCode) {
 
       applyBarcodeConfigLocks();
       setActiveStep(2);
+      if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
 
       if (po.breakdown) {
         renderPriceBreakdown({
@@ -439,6 +440,7 @@ async function lookupBarcode(rawCode) {
       updatePaymentButtonsState(false);
       applyBarcodeConfigLocks();
       setActiveStep(2);
+      if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
     // Reflect scanned code cleanly in URL without reloading
@@ -770,7 +772,9 @@ async function startCashCounterPayment() {
     const statusBox = document.getElementById('scanCashStatusBox');
     statusBox.className = 'alert alert-info mb-2 py-2 small';
     statusBox.textContent = `Show Cash Token "${res.cashCode}" at the counter and pay \u20B9${res.amount}. Auto-printing starts right after staff confirms.`;
-    document.getElementById('scanCashBox').classList.remove('d-none');
+    const scanCashBox = document.getElementById('scanCashBox');
+    scanCashBox.classList.remove('d-none');
+    scanCashBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
     state.cashPollTimer = setInterval(async () => {
       try {
@@ -815,7 +819,9 @@ async function startUpiCounterPayment() {
     state.upiOrder = res;
     setActiveStep(3);
 
-    document.getElementById('scanUpiBox').classList.remove('d-none');
+    const scanUpiBox = document.getElementById('scanUpiBox');
+    scanUpiBox.classList.remove('d-none');
+    scanUpiBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     document.getElementById('scanUpiVpa').textContent = res.upiVpa;
     document.getElementById('scanUpiAmount').textContent = `\u20B9${res.amount}`;
     document.getElementById('scanUpiDeepLink').href = res.upiUri;
@@ -883,6 +889,7 @@ async function showCompletedOrder(orderIdentifier) {
   stopCameraScanner();
   state.completedOrderId = orderIdentifier;
   setActiveStep(4);
+  if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
   await pollCompletedOrderStatus();
   if (state.pollTimer) clearInterval(state.pollTimer);
   state.pollTimer = setInterval(pollCompletedOrderStatus, 2500);

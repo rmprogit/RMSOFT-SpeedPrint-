@@ -1,3 +1,4 @@
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const dotenv = require('dotenv');
@@ -10,6 +11,7 @@ dotenv.config({ path: backendEnvPath, override: false });
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const isTest = NODE_ENV === 'test';
 const isProd = NODE_ENV === 'production';
+const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
 
 function requireSecret(name, fallbackDevLabel) {
   const val = process.env[name];
@@ -23,20 +25,43 @@ function requireSecret(name, fallbackDevLabel) {
   return crypto.createHash('sha256').update(`${fallbackDevLabel}:${process.pid}`).digest('hex');
 }
 
-const storageRoot = path.resolve(__dirname, '../../', process.env.STORAGE_ROOT || '../storage');
+const rawStorageRoot = process.env.STORAGE_ROOT;
+const configuredStorageRoot = rawStorageRoot
+  ? path.resolve(__dirname, '../../', rawStorageRoot)
+  : '';
+const storageRoot =
+  isVercel && (!configuredStorageRoot || !configuredStorageRoot.startsWith(os.tmpdir()))
+    ? path.join(os.tmpdir(), 'speed-print-storage')
+    : configuredStorageRoot || path.resolve(__dirname, '../../', '../storage');
+
+const vercelOrigins = [
+  process.env.VERCEL_PROJECT_PRODUCTION_URL,
+  process.env.VERCEL_URL,
+  process.env.VERCEL_BRANCH_URL,
+]
+  .map((h) => String(h || '').trim())
+  .filter(Boolean)
+  .map((h) => (h.startsWith('http://') || h.startsWith('https://') ? h : `https://${h}`));
+
+const defaultBaseUrl = vercelOrigins[0] || 'http://localhost:4000';
+const resolvedBaseUrl = (process.env.APP_BASE_URL || defaultBaseUrl).replace(/\/+$/, '');
+const configuredCorsOrigins = (
+  process.env.CORS_ORIGINS || 'http://localhost:4000,https://localhost:4000'
+)
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 const env = {
   nodeEnv: NODE_ENV,
   isTest,
   isProd,
+  isVercel,
   port: Number(process.env.PORT || 4000),
   host: process.env.HOST || '0.0.0.0',
-  appBaseUrl: (process.env.APP_BASE_URL || 'http://localhost:4000').replace(/\/+$/, ''),
-  corsOrigins: (process.env.CORS_ORIGINS || 'http://localhost:4000,https://localhost:4000')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean),
-  trustProxy: process.env.TRUST_PROXY === 'true',
+  appBaseUrl: resolvedBaseUrl,
+  corsOrigins: Array.from(new Set([...configuredCorsOrigins, ...vercelOrigins, resolvedBaseUrl])),
+  trustProxy: process.env.TRUST_PROXY === 'true' || isVercel,
 
   httpsEnabled: process.env.HTTPS_ENABLED === 'true',
   tlsKeyPath: process.env.TLS_KEY_PATH || '',
@@ -48,7 +73,7 @@ const env = {
     user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD || '',
     database: process.env.DB_NAME || 'speed_print',
-    connectionLimit: Number(process.env.DB_CONNECTION_LIMIT || 20),
+    connectionLimit: Number(process.env.DB_CONNECTION_LIMIT || (isVercel ? 5 : 20)),
     ssl:
       process.env.DB_SSL === 'true' ||
       (process.env.DB_SSL !== 'false' &&

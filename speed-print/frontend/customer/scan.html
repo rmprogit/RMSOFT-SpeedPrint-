@@ -11,10 +11,10 @@
 
 <body>
   <header class="sp-header">
-    <div class="container d-flex flex-wrap justify-content-between align-items-center gap-3">
+    <div class="container d-flex flex-wrap justify-content-between align-items-center gap-2 gap-md-3">
       <div class="sp-brand-badge">
         <span class="sp-brand-icon" aria-hidden="true">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <path d="M3 7V5a2 2 0 0 1 2-2h2"></path>
             <path d="M17 3h2a2 2 0 0 1 2 2v2"></path>
             <path d="M21 17v2a2 2 0 0 1-2 2h-2"></path>
@@ -22,15 +22,15 @@
             <line x1="7" y1="12" x2="17" y2="12"></line>
           </svg>
         </span>
-        <div>
-          <div id="scanShopTitle">RMSoftSpeed</div>
-          <div class="fs-6 fw-normal opacity-75" style="font-size: 0.78rem !important;">
+        <div class="min-w-0">
+          <div id="scanShopTitle" class="text-truncate">RMSoftSpeed</div>
+          <div class="sp-brand-sub text-truncate">
             Scan Barcode &bull; Instant Pay &bull; Auto-Print
           </div>
         </div>
       </div>
 
-      <div class="d-flex align-items-center gap-2">
+      <div class="d-flex align-items-center flex-wrap gap-2">
         <a href="/" class="btn btn-outline-light btn-sm fw-semibold">Self-Service Upload</a>
         <button id="btnResetScan" type="button" class="btn btn-light btn-sm fw-semibold text-dark">
           Scan New Code
@@ -39,8 +39,8 @@
     </div>
   </header>
 
-  <main class="container py-4">
-    <div class="sp-stepper mb-4">
+  <main class="container py-3 py-md-4">
+    <div class="sp-stepper mb-3 mb-md-4">
       <div class="sp-step-pill active" data-step="1">1. Scan Print Barcode</div>
       <div class="sp-step-pill" data-step="2">2. Upload / Preview PDF</div>
       <div class="sp-step-pill" data-step="3">3. Pay &amp; Auto-Print</div>
@@ -50,17 +50,17 @@
     <div id="scanAlert" class="alert d-none" role="alert"></div>
 
     <!-- STEP 1: SCAN OR ENTER BARCODE -->
-    <section id="scanEntrySection" class="row g-4 align-items-stretch">
+    <section id="scanEntrySection" class="row g-3 g-md-4 align-items-stretch">
       <div class="col-lg-7">
-        <div class="sp-card p-4 h-100 d-flex flex-column justify-content-center">
-          <h2 class="fw-bold mb-2">Scan Shop Print Barcode</h2>
-          <p class="text-muted mb-4">
+        <div class="sp-card p-3 p-md-4 h-100 d-flex flex-column justify-content-center">
+          <h2 class="h3 fw-bold mb-2">Scan Shop Print Barcode</h2>
+          <p class="text-muted small mb-3 mb-md-4">
             Scan a counter QR/barcode sticker or enter your print code below to pay and auto-print.
           </p>
 
           <form id="barcodeLookupForm" class="mb-3">
             <label for="barcodeCodeInput" class="form-label fw-bold">Print Pass Code</label>
-            <div class="input-group input-group-lg">
+            <div class="input-group input-group-lg sp-barcode-input-group">
               <input id="barcodeCodeInput" type="text" class="form-control font-monospace fw-bold"
                 placeholder="Enter or scan print pass code" autocomplete="off" autofocus required />
               <button id="btnLookupBarcode" type="submit" class="btn btn-primary fw-bold px-4">
@@ -78,13 +78,13 @@
                 <div class="fw-bold">Camera Scanner</div>
                 <div id="cameraStatusText" class="small text-muted">Ready to scan QR or barcode.</div>
               </div>
-              <button id="btnToggleCamera" type="button" class="btn btn-outline-primary fw-semibold">
+              <button id="btnToggleCamera" type="button" class="btn btn-outline-primary btn-sm fw-semibold">
                 Start Camera Scan
               </button>
             </div>
             <div id="cameraPreviewWrap" class="mt-2 d-none">
-              <video id="cameraVideo" autoplay muted playsinline class="w-100 rounded-3 border bg-dark"
-                style="max-height: 320px; object-fit: cover;"></video>
+              <video id="cameraVideo" autoplay muted playsinline
+                class="w-100 rounded-3 border bg-dark sp-camera-video"></video>
               <div class="small text-muted text-center mt-1">
                 Point camera steadily at the QR code or barcode...
               </div>
@@ -94,13 +94,13 @@
       </div>
 
       <div class="col-lg-5">
-        <div class="sp-card p-4 h-100 d-flex flex-column justify-content-between">
+        <div class="sp-card p-3 p-md-4 h-100 d-flex flex-column justify-content-between">
           <div>
             <h5 class="fw-bold mb-2">Standard Print?</h5>
             <p class="text-muted small mb-3">
               Don&apos;t have a counter pass code? Upload your PDF directly, preview pages, and pay in seconds.
             </p>
-            <a href="/" class="btn btn-primary w-100 fw-bold mb-4">
+            <a href="/" class="btn btn-primary w-100 fw-bold py-2 mb-3 mb-md-4">
               Upload PDF Without Code &rarr;
             </a>
           </div>
@@ -114,29 +114,30 @@
 
     <!-- STEP 2 & 3: WORKSPACE AFTER BARCODE SCAN -->
     <section id="barcodeWorkspaceSection" class="d-none">
-      <div class="sp-scan-banner p-3 p-md-4 mb-4">
-        <div class="d-flex flex-wrap justify-content-between align-items-start gap-3">
-          <div>
+      <div class="sp-scan-banner p-3 p-md-4 mb-3 mb-md-4">
+        <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 gap-md-3">
+          <div class="min-w-0">
             <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
               <span id="activeBarcodeCode" class="badge bg-dark font-monospace fs-6">-</span>
               <span id="activeBarcodeTypeBadge" class="badge bg-primary">-</span>
               <span id="activePriceRuleBadge" class="badge bg-success">-</span>
               <span id="activeAutoPrintBadge" class="badge bg-info text-dark">Auto-Print Enabled</span>
             </div>
-            <h3 id="activeBarcodeTitle" class="fw-bold mb-1">Print Pass</h3>
+            <h3 id="activeBarcodeTitle" class="h4 fw-bold mb-1">Print Pass</h3>
             <p id="activeBarcodeDesc" class="text-muted mb-0 small"></p>
           </div>
-          <button id="btnSwitchBarcode" type="button" class="btn btn-outline-secondary btn-sm fw-semibold">
+          <button id="btnSwitchBarcode" type="button"
+            class="btn btn-outline-secondary btn-sm fw-semibold flex-shrink-0">
             Scan Another Code
           </button>
         </div>
       </div>
 
-      <div class="row g-4">
+      <div class="row g-3 g-md-4">
         <!-- LEFT COLUMN: UPLOAD (pricing_preset) OR PDF PREVIEW -->
         <div class="col-lg-6">
-          <div id="scanUploadCard" class="sp-card p-4 mb-3">
-            <h4 class="fw-bold mb-2">Upload Your PDF Document</h4>
+          <div id="scanUploadCard" class="sp-card p-3 p-md-4 mb-3">
+            <h4 class="h5 fw-bold mb-2">Upload Your PDF Document</h4>
             <p class="text-muted small mb-3">
               Maximum size <span id="scanMaxSizeLabel">50</span> MB &bull; File auto-deletes after printing.
             </p>
@@ -159,12 +160,13 @@
           </div>
 
           <div id="scanPreviewCard" class="sp-card p-3 p-md-4 d-none">
-            <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-              <div>
-                <h5 class="fw-bold mb-0 text-truncate" id="scanDocFilename" style="max-width: 300px;">document.pdf</h5>
-                <small class="text-muted" id="scanDocMetaSummary">-</small>
+            <div class="d-flex justify-content-between align-items-center mb-3 gap-2">
+              <div class="min-w-0 flex-grow-1">
+                <h5 class="fw-bold mb-0 text-truncate sp-doc-title" id="scanDocFilename">document.pdf</h5>
+                <small class="text-muted d-block text-truncate" id="scanDocMetaSummary">-</small>
               </div>
-              <button id="btnScanChangePdf" type="button" class="btn btn-outline-secondary btn-sm fw-semibold">
+              <button id="btnScanChangePdf" type="button"
+                class="btn btn-outline-secondary btn-sm fw-semibold flex-shrink-0">
                 Change PDF
               </button>
             </div>
@@ -173,11 +175,11 @@
               <canvas id="scanPdfCanvas"></canvas>
             </div>
 
-            <div class="d-flex justify-content-between align-items-center">
+            <div class="d-flex justify-content-between align-items-center gap-2">
               <button id="btnScanPrevPage" type="button" class="btn btn-outline-primary fw-semibold px-3">
                 &larr; Prev
               </button>
-              <span class="fw-bold">
+              <span class="fw-bold small text-center">
                 Page <span id="scanPreviewPageNum">1</span> of <span id="scanPreviewTotalPages">1</span>
               </span>
               <button id="btnScanNextPage" type="button" class="btn btn-outline-primary fw-semibold px-3">
@@ -191,7 +193,7 @@
         <div class="col-lg-6">
           <div class="sp-card p-3 p-md-4 mb-3">
             <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-              <h4 class="fw-bold mb-0">Print Settings</h4>
+              <h4 class="h5 fw-bold mb-0">Print Settings</h4>
               <span id="configLockBadge" class="badge bg-secondary">Preset Locked</span>
             </div>
 
@@ -211,18 +213,18 @@
 
             <div class="mb-3">
               <label class="form-label fw-bold">2. Paper Size</label>
-              <div class="sp-option-grid">
+              <div class="sp-option-grid sp-paper-grid">
                 <button type="button" class="sp-option-btn scan-opt-btn" data-group="paperSize" data-value="A4">
                   <div class="fw-bold">A4</div>
-                  <small class="text-muted">210 &times; 297 mm</small>
+                  <small class="text-muted">210&times;297mm</small>
                 </button>
                 <button type="button" class="sp-option-btn scan-opt-btn" data-group="paperSize" data-value="A3">
                   <div class="fw-bold">A3</div>
-                  <small class="text-muted">297 &times; 420 mm</small>
+                  <small class="text-muted">297&times;420mm</small>
                 </button>
                 <button type="button" class="sp-option-btn scan-opt-btn" data-group="paperSize" data-value="Letter">
                   <div class="fw-bold">Letter</div>
-                  <small class="text-muted">8.5 &times; 11 in</small>
+                  <small class="text-muted">8.5&times;11in</small>
                 </button>
               </div>
             </div>
@@ -242,23 +244,24 @@
             </div>
 
             <div class="row g-3 mb-3">
-              <div class="col-sm-5">
+              <div class="col-12 col-sm-5">
                 <label class="form-label fw-bold" for="scanCopiesInput">4. Copies</label>
-                <div class="input-group input-group-lg">
+                <div class="input-group input-group-lg sp-copies-group">
                   <button id="btnScanCopiesMinus" class="btn btn-outline-secondary fw-bold"
                     type="button">&minus;</button>
-                  <input id="scanCopiesInput" type="number" class="form-control text-center fw-bold" value="1" min="1"
-                    max="200" />
+                  <input id="scanCopiesInput" type="number" inputmode="numeric" class="form-control text-center fw-bold"
+                    value="1" min="1" max="200" />
                   <button id="btnScanCopiesPlus" class="btn btn-outline-secondary fw-bold" type="button">+</button>
                 </div>
               </div>
-              <div class="col-sm-7">
+              <div class="col-12 col-sm-7">
                 <label class="form-label fw-bold">5. Page Range</label>
                 <div class="d-flex gap-2 mb-2">
-                  <button type="button" id="btnScanRangeAll" class="btn btn-sm btn-primary fw-semibold flex-fill">All
+                  <button type="button" id="btnScanRangeAll"
+                    class="btn btn-sm btn-primary fw-semibold flex-fill py-2">All
                     Pages</button>
                   <button type="button" id="btnScanRangeCustom"
-                    class="btn btn-sm btn-outline-primary fw-semibold flex-fill">Custom Range</button>
+                    class="btn btn-sm btn-outline-primary fw-semibold flex-fill py-2">Custom Range</button>
                 </div>
                 <input id="scanPageRangeInput" type="text" class="form-control d-none" placeholder="e.g. 1-5, 8" />
                 <div id="scanPageRangeHint" class="small text-muted">Printing all pages</div>
@@ -266,13 +269,13 @@
             </div>
 
             <div class="row g-2">
-              <div class="col-sm-6">
+              <div class="col-12 col-sm-6">
                 <input id="scanCustomerName" type="text" class="form-control" placeholder="Your Name (optional)"
                   maxlength="120" />
               </div>
-              <div class="col-sm-6">
-                <input id="scanCustomerPhone" type="tel" class="form-control" placeholder="Mobile No. (optional)"
-                  maxlength="20" />
+              <div class="col-12 col-sm-6">
+                <input id="scanCustomerPhone" type="tel" inputmode="tel" class="form-control"
+                  placeholder="Mobile No. (optional)" maxlength="20" />
               </div>
             </div>
           </div>
@@ -299,13 +302,13 @@
 
             <!-- Pay Cash at Counter Panel -->
             <div id="scanCashBox" class="mt-3 p-3 border border-warning rounded-4 bg-warning-subtle d-none">
-              <div class="d-flex justify-content-between align-items-center mb-2">
+              <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
                 <h6 class="fw-bold mb-0 text-dark">Pay Cash at Shop Counter</h6>
                 <span class="badge bg-warning text-dark">Awaiting Counter Confirmation</span>
               </div>
               <div class="p-3 bg-white border rounded-3 text-center mb-2">
                 <div class="small text-muted">Show this Cash Token at the Counter</div>
-                <div id="scanCashCode" class="fs-2 fw-bold font-monospace text-dark my-1">CASH-0000</div>
+                <div id="scanCashCode" class="fs-2 fw-bold font-monospace text-dark text-break my-1">CASH-0000</div>
                 <div class="small">Amount to Pay: <strong id="scanCashAmount"
                     class="fs-5 text-success">&#8377;0.00</strong></div>
               </div>
@@ -313,14 +316,15 @@
                 Please pay cash at the counter and mention your Cash Token. Your print job &amp; receipt will start
                 automatically once staff confirms payment.
               </div>
-              <button id="btnScanCashCancel" type="button" class="btn btn-sm btn-outline-secondary fw-semibold">
+              <button id="btnScanCashCancel" type="button"
+                class="btn btn-sm btn-outline-secondary fw-semibold sp-mobile-w-100">
                 Cancel / Choose Another Method
               </button>
             </div>
 
             <!-- Shop UPI Counter QR Panel -->
             <div id="scanUpiBox" class="mt-3 p-3 border rounded-4 bg-light d-none">
-              <div class="d-flex justify-content-between align-items-center mb-2">
+              <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
                 <h6 class="fw-bold mb-0 text-primary">Scan &amp; Pay via Any UPI App</h6>
                 <span class="badge bg-warning text-dark">Counter Auto-Print</span>
               </div>
@@ -329,14 +333,15 @@
                   <div id="scanUpiQr" class="d-inline-block p-2 bg-white border rounded-3"></div>
                 </div>
                 <div class="col-sm-7 small">
-                  <div class="mb-1">UPI ID: <strong id="scanUpiVpa">-</strong></div>
+                  <div class="mb-1 text-break">UPI ID: <strong id="scanUpiVpa">-</strong></div>
                   <div class="mb-2">Amount: <strong class="fs-5 text-success" id="scanUpiAmount">-</strong></div>
-                  <a id="scanUpiDeepLink" href="#" class="btn btn-sm btn-primary fw-semibold mb-2">Open UPI App on
+                  <a id="scanUpiDeepLink" href="#" class="btn btn-sm btn-primary fw-semibold mb-2 sp-mobile-w-100">Open
+                    UPI App on
                     Phone</a>
                   <form id="scanUtrForm" class="mt-2">
                     <label for="scanUpiUtrInput" class="form-label fw-semibold mb-1">Enter UPI Ref / UTR after
                       paying:</label>
-                    <div class="input-group input-group-sm">
+                    <div class="input-group input-group-sm sp-utr-group">
                       <input id="scanUpiUtrInput" type="text" class="form-control" placeholder="12-digit UTR / Ref ID"
                         minlength="4" maxlength="64" required />
                       <button id="btnScanSubmitUtr" type="submit" class="btn btn-success fw-semibold">Notify
@@ -353,26 +358,27 @@
     </section>
 
     <!-- STEP 4: RECEIPT & LIVE AUTO-PRINT STATUS -->
-    <section id="scanCompletedSection" class="row g-4 d-none">
+    <section id="scanCompletedSection" class="row g-3 g-md-4 d-none">
       <div class="col-lg-7">
         <div class="sp-receipt-box shadow-sm">
           <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-3">
-            <div>
+            <div class="min-w-0">
               <span class="badge bg-success mb-2">PAYMENT VERIFIED &bull; AUTO-PRINTING</span>
-              <h3 class="fw-bold mb-0">Order <span id="scanReceiptOrderNumber">SP...</span></h3>
-              <small class="text-muted">Payment Ref: <span id="scanReceiptPaymentId">-</span></small>
+              <h3 class="h4 fw-bold mb-0 text-break">Order <span id="scanReceiptOrderNumber">SP...</span></h3>
+              <small class="text-muted text-break d-block">Payment Ref: <span id="scanReceiptPaymentId">-</span></small>
             </div>
-            <a id="scanReceiptInvoiceBtn" href="#" target="_blank" class="btn btn-outline-primary fw-semibold">
+            <a id="scanReceiptInvoiceBtn" href="#" target="_blank"
+              class="btn btn-outline-primary btn-sm fw-semibold sp-mobile-w-100">
               Download Tax Invoice (PDF)
             </a>
           </div>
 
-          <div class="row align-items-center g-3 border rounded-3 p-3 bg-light mb-3">
-            <div class="col-md-7 text-center">
+          <div class="row align-items-center g-3 border rounded-3 p-2 p-sm-3 bg-light mb-3">
+            <div class="col-12 col-md-7 text-center">
               <svg id="scanReceiptBarcodeSvg" class="w-100"></svg>
               <div class="small fw-semibold text-muted mt-1">Order Verification Barcode</div>
             </div>
-            <div class="col-md-5 text-center">
+            <div class="col-12 col-md-5 text-center">
               <div id="scanReceiptQrContainer" class="d-inline-block p-2 bg-white border rounded-3"></div>
               <div class="small text-muted mt-1">Scan to track print status</div>
             </div>
@@ -383,9 +389,9 @@
       </div>
 
       <div class="col-lg-5">
-        <div class="sp-card p-4 h-100 d-flex flex-column justify-content-between">
+        <div class="sp-card p-3 p-md-4 h-100 d-flex flex-column justify-content-between">
           <div>
-            <h4 class="fw-bold mb-2">Live Auto-Print Queue</h4>
+            <h4 class="h5 fw-bold mb-2">Live Auto-Print Queue</h4>
             <p class="text-muted small mb-3">
               Assigned Printer: <strong id="scanLivePrinterName">-</strong>
             </p>

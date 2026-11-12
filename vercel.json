@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "node scripts/prepare-vercel.js",
+  "rewrites": [
+    { "source": "/scan", "destination": "/scan.html" },
+    { "source": "/admin", "destination": "/admin/index.html" },
+    { "source": "/admin/", "destination": "/admin/index.html" },
+    { "source": "/admin/:page([^./]+)", "destination": "/admin/:page.html" }
+  ]
+}
+

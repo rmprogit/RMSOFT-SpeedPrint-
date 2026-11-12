@@ -9,6 +9,7 @@ const { parsePageRange } = require('../utils/pageRange');
 const pdfService = require('./pdfService');
 const pricingService = require('./pricingService');
 const printerService = require('./printerService');
+const documentStorageService = require('./documentStorageService');
 const { logAdminActivity } = require('./auditService');
 
 function generatePrintBarcodeCode(prefix = 'SPK') {
@@ -125,8 +126,7 @@ async function createPrintBarcode({
     const orderUuid = generateUuid();
     const safeFilename = path.basename(uploadedFile.originalname || 'document.pdf').slice(0, 255);
     const storedPdfPath = path.join(env.storage.uploadsDir, `${documentToken}.pdf`);
-    await fsp.mkdir(env.storage.uploadsDir, { recursive: true });
-    await fsp.rename(uploadedFile.path, storedPdfPath);
+    await documentStorageService.moveFileSafe(uploadedFile.path, storedPdfPath);
 
     const rangeInfo = parsePageRange(pageRangeSpec, pdfMeta.pageCount);
     const breakdown = await pricingService.calculatePriceFromDb({
@@ -234,14 +234,27 @@ async function createPrintBarcode({
 
       return orderId;
     });
+
+    await documentStorageService.saveStoredDocument({
+      docKey: `upload:${documentToken}`,
+      kind: 'upload',
+      filePath: storedPdfPath,
+      sha256: pdfMeta.checksum,
+    });
+    await documentStorageService.saveStoredDocument({
+      docKey: `processed:${orderUuid}`,
+      kind: 'processed',
+      filePath: extracted.outputPath,
+      sha256: extracted.checksum,
+    });
   }
 
   const effectiveMaxUses =
     maxUses !== null && maxUses !== undefined && maxUses !== ''
       ? Number(maxUses)
       : barcodeType === 'preloaded_job'
-      ? 1
-      : null;
+        ? 1
+        : null;
 
   const insertRes = await db.query(
     `INSERT INTO print_barcodes
@@ -424,20 +437,20 @@ async function resolvePublicScannedCode(code) {
       preloadedOrder:
         pb.barcode_type === 'preloaded_job' && pb.order_uuid
           ? {
-              orderUuid: pb.order_uuid,
-              orderNumber: pb.order_number,
-              paymentStatus: pb.order_payment_status,
-              orderStatus: pb.order_status,
-              filename: pb.original_filename,
-              totalPages: pb.total_pages,
-              selectedPageCount: pb.selected_page_count,
-              printablePages: pb.printable_pages,
-              physicalSheets: pb.physical_sheets,
-              pageRangeSpec: pb.page_range_spec,
-              totalAmount: pb.order_total_amount,
-              breakdown: snapshot,
-              previewUrl: `/api/customer/barcodes/${encodeURIComponent(pb.barcode_code)}/preview`,
-            }
+            orderUuid: pb.order_uuid,
+            orderNumber: pb.order_number,
+            paymentStatus: pb.order_payment_status,
+            orderStatus: pb.order_status,
+            filename: pb.original_filename,
+            totalPages: pb.total_pages,
+            selectedPageCount: pb.selected_page_count,
+            printablePages: pb.printable_pages,
+            physicalSheets: pb.physical_sheets,
+            pageRangeSpec: pb.page_range_spec,
+            totalAmount: pb.order_total_amount,
+            breakdown: snapshot,
+            previewUrl: `/api/customer/barcodes/${encodeURIComponent(pb.barcode_code)}/preview`,
+          }
           : null,
     };
   }

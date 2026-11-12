@@ -15,6 +15,10 @@
   box-sizing: border-box;
 }
 
+.min-w-0 {
+  min-width: 0 !important;
+}
+
 body {
   font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
   background: var(--ad-bg);

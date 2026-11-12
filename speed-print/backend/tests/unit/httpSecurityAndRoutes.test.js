@@ -12,6 +12,7 @@ process.env.RAZORPAY_WEBHOOK_SECRET = 'rzp_wh_secret_http_1234567890';
 
 const db = require('../../src/config/database');
 const app = require('../../src/app');
+const serverEntry = require('../../src/server');
 const { sha256Hex, hmacSha256Hex } = require('../../src/utils/crypto');
 
 /**
@@ -95,7 +96,12 @@ test('HTTP security, static isolation, webhook raw signature, and auth boundarie
   });
 
   try {
-    // 1. Storage paths must never be publicly accessible
+    // 1. Server entrypoint exports Express app with start/createServer helpers (Vercel + CLI compatible)
+    assert.equal(typeof serverEntry, 'function');
+    assert.equal(typeof serverEntry.start, 'function');
+    assert.equal(typeof serverEntry.createServer, 'function');
+
+    // 1b. Storage paths must never be publicly accessible
     const s1 = await dispatchApp({ url: '/storage/uploads/secret.pdf' });
     assert.equal(s1.status, 404);
     const s2 = await dispatchApp({ url: '/storage/processed/secret.pdf' });

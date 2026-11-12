@@ -12,6 +12,7 @@ const printerService = require('./printerService');
 const barcodeService = require('./barcodeService');
 const queueService = require('./queueService');
 const razorpayService = require('./razorpayService');
+const documentStorageService = require('./documentStorageService');
 const { logPrintEvent, logAdminActivity } = require('./auditService');
 
 async function resolveActiveBarcodeForOrder(barcodeCode) {
@@ -171,14 +172,35 @@ async function prepareOrderForPayment({
     throw err;
   }
 
+  const sourcePdfPath = item.original_pdf_path
+    ? await documentStorageService.ensureLocalDocument({
+      filePath: item.original_pdf_path,
+      docKey: item.document_token ? `upload:${item.document_token}` : null,
+      kind: 'upload',
+    })
+    : null;
+  if (!sourcePdfPath) {
+    const err = new Error('Uploaded PDF document has expired or been purged. Please re-upload.');
+    err.statusCode = 410;
+    err.code = 'DOCUMENT_PURGED';
+    throw err;
+  }
+
   const rangeInfo = parsePageRange(finalPageRangeSpec, Number(item.total_pages));
   const processedPath = path.join(env.storage.processedDir, `${order.order_uuid}_print.pdf`);
   const extracted = await pdfService.extractPagesToPdf(
-    item.original_pdf_path,
+    sourcePdfPath,
     processedPath,
     rangeInfo.pages,
     Number(item.total_pages)
   );
+
+  await documentStorageService.saveStoredDocument({
+    docKey: `processed:${order.order_uuid}`,
+    kind: 'processed',
+    filePath: extracted.outputPath,
+    sha256: extracted.checksum,
+  });
 
   return {
     order,

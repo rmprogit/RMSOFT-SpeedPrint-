@@ -2,6 +2,7 @@ const fsp = require('fs').promises;
 const db = require('../config/database');
 const env = require('../config/env');
 const logger = require('../config/logger');
+const documentStorageService = require('./documentStorageService');
 
 async function safeUnlink(filePath) {
   if (!filePath) return false;
@@ -39,7 +40,8 @@ async function runCleanupPass() {
 
   // 1. Unpaid / abandoned orders past retention window
   const expiredUnpaid = await db.query(
-    `SELECT o.id AS order_id, i.id AS item_id, i.original_pdf_path, i.processed_pdf_path
+    `SELECT o.id AS order_id, o.order_uuid, i.id AS item_id, i.document_token,
+            i.original_pdf_path, i.processed_pdf_path
      FROM print_orders o
      JOIN print_order_items i ON i.order_id = o.id
      WHERE o.payment_status IN ('pending', 'failed', 'cancelled')
@@ -52,6 +54,16 @@ async function runCleanupPass() {
   for (const row of expiredUnpaid) {
     if (await safeUnlink(row.original_pdf_path)) deletedCount += 1;
     if (await safeUnlink(row.processed_pdf_path)) deletedCount += 1;
+    if (row.document_token) {
+      if (await documentStorageService.deleteStoredDocument(`upload:${row.document_token}`)) {
+        deletedCount += 1;
+      }
+    }
+    if (row.order_uuid) {
+      if (await documentStorageService.deleteStoredDocument(`processed:${row.order_uuid}`)) {
+        deletedCount += 1;
+      }
+    }
     await db.query(
       `UPDATE print_orders
        SET order_status = IF(order_status IN ('draft','awaiting_payment'), 'cancelled', order_status),
@@ -67,7 +79,8 @@ async function runCleanupPass() {
 
   // 2. Completed orders past retention window (keep metadata & barcode; purge document bytes)
   const expiredPaid = await db.query(
-    `SELECT o.id AS order_id, i.id AS item_id, i.original_pdf_path, i.processed_pdf_path
+    `SELECT o.id AS order_id, o.order_uuid, i.id AS item_id, i.document_token,
+            i.original_pdf_path, i.processed_pdf_path
      FROM print_orders o
      JOIN print_order_items i ON i.order_id = o.id
      WHERE o.order_status = 'completed'
@@ -80,6 +93,16 @@ async function runCleanupPass() {
   for (const row of expiredPaid) {
     if (await safeUnlink(row.original_pdf_path)) deletedCount += 1;
     if (await safeUnlink(row.processed_pdf_path)) deletedCount += 1;
+    if (row.document_token) {
+      if (await documentStorageService.deleteStoredDocument(`upload:${row.document_token}`)) {
+        deletedCount += 1;
+      }
+    }
+    if (row.order_uuid) {
+      if (await documentStorageService.deleteStoredDocument(`processed:${row.order_uuid}`)) {
+        deletedCount += 1;
+      }
+    }
     await db.query(`UPDATE print_orders SET document_purged_at = NOW() WHERE id = ?`, [row.order_id]);
     await db.query(
       `UPDATE print_order_items SET original_pdf_path = NULL, processed_pdf_path = NULL WHERE id = ?`,

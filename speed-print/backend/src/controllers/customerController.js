@@ -10,6 +10,7 @@ const clamavService = require('../services/clamavService');
 const pricingService = require('../services/pricingService');
 const printerService = require('../services/printerService');
 const printBarcodeService = require('../services/printBarcodeService');
+const documentStorageService = require('../services/documentStorageService');
 const {
   KIOSK_COOKIE,
   ensureKioskSessionCookies,
@@ -82,12 +83,14 @@ async function getKioskSession(req, res, next) {
 }
 
 async function resetSession(req, res) {
-  const { csrfToken } = resetKioskSessionCookies(res);
+  const { csrfToken } = resetKioskSessionCookies(res, req);
   return res.json({ reset: true, csrfToken });
 }
 
 async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOverride = null) {
   const tempPath = req.file?.path;
+  let storedPdfPath = null;
+  let persisted = false;
   try {
     if (!req.file) {
       const err = new Error('No PDF file uploaded (field name must be "pdf")');
@@ -152,8 +155,8 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
     const documentToken = generateUuid();
     const orderUuid = generateUuid();
     const safeFilename = path.basename(req.file.originalname || 'document.pdf').slice(0, 255);
-    const storedPdfPath = path.join(env.storage.uploadsDir, `${documentToken}.pdf`);
-    await fsp.rename(tempPath, storedPdfPath);
+    storedPdfPath = path.join(env.storage.uploadsDir, `${documentToken}.pdf`);
+    await documentStorageService.moveFileSafe(tempPath, storedPdfPath);
 
     const allPages = Array.from({ length: pdfMeta.pageCount }, (_, i) => i + 1);
     const detectedPaperSize = ['A4', 'A3', 'Letter'].includes(pdfMeta.detectedPaperSize)
@@ -229,6 +232,14 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
       );
     });
 
+    await documentStorageService.saveStoredDocument({
+      docKey: `upload:${documentToken}`,
+      kind: 'upload',
+      filePath: storedPdfPath,
+      sha256: pdfMeta.checksum,
+    });
+    persisted = true;
+
     return res.status(201).json({
       orderUuid,
       documentToken,
@@ -246,6 +257,9 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
   } catch (err) {
     if (tempPath && fs.existsSync(tempPath)) {
       await fsp.unlink(tempPath).catch(() => { });
+    }
+    if (!persisted && storedPdfPath && fs.existsSync(storedPdfPath)) {
+      await fsp.unlink(storedPdfPath).catch(() => { });
     }
     return next(err);
   }
@@ -284,10 +298,18 @@ async function streamBarcodePreloadedPreview(req, res, next) {
     }
 
     const rows = await db.query(
-      `SELECT original_pdf_path FROM print_order_items WHERE order_id = ? LIMIT 1`,
+      `SELECT document_token, original_pdf_path FROM print_order_items WHERE order_id = ? ORDER BY id ASC LIMIT 1`,
       [pb.order_id]
     );
-    const filePath = rows[0]?.original_pdf_path;
+    const rawPath = rows[0]?.original_pdf_path;
+    const docToken = rows[0]?.document_token;
+    const filePath = rawPath
+      ? await documentStorageService.ensureLocalDocument({
+          filePath: rawPath,
+          docKey: docToken ? `upload:${docToken}` : null,
+          kind: 'upload',
+        })
+      : null;
     if (!filePath || !fs.existsSync(filePath)) {
       return res.status(410).json({ error: 'DOCUMENT_PURGED', message: 'Document is no longer available' });
     }
@@ -315,7 +337,7 @@ async function streamDocumentPreview(req, res, next) {
     const sessionTokenHash = sha256Hex(kioskSessionId);
 
     const rows = await db.query(
-      `SELECT i.original_pdf_path, i.original_filename
+      `SELECT i.document_token, i.original_pdf_path, i.original_filename
        FROM print_order_items i
        JOIN print_orders o ON o.id = i.order_id
        WHERE i.document_token = ? AND o.session_token_hash = ?
@@ -327,7 +349,14 @@ async function streamDocumentPreview(req, res, next) {
       return res.status(404).json({ error: 'DOCUMENT_NOT_FOUND', message: 'Document not found or session expired' });
     }
 
-    const filePath = rows[0].original_pdf_path;
+    const rawPath = rows[0].original_pdf_path;
+    const filePath = rawPath
+      ? await documentStorageService.ensureLocalDocument({
+          filePath: rawPath,
+          docKey: `upload:${rows[0].document_token || documentToken}`,
+          kind: 'upload',
+        })
+      : null;
     if (!filePath || !fs.existsSync(filePath)) {
       return res.status(410).json({ error: 'DOCUMENT_PURGED', message: 'Document is no longer available' });
     }

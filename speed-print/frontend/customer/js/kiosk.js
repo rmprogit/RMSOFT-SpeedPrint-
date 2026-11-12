@@ -199,6 +199,7 @@ async function handleFileSelected(file) {
 
     syncOptionButtons();
     setActiveStep(2);
+    if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
     await Promise.all([loadPdfPreview(uploaded.previewUrl), refreshPrice()]);
   } catch (err) {
     showAlert(err.message);
@@ -524,7 +525,9 @@ async function startKioskCashPayment() {
     const statusBox = document.getElementById('kioskCashStatusBox');
     statusBox.className = 'alert alert-info mb-2 py-2 small';
     statusBox.textContent = `Show Cash Token "${res.cashCode}" at the counter and pay \u20B9${res.amount}. Your print & receipt will start automatically once staff confirms.`;
-    document.getElementById('kioskCashBox').classList.remove('d-none');
+    const kioskCashBox = document.getElementById('kioskCashBox');
+    kioskCashBox.classList.remove('d-none');
+    kioskCashBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
     state.cashPollTimer = setInterval(async () => {
       try {
@@ -579,7 +582,9 @@ async function startKioskUpiPayment() {
     setActiveStep(3);
     state.idleSecondsLeft = Math.max(300, Number(state.settings.kiosk_idle_timeout_seconds || 90));
     els.idleCountdownBadge.classList.add('d-none');
-    document.getElementById('kioskUpiBox').classList.remove('d-none');
+    const kioskUpiBox = document.getElementById('kioskUpiBox');
+    kioskUpiBox.classList.remove('d-none');
+    kioskUpiBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     document.getElementById('kioskUpiVpa').textContent = res.upiVpa;
     document.getElementById('kioskUpiAmount').textContent = `\u20B9${res.amount}`;
     document.getElementById('kioskUpiDeepLink').href = res.upiUri;
@@ -646,6 +651,7 @@ async function showCompletedOrder(orderIdentifier) {
   els.idleCountdownBadge.classList.add('d-none');
   state.completedOrderId = orderIdentifier;
   setActiveStep(4);
+  if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
   await pollOrderStatus();
   if (state.pollTimer) clearInterval(state.pollTimer);
   state.pollTimer = setInterval(pollOrderStatus, 2500);

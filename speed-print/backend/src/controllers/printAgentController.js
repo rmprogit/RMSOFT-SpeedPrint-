@@ -1,6 +1,7 @@
 const fs = require('fs');
 const { z } = require('zod');
 const db = require('../config/database');
+const documentStorageService = require('../services/documentStorageService');
 const { logPrintEvent } = require('../services/auditService');
 
 const heartbeatSchema = z.object({
@@ -225,7 +226,12 @@ async function downloadJobFile(req, res, next) {
   try {
     const jobId = Number(req.params.jobId);
     const rows = await db.query(
-      `SELECT j.*, o.payment_status
+      `SELECT j.*, o.payment_status, o.order_uuid,
+              (SELECT i.document_token
+               FROM print_order_items i
+               WHERE i.order_id = j.order_id
+               ORDER BY i.id ASC
+               LIMIT 1) AS document_token
        FROM print_jobs j
        JOIN print_orders o ON o.id = j.order_id
        WHERE j.id = ? LIMIT 1`,
@@ -241,14 +247,25 @@ async function downloadJobFile(req, res, next) {
     if (job.agent_id !== req.agent.id) {
       return res.status(403).json({ error: 'JOB_NOT_CLAIMED_BY_AGENT', message: 'Job is not claimed by this agent' });
     }
-    if (!fs.existsSync(job.file_path)) {
+
+    const resolvedPath = job.file_path
+      ? await documentStorageService.ensureLocalDocument({
+          filePath: job.file_path,
+          docKey: job.order_uuid ? `processed:${job.order_uuid}` : null,
+          fallbackDocKey: job.document_token ? `upload:${job.document_token}` : null,
+          kind: 'processed',
+        })
+      : null;
+    if (!resolvedPath || !fs.existsSync(resolvedPath)) {
       return res.status(410).json({ error: 'FILE_MISSING', message: 'Print PDF file is missing on server' });
     }
 
+    const stat = fs.statSync(resolvedPath);
     res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Length', stat.size);
     res.setHeader('X-File-Checksum', job.file_checksum);
     res.setHeader('Cache-Control', 'no-store');
-    return fs.createReadStream(job.file_path).pipe(res);
+    return fs.createReadStream(resolvedPath).pipe(res);
   } catch (err) {
     return next(err);
   }

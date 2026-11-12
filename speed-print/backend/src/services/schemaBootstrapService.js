@@ -1,4 +1,9 @@
+const fs = require('fs');
+const path = require('path');
+const bcrypt = require('bcryptjs');
+const mysql = require('mysql2/promise');
 const db = require('../config/database');
+const env = require('../config/env');
 const logger = require('../config/logger');
 
 const DEFAULT_EXTENDED_SETTINGS = [
@@ -30,12 +35,83 @@ async function hasColumn(tableName, columnName) {
   return rows.length > 0;
 }
 
+async function ensureCoreSchemaAndAdminSeed() {
+  const coreCheck = await db.query(
+    `SELECT COUNT(*) AS cnt
+     FROM INFORMATION_SCHEMA.TABLES
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME IN ('users', 'system_settings', 'print_orders', 'print_pricing', 'printers')`
+  );
+
+  if (Number(coreCheck[0]?.cnt || 0) < 5) {
+    const migrationsDir = path.resolve(__dirname, '../../migrations');
+    const connConfig = {
+      host: env.db.host,
+      port: env.db.port,
+      user: env.db.user,
+      password: env.db.password,
+      database: env.db.database,
+      multipleStatements: true,
+      timezone: 'Z',
+    };
+    if (env.db.ssl) {
+      connConfig.ssl = { rejectUnauthorized: env.db.sslRejectUnauthorized };
+    }
+
+    const conn = await mysql.createConnection(connConfig);
+    try {
+      for (const file of ['001_initial_schema.sql', '002_seed_defaults.sql']) {
+        const sqlPath = path.join(migrationsDir, file);
+        if (fs.existsSync(sqlPath)) {
+          const sql = fs.readFileSync(sqlPath, 'utf8');
+          await conn.query(sql);
+        }
+      }
+      logger.info('Bootstrapped core SQL schema and default seeds');
+    } finally {
+      await conn.end();
+    }
+  }
+
+  const userCountRows = await db.query(`SELECT COUNT(*) AS cnt FROM users`);
+  if (Number(userCountRows[0]?.cnt || 0) === 0) {
+    const email = (process.env.SEED_ADMIN_EMAIL || '').trim().toLowerCase();
+    const password = process.env.SEED_ADMIN_PASSWORD || '';
+    if (email && password) {
+      const passwordHash = await bcrypt.hash(password, env.auth.bcryptRounds);
+      await db.query(
+        `INSERT IGNORE INTO users (full_name, email, password_hash, role, is_active)
+         VALUES (?, ?, ?, 'super_admin', 1)`,
+        ['RMSoftSpeed Administrator', email, passwordHash]
+      );
+      logger.info('Seeded initial super_admin account from environment', { email });
+    }
+  }
+}
+
 /**
- * Ensures migration 003 tables, columns, and default settings exist cleanly at boot
- * even if the operator restarted the server without running `npm run migrate`.
+ * Ensures core schema, migration 003 tables/columns, stored_documents table, and default settings exist cleanly at boot
+ * even if deployed to a fresh database or started without running `npm run migrate`.
  */
 async function ensureExtendedSchema() {
   try {
+    await ensureCoreSchemaAndAdminSeed();
+
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS stored_documents (
+        doc_key VARCHAR(128) NOT NULL,
+        kind ENUM('upload', 'processed') NOT NULL,
+        mime_type VARCHAR(64) NOT NULL DEFAULT 'application/pdf',
+        byte_size INT UNSIGNED NOT NULL,
+        sha256 CHAR(64) NOT NULL,
+        content LONGBLOB NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (doc_key),
+        KEY idx_stored_docs_kind_created (kind, created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
     await db.query(`
       CREATE TABLE IF NOT EXISTS print_barcodes (
         id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -112,8 +188,10 @@ async function ensureExtendedSchema() {
        SET setting_value = 'RMSoftSpeed Kiosk Center'
        WHERE setting_key = 'shop_address' AND LOWER(TRIM(setting_value)) = 'speed print kiosk center'`
     );
+    return true;
   } catch (err) {
     logger.warn('Extended schema bootstrap check skipped/failed', { error: err.message });
+    return false;
   }
 }
 

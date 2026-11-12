@@ -17,8 +17,32 @@ const printAgentRoutes = require('./routes/printAgentRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const { generalLimiter } = require('./middleware/rateLimitMiddleware');
 const { notFoundHandler, errorHandler } = require('./middleware/errorMiddleware');
+const { ensureExtendedSchema } = require('./services/schemaBootstrapService');
+const { refreshRazorpayConfigFromDb } = require('./services/razorpayService');
 
 const app = express();
+
+let bootstrapPromise = null;
+function ensureBootstrapped() {
+  if (env.isTest) {
+    return Promise.resolve(true);
+  }
+  if (!bootstrapPromise) {
+    bootstrapPromise = (async () => {
+      const schemaOk = await ensureExtendedSchema();
+      if (!schemaOk) {
+        bootstrapPromise = null;
+        return false;
+      }
+      await refreshRazorpayConfigFromDb();
+      return true;
+    })().catch((err) => {
+      bootstrapPromise = null;
+      throw err;
+    });
+  }
+  return bootstrapPromise;
+}
 
 if (env.trustProxy) {
   app.set('trust proxy', 1);
@@ -46,16 +70,28 @@ app.use(
 );
 
 app.use(
-  cors({
-    origin: (origin, cb) => {
-      if (!origin || env.corsOrigins.includes(origin) || !env.isProd) {
-        return cb(null, true);
-      }
-      return cb(new Error('Not allowed by CORS'));
-    },
-    credentials: true,
+  cors((req, cb) => {
+    const origin = req.header('origin');
+    const host = req.header('host');
+    const sameHostAllowed =
+      origin && host && (origin === `https://${host}` || origin === `http://${host}`);
+
+    if (!origin || !env.isProd || env.corsOrigins.includes(origin) || sameHostAllowed) {
+      return cb(null, { origin: true, credentials: true });
+    }
+    return cb(new Error('Not allowed by CORS'));
   })
 );
+
+// Lazy once-per-cold-start schema + payment gateway bootstrap (for serverless deployments)
+app.use('/api', (req, _res, next) => {
+  if (req.path === '/health') {
+    return next();
+  }
+  return ensureBootstrapped()
+    .then(() => next())
+    .catch(next);
+});
 
 // Razorpay webhook MUST receive exact unparsed raw bytes before express.json()
 app.post(
