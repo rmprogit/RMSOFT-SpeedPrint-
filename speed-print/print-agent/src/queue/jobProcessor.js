@@ -15,12 +15,14 @@ class JobProcessor {
     inspectPrinters,
     printRunner = sumatraRunner,
     spooler = windowsSpooler,
+    onCommand = null,
   }) {
     this.apiClient = apiClient;
     this.stateStore = stateStore;
     this.inspectPrinters = inspectPrinters;
     this.printRunner = printRunner;
     this.spooler = spooler;
+    this.onCommand = onCommand;
     this.busy = false;
     this.paused = false;
   }
@@ -67,6 +69,18 @@ class JobProcessor {
       if (resp.paused) {
         this.paused = true;
         return;
+      }
+      if (Array.isArray(resp.commands) && this.onCommand) {
+        for (const cmd of resp.commands) {
+          try {
+            await this.onCommand(cmd);
+          } catch (cmdErr) {
+            logger.error('Failed to execute polled agent command', {
+              type: cmd?.type,
+              error: cmdErr.message,
+            });
+          }
+        }
       }
       const jobs = resp.jobs || [];
       for (const job of jobs) {

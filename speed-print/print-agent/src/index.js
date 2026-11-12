@@ -26,6 +26,11 @@ async function main() {
     apiClient,
     stateStore,
     inspectPrinters: inspectLocalWindowsPrinters,
+    onCommand: async (cmd) => {
+      if (cmd?.type === 'command:test_print' && cmd.payload) {
+        await handleTestPrint(cmd.payload);
+      }
+    },
   });
 
   let lastHeartbeat = null;
@@ -48,6 +53,7 @@ async function main() {
   }
 
   async function handleTestPrint(payload) {
+    const opts = payload.testOptions || payload;
     const testFile = path.join(config.workDir, `test-page-${Date.now()}.pdf`);
     const minimalPdf = `%PDF-1.4
 1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
@@ -76,10 +82,10 @@ startxref
         pdfPath: testFile,
         instructions: {
           copies: 1,
-          sides: payload.sides || 'single',
-          colorMode: payload.colorMode || 'bw',
-          paperSize: payload.paperSize || 'A4',
-          scaling: payload.scaling || 'fit',
+          sides: opts.sides || 'single',
+          colorMode: opts.colorMode || 'bw',
+          paperSize: opts.paperSize || 'A4',
+          scaling: opts.scaling || 'fit',
         },
       });
       logger.info('Executed test print command', payload);

@@ -795,9 +795,13 @@ async function runPrinterDiscovery() {
     }
 
     for (const ag of data.agentDiscoveries || []) {
+      const recentHb =
+        ag.lastHeartbeatAt && Date.now() - new Date(ag.lastHeartbeatAt).getTime() < 90000;
       const statusBadge = ag.wsConnected
         ? '<span class="badge bg-success ms-1">Online</span>'
-        : '<span class="badge bg-secondary ms-1">Offline</span>';
+        : ag.httpConnected || recentHb
+          ? '<span class="badge bg-success ms-1">Online (HTTP)</span>'
+          : '<span class="badge bg-secondary ms-1">Offline</span>';
       const header = `<div class="fw-bold mb-1 mt-3">Counter PC: ${esc(ag.agentName)} ${statusBadge}</div>`;
       if (ag.printers && ag.printers.length > 0) {
         sections.push(header + renderDiscoveredPrinterTable(ag.printers, `agent_${ag.agentId}`));

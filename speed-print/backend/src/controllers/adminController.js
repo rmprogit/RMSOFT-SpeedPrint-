@@ -22,6 +22,12 @@ function parseBoolInput(v, defaultVal = false) {
   return String(v).toLowerCase() === 'true' || String(v) === '1' || String(v).toLowerCase() === 'on';
 }
 
+function isHttpAgentOnline(agent) {
+  if (!agent || agent.status !== 'active' || agent.is_paused || !agent.last_heartbeat_at) return false;
+  const ts = new Date(agent.last_heartbeat_at).getTime();
+  return Number.isFinite(ts) && Date.now() - ts <= 90000;
+}
+
 function parseOptionalInt(v) {
   if (v === undefined || v === null || String(v).trim() === '') return null;
   const n = Number(v);
@@ -116,6 +122,7 @@ async function getDashboard(req, res, next) {
     const mappedAgents = agents.map((a) => ({
       ...a,
       wsConnected: agentSocket.isAgentConnected(a.id),
+      httpConnected: isHttpAgentOnline(a),
     }));
 
     return res.json({
@@ -353,11 +360,12 @@ async function getPrintDiagnostics(req, res, next) {
     const enrichedAgents = agents.map((a) => ({
       ...a,
       wsConnected: agentSocket.isAgentConnected(a.id),
+      httpConnected: isHttpAgentOnline(a),
     }));
     return res.json({
       diagnostics,
       agents: enrichedAgents,
-      connectedAgentCount: enrichedAgents.filter((a) => a.wsConnected).length,
+      connectedAgentCount: enrichedAgents.filter((a) => a.wsConnected || a.httpConnected).length,
     });
   } catch (err) {
     return next(err);
@@ -369,7 +377,7 @@ async function discoverPrinters(req, res, next) {
     const [hostDiscovery, agents, configured] = await Promise.all([
       localPrinterService.discoverWindowsPrinters(),
       db.query(
-        `SELECT id, agent_code, agent_name, hostname, status, discovered_printers_json, last_heartbeat_at
+        `SELECT id, agent_code, agent_name, hostname, status, is_paused, discovered_printers_json, last_heartbeat_at
          FROM printer_agents ORDER BY id DESC`
       ),
       printerService.listPrinters(),
@@ -430,6 +438,7 @@ async function discoverPrinters(req, res, next) {
         agentName: agent.agent_name,
         hostname: agent.hostname,
         wsConnected,
+        httpConnected: isHttpAgentOnline(agent),
         liveRefreshed,
         error: agentError,
         lastHeartbeatAt: agent.last_heartbeat_at,
@@ -854,6 +863,76 @@ async function testPrinter(req, res, next) {
       });
     }
 
+    if (printSettings.printExecutionMode !== 'direct_local') {
+      const httpAgents = await db.query(
+        `SELECT id, agent_code, agent_name, status, is_paused, last_heartbeat_at
+         FROM printer_agents
+         WHERE status = 'active' AND is_paused = 0
+         ORDER BY last_heartbeat_at DESC`
+      );
+      const httpAgent = httpAgents.find((a) => isHttpAgentOnline(a));
+      if (httpAgent) {
+        const cmd = {
+          id: generateToken(8),
+          agentId: httpAgent.id,
+          type: 'command:test_print',
+          payload: {
+            printerId: printer.id,
+            windowsPrinterName: printer.windows_printer_name,
+            requestedBy: req.user.email,
+            testOptions,
+          },
+          createdAt: new Date().toISOString(),
+        };
+        await db.withTransaction(async (conn) => {
+          const [existingRows] = await conn.execute(
+            `SELECT setting_value FROM system_settings WHERE setting_key = 'pending_agent_commands' FOR UPDATE`
+          );
+          let list = [];
+          if (existingRows.length > 0 && existingRows[0].setting_value) {
+            try {
+              const parsed = JSON.parse(existingRows[0].setting_value);
+              if (Array.isArray(parsed)) list = parsed;
+            } catch {
+              list = [];
+            }
+          }
+          const cutoff = Date.now() - 5 * 60 * 1000;
+          list = list.filter((c) => new Date(c.createdAt || 0).getTime() >= cutoff).slice(-19);
+          list.push(cmd);
+          await conn.execute(
+            `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public)
+             VALUES ('pending_agent_commands', ?, 'json', 'Pending HTTP poll commands for counter print agents', 0)
+             ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
+            [JSON.stringify(list)]
+          );
+        });
+        await logPrintEvent({
+          printerId: printer.id,
+          agentId: httpAgent.id,
+          eventType: 'TEST_PRINT_REQUESTED',
+          level: 'info',
+          message: `Queued HTTP test print for ${printer.windows_printer_name} on Print Agent ${httpAgent.agent_name}`,
+          details: testOptions,
+        });
+        await logAdminActivity({
+          userId: req.user.id,
+          action: 'PRINTER_TEST_PRINT',
+          entityType: 'printer',
+          entityId: printer.id,
+          ipAddress: req.ip,
+          userAgent: req.headers['user-agent'],
+          status: 'success',
+          details: { windowsPrinterName: printer.windows_printer_name, mode: 'agent_http', agentId: httpAgent.id, testOptions },
+        });
+        return res.json({
+          ok: true,
+          mode: 'agent_http',
+          message: `Test print queued for ${printer.windows_printer_name} via ${httpAgent.agent_name}. It will print within ~4 seconds.`,
+        });
+      }
+    }
+
     if (printSettings.directSpoolerEnabled && process.platform === 'win32') {
       try {
         const localRes = await localPrinterService.runLocalTestPrint({ printer, testOptions });
@@ -943,6 +1022,7 @@ async function listAgents(req, res, next) {
           ...a,
           discovered_printers_json: Array.isArray(discovered) ? discovered : [],
           wsConnected: agentSocket.isAgentConnected(a.id),
+          httpConnected: isHttpAgentOnline(a),
         };
       }),
     });
@@ -1038,6 +1118,7 @@ async function getPricingAndSettings(req, res, next) {
          FROM system_settings
          WHERE setting_key NOT LIKE 'daily_order_seq_%'
            AND setting_key NOT LIKE '%_enc'
+           AND setting_key != 'pending_agent_commands'
          ORDER BY id`
       ),
     ]);

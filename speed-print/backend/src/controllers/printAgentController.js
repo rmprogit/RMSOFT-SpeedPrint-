@@ -126,6 +126,37 @@ async function listAvailableJobs(req, res, next) {
        LIMIT 20`
     );
 
+    let commands = [];
+    const cmdRows = await db.query(
+      `SELECT setting_value FROM system_settings WHERE setting_key = 'pending_agent_commands' LIMIT 1`
+    );
+    if (cmdRows.length > 0 && cmdRows[0].setting_value) {
+      commands = await db.withTransaction(async (conn) => {
+        const [locked] = await conn.execute(
+          `SELECT setting_value FROM system_settings WHERE setting_key = 'pending_agent_commands' FOR UPDATE`
+        );
+        if (!locked.length || !locked[0].setting_value) return [];
+        let list = [];
+        try {
+          const parsed = JSON.parse(locked[0].setting_value);
+          if (Array.isArray(parsed)) list = parsed;
+        } catch {
+          list = [];
+        }
+        const cutoff = Date.now() - 5 * 60 * 1000;
+        const fresh = list.filter((c) => new Date(c.createdAt || 0).getTime() >= cutoff);
+        const mine = fresh.filter((c) => !c.agentId || Number(c.agentId) === Number(req.agent.id));
+        const remaining = fresh.filter((c) => c.agentId && Number(c.agentId) !== Number(req.agent.id));
+        if (mine.length > 0 || remaining.length !== list.length) {
+          await conn.execute(
+            `UPDATE system_settings SET setting_value = ? WHERE setting_key = 'pending_agent_commands'`,
+            [JSON.stringify(remaining)]
+          );
+        }
+        return mine;
+      });
+    }
+
     return res.json({
       paused: false,
       jobs: jobs.map((j) => ({
@@ -133,6 +164,7 @@ async function listAvailableJobs(req, res, next) {
         instructions:
           typeof j.instructions_json === 'string' ? JSON.parse(j.instructions_json) : j.instructions_json,
       })),
+      commands,
     });
   } catch (err) {
     return next(err);
