@@ -1,11 +1,24 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "npm --prefix speed-print/backend install --omit=dev --no-audit --no-fund",
   "buildCommand": "node scripts/prepare-vercel.js",
+  "outputDirectory": "public",
   "rewrites": [
     { "source": "/scan", "destination": "/scan.html" },
+    { "source": "/track", "destination": "/track.html" },
     { "source": "/admin", "destination": "/admin/index.html" },
     { "source": "/admin/", "destination": "/admin/index.html" },
-    { "source": "/admin/:page([^./]+)", "destination": "/admin/:page.html" }
+    { "source": "/admin/audit", "destination": "/admin/audit.html" },
+    { "source": "/admin/barcodes", "destination": "/admin/barcodes.html" },
+    { "source": "/admin/gateway", "destination": "/admin/gateway.html" },
+    { "source": "/admin/orders", "destination": "/admin/orders.html" },
+    { "source": "/admin/payments", "destination": "/admin/payments.html" },
+    { "source": "/admin/pricing", "destination": "/admin/pricing.html" },
+    { "source": "/admin/print-setup", "destination": "/admin/print-setup.html" },
+    { "source": "/admin/printers", "destination": "/admin/printers.html" },
+    { "source": "/admin/reports", "destination": "/admin/reports.html" },
+    { "source": "/admin/settings", "destination": "/admin/settings.html" },
+    { "source": "/admin/staff", "destination": "/admin/staff.html" }
   ]
 }
 
