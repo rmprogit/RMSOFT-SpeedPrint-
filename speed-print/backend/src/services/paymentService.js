@@ -153,7 +153,12 @@ async function prepareOrderForPayment({
     });
   }
 
-  const [selectedPrinter, breakdown, sourcePdfPath, uploadStoredRows] = await Promise.all([
+  const rangeInfo = parsePageRange(finalPageRangeSpec, Number(item.total_pages));
+  const isAllPages =
+    rangeInfo.pages.length === Number(item.total_pages) &&
+    rangeInfo.pages.every((p, idx) => p === idx + 1);
+
+  const [selectedPrinter, breakdown, uploadStoredRows] = await Promise.all([
     resolvePrinterForOrder(),
     pricingService.calculatePriceFromDb({
       totalPdfPages: Number(item.total_pages),
@@ -165,13 +170,6 @@ async function prepareOrderForPayment({
       customUnitPrice: activeBarcode?.custom_unit_price || null,
       fixedAmount: activeBarcode?.fixed_amount || null,
     }),
-    item.original_pdf_path
-      ? documentStorageService.ensureLocalDocument({
-          filePath: item.original_pdf_path,
-          docKey: item.document_token ? `upload:${item.document_token}` : null,
-          kind: 'upload',
-        })
-      : Promise.resolve(null),
     item.document_token
       ? db
           .query(`SELECT 1 AS ok FROM stored_documents WHERE doc_key = ? LIMIT 1`, [
@@ -188,27 +186,47 @@ async function prepareOrderForPayment({
     throw err;
   }
 
-  if (!sourcePdfPath) {
+  const hasUploadBlob = Array.isArray(uploadStoredRows) && uploadStoredRows.length > 0;
+  const localFileExists = item.original_pdf_path && fs.existsSync(item.original_pdf_path);
+
+  if (!hasUploadBlob && !localFileExists) {
     const err = new Error('Uploaded PDF document has expired or been purged. Please re-upload.');
     err.statusCode = 410;
     err.code = 'DOCUMENT_PURGED';
     throw err;
   }
 
-  const rangeInfo = parsePageRange(finalPageRangeSpec, Number(item.total_pages));
-  const processedPath = path.join(env.storage.processedDir, `${order.order_uuid}_print.pdf`);
-  const extracted = await pdfService.extractPagesToPdf(
-    sourcePdfPath,
-    processedPath,
-    rangeInfo.pages,
-    Number(item.total_pages),
-    item.original_checksum || null
-  );
-
-  // Skip re-uploading an identical multi-MB LONGBLOB when all pages are selected and upload:<token> already exists in DB
-  // (downloadJobFile, authorizeReprint, and localSpoolerWorker all fall back to upload:<token>).
-  const hasUploadBlob = Array.isArray(uploadStoredRows) && uploadStoredRows.length > 0;
-  if (!(extracted.engine === 'copy' && hasUploadBlob)) {
+  let extracted;
+  if (isAllPages) {
+    // Fast path: All pages selected! Skip downloading multi-MB BLOB from MySQL or re-extracting.
+    // The print agent / spooler reads or streams the source PDF directly via upload:<token>.
+    extracted = {
+      outputPath: item.original_pdf_path,
+      checksum: item.original_checksum || null,
+      pageCount: Number(item.total_pages),
+      engine: 'copy',
+    };
+  } else {
+    // Custom page range: download source PDF if needed, extract exact pages, and save processed PDF
+    const sourcePdfPath = await documentStorageService.ensureLocalDocument({
+      filePath: item.original_pdf_path,
+      docKey: item.document_token ? `upload:${item.document_token}` : null,
+      kind: 'upload',
+    });
+    if (!sourcePdfPath || !fs.existsSync(sourcePdfPath)) {
+      const err = new Error('Uploaded PDF document has expired or been purged. Please re-upload.');
+      err.statusCode = 410;
+      err.code = 'DOCUMENT_PURGED';
+      throw err;
+    }
+    const processedPath = path.join(env.storage.processedDir, `${order.order_uuid}_print.pdf`);
+    extracted = await pdfService.extractPagesToPdf(
+      sourcePdfPath,
+      processedPath,
+      rangeInfo.pages,
+      Number(item.total_pages),
+      item.original_checksum || null
+    );
     await documentStorageService.saveStoredDocument({
       docKey: `processed:${order.order_uuid}`,
       kind: 'processed',

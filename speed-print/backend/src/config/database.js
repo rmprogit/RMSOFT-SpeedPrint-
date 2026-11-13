@@ -14,6 +14,10 @@ function getPool() {
       database: env.db.database,
       waitForConnections: true,
       connectionLimit: env.db.connectionLimit,
+      maxIdle: env.isVercel ? 5 : 10,
+      idleTimeout: 60000,
+      enableKeepAlive: true,
+      keepAliveInitialDelay: 0,
       queueLimit: 0,
       decimalNumbers: false, // Keep DECIMAL as exact strings to prevent float precision loss
       timezone: 'Z',

@@ -191,7 +191,7 @@ async function ensureExtendedSchema() {
     ddlTasks.push(
       db.query(`
         ALTER TABLE print_payments
-        MODIFY COLUMN verification_source ENUM('callback', 'webhook', 'reconcile', 'admin_counter') NULL
+        MODIFY COLUMN verification_source VARCHAR(64) NULL
       `).catch(() => { })
     );
 

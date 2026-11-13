@@ -244,6 +244,38 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
     await Promise.all([txPromise, blobPromise]);
     persisted = true;
 
+    // Calculate initial pricing & printer compatibility directly to avoid extra client round-trip
+    const [breakdown, selectedPrinterResult] = await Promise.all([
+      pricingService.calculatePriceFromDb({
+        totalPdfPages: pdfMeta.pageCount,
+        pageRangeSpec: 'all',
+        colorMode: defaultColorMode,
+        paperSize: defaultPaperSize,
+        sides: defaultSides,
+        copies: defaultCopies,
+        customUnitPrice: sourceBarcode ? sourceBarcode.custom_unit_price : null,
+        fixedAmount: sourceBarcode ? sourceBarcode.fixed_amount : null,
+      }).catch(() => null),
+      printerService.selectPrinterForJob({
+        colorMode: defaultColorMode,
+        paperSize: defaultPaperSize,
+        sides: defaultSides,
+      }).catch(() => null),
+    ]);
+
+    const initialCalculation = breakdown ? {
+      breakdown,
+      printerCompatibility: {
+        available: selectedPrinterResult ? (!selectedPrinterResult.noPrintersConfigured && !selectedPrinterResult.allOffline) : true,
+        printer: selectedPrinterResult?.printer ? {
+          id: selectedPrinterResult.printer.id,
+          displayName: selectedPrinterResult.printer.displayName || selectedPrinterResult.printer.display_name,
+          status: selectedPrinterResult.printer.status,
+        } : null,
+        message: selectedPrinterResult?.offlineReason || null,
+      },
+    } : null;
+
     return res.status(201).json({
       orderUuid,
       documentToken,
@@ -257,6 +289,7 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
       checksum: pdfMeta.checksum,
       malwareScanStatus: scanResult.status,
       previewUrl: `/api/customer/documents/${documentToken}/preview`,
+      initialCalculation,
     });
   } catch (err) {
     if (tempPath && fs.existsSync(tempPath)) {

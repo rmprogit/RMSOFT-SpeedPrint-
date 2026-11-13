@@ -9,7 +9,7 @@ const logger = require('../config/logger');
 const { sha256File, sha256Hex } = require('../utils/crypto');
 
 const execFileAsync = promisify(execFile);
-let qpdfAvailableCache = null; // null = unknown, true = present, false = ENOENT
+let qpdfAvailableCache = env.isVercel ? false : null; // On Vercel serverless, qpdf is absent; avoid subprocess check latency
 
 function classifyPageDimensions(widthPt, heightPt) {
   const w = Math.min(widthPt, heightPt);

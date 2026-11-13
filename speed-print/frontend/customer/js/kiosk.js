@@ -183,6 +183,43 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function uploadPdfWithProgress(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/customer/upload-pdf');
+    if (state.csrfToken) {
+      xhr.setRequestHeader('X-CSRF-Token', state.csrfToken);
+    }
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        const pct = Math.min(99, Math.round((evt.loaded / evt.total) * 100));
+        onProgress(pct);
+      }
+    };
+    xhr.onload = () => {
+      let data;
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        data = xhr.responseText;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        const err = new Error(data?.message || `Upload failed (${xhr.status})`);
+        err.code = data?.error;
+        reject(err);
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network connection failed during upload'));
+    xhr.ontimeout = () => reject(new Error('Upload timed out. Please try again.'));
+    xhr.timeout = 120000;
+    const fd = new FormData();
+    fd.append('pdf', file);
+    xhr.send(fd);
+  });
+}
+
 async function handleFileSelected(file) {
   hideAlert();
   if (!file || state.isUploading) return;
@@ -199,12 +236,17 @@ async function handleFileSelected(file) {
   state.isUploading = true;
   els.dropzone.classList.add('is-uploading');
   els.uploadSpinner.classList.remove('d-none');
+  const progressBar = document.getElementById('uploadProgressBar');
+  const statusText = document.getElementById('uploadStatusText');
+  if (progressBar) progressBar.style.width = '0%';
+  if (statusText) statusText.textContent = 'Uploading PDF (0%)...';
+
   try {
-    const fd = new FormData();
-    fd.append('pdf', file);
-    const uploaded = await apiFetch('/api/customer/upload-pdf', {
-      method: 'POST',
-      body: fd,
+    const uploaded = await uploadPdfWithProgress(file, (pct) => {
+      if (progressBar) progressBar.style.width = `${pct}%`;
+      if (statusText) {
+        statusText.textContent = pct >= 95 ? 'Processing PDF & analyzing pages...' : `Uploading PDF (${pct}%)...`;
+      }
     });
 
     state.orderUuid = uploaded.orderUuid;
@@ -233,15 +275,29 @@ async function handleFileSelected(file) {
     els.previewTotalPages.textContent = String(uploaded.totalPages);
 
     syncOptionButtons();
+
+    // If server provided instant initial pricing, display it immediately without waiting for extra network round-trip!
+    if (uploaded.initialCalculation) {
+      state.latestCalculation = uploaded.initialCalculation;
+      renderPriceBreakdown(uploaded.initialCalculation);
+      updateKioskPayButtons(Boolean(uploaded.initialCalculation?.printerCompatibility?.available ?? true));
+    }
+
     setActiveStep(2);
     if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
-    await Promise.all([loadPdfPreview(uploaded.previewUrl, file), refreshPrice()]);
+
+    // Load visual PDF canvas preview in background; refreshPrice only if initial calculation was missing
+    const previewPromise = loadPdfPreview(uploaded.previewUrl, file);
+    if (!uploaded.initialCalculation) {
+      await Promise.all([previewPromise, refreshPrice()]);
+    }
   } catch (err) {
     showAlert(err.message);
   } finally {
     state.isUploading = false;
     els.dropzone.classList.remove('is-uploading');
     els.uploadSpinner.classList.add('d-none');
+    if (progressBar) progressBar.style.width = '0%';
   }
 }
 
@@ -308,6 +364,12 @@ function setPriceCalcStatus(isCalculating) {
   if (!els.priceCalcStatus) return;
   els.priceCalcStatus.classList.toggle('d-none', !isCalculating);
   els.priceCalcStatus.classList.toggle('d-flex', isCalculating);
+}
+
+let refreshPriceTimer = null;
+function debouncedRefreshPrice(delay = 180) {
+  clearTimeout(refreshPriceTimer);
+  refreshPriceTimer = setTimeout(() => refreshPrice(), delay);
 }
 
 async function refreshPrice() {
@@ -1010,7 +1072,7 @@ function bindEvents() {
   els.copiesInput.addEventListener('input', () => {
     const val = Math.max(1, Math.min(200, Number(els.copiesInput.value || 1)));
     state.config.copies = val;
-    refreshPrice();
+    debouncedRefreshPrice(250);
   });
 
   document.getElementById('btnRangeAll').addEventListener('click', () => {
@@ -1029,7 +1091,7 @@ function bindEvents() {
     document.getElementById('btnRangeAll').className = 'btn btn-sm btn-outline-primary fw-semibold flex-fill';
   });
 
-  els.pageRangeInput.addEventListener('input', () => refreshPrice());
+  els.pageRangeInput.addEventListener('input', () => debouncedRefreshPrice(300));
   els.btnProceedToPay.addEventListener('click', startPaymentFlow);
   if (els.btnProceedCash) els.btnProceedCash.addEventListener('click', startKioskCashPayment);
   const btnKioskCashCancel = document.getElementById('btnKioskCashCancel');
