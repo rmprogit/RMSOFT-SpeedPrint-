@@ -44,7 +44,6 @@ function errorHandler(err, req, res, _next) {
   return res.status(status).json({
     error: err.code || (status >= 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR'),
     message: err.message || 'An internal server error occurred',
-    detail: err.stack,
   });
 }
 
