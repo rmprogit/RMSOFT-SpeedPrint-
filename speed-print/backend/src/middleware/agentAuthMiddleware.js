@@ -1,6 +1,9 @@
 const db = require('../config/database');
 const { sha256Hex } = require('../utils/crypto');
 
+const agentAuthCache = new Map();
+const AGENT_AUTH_CACHE_TTL_MS = 60000;
+
 async function requireAgentAuth(req, res, next) {
   try {
     const authHeader = req.headers.authorization || '';
@@ -13,6 +16,13 @@ async function requireAgentAuth(req, res, next) {
     }
 
     const tokenHash = sha256Hex(rawToken);
+    const now = Date.now();
+    const cached = agentAuthCache.get(tokenHash);
+    if (cached && now < cached.expiresAt) {
+      req.agent = cached.agent;
+      return next();
+    }
+
     const rows = await db.query(
       'SELECT * FROM printer_agents WHERE token_hash = ? LIMIT 1',
       [tokenHash]
@@ -26,6 +36,11 @@ async function requireAgentAuth(req, res, next) {
     if (agent.status === 'revoked') {
       return res.status(403).json({ error: 'AGENT_REVOKED', message: 'Print agent credential has been revoked by admin' });
     }
+
+    agentAuthCache.set(tokenHash, {
+      agent,
+      expiresAt: now + AGENT_AUTH_CACHE_TTL_MS,
+    });
 
     req.agent = agent;
     return next();

@@ -52,7 +52,7 @@ class ApiClient {
   }
 
   getJobs() {
-    return this.request('/api/print-agent/jobs', {}, 5000);
+    return this.request('/api/print-agent/jobs', {}, 10000);
   }
 
   claimJob(jobId) {
@@ -60,7 +60,7 @@ class ApiClient {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
-    }, 6000);
+    }, 10000);
   }
 
   async downloadJobFile(jobId, destPath, timeoutMs = 35000) {
