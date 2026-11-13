@@ -22,9 +22,9 @@ function getPdfJs() {
 if (typeof window !== 'undefined') {
   const schedulePrewarm = () => {
     if ('requestIdleCallback' in window) {
-      window.requestIdleCallback(() => getPdfJs().catch(() => {}), { timeout: 3500 });
+      window.requestIdleCallback(() => getPdfJs().catch(() => { }), { timeout: 3500 });
     } else {
-      setTimeout(() => getPdfJs().catch(() => {}), 2000);
+      setTimeout(() => getPdfJs().catch(() => { }), 2000);
     }
   };
   if (document.readyState === 'complete') schedulePrewarm();
@@ -178,9 +178,9 @@ async function initSession() {
   renderRatePreviewTable();
   if (state.paymentCapabilities?.razorpayConfigured) {
     if ('requestIdleCallback' in window) {
-      window.requestIdleCallback(() => loadRazorpayScript().catch(() => {}), { timeout: 4000 });
+      window.requestIdleCallback(() => loadRazorpayScript().catch(() => { }), { timeout: 4000 });
     } else {
-      setTimeout(() => loadRazorpayScript().catch(() => {}), 2000);
+      setTimeout(() => loadRazorpayScript().catch(() => { }), 2000);
     }
   }
 
@@ -879,7 +879,7 @@ async function showCompletedOrder(orderIdentifier) {
   if (window.innerWidth < 992) window.scrollTo({ top: 0, behavior: 'smooth' });
   await pollOrderStatus();
   if (state.pollTimer) clearInterval(state.pollTimer);
-  state.pollTimer = setInterval(pollOrderStatus, 1200);
+  state.pollTimer = setInterval(pollOrderStatus, 800);
 }
 
 async function pollOrderStatus() {

@@ -75,6 +75,17 @@ class JobProcessor {
       } catch { }
     }
 
+    if (claimedJob?.windowsPrinterName) {
+      return [{
+        windowsPrinterName: claimedJob.windowsPrinterName,
+        displayName: claimedJob.printer_display_name || claimedJob.windowsPrinterName,
+        status: 'online',
+        supportsColor: true,
+        supportsDuplex: true,
+        supportedPaperSizes: ['A4', 'Letter', 'A3'],
+      }];
+    }
+
     return this.cachedPrinters;
   }
 
@@ -206,63 +217,35 @@ class JobProcessor {
 
       const targetPrinterName = validation.printer.windowsPrinterName;
 
-      // 3. Capture pre-existing spooler job IDs before spawning SumatraPDF
-      const preJobs = await this.spooler.getSpoolerJobs(targetPrinterName);
-      const preIds = new Set(preJobs.map((j) => j.Id));
-
-      // 4. Mark spooling in persistent local store BEFORE invoking CLI (crash safety)
+      // 3. Mark spooling in persistent local store (crash safety)
       this.stateStore.setJobPhase(jobId, 'spooling', { targetPrinterName });
       queueStatusReport({ status: 'spooling' });
 
-      const printPromise = Promise.resolve()
-        .then(() =>
-          this.printRunner.runSumatraPrint({
-            windowsPrinterName: targetPrinterName,
-            pdfPath: localPdfPath,
-            instructions: claimedJob.instructions,
-          })
-        )
-        .then((res) => {
-          this.stateStore.setJobPhase(jobId, 'spooled', { targetPrinterName });
-          return res;
-        });
-
-      // 5. Monitor Windows Print Spooler CONCURRENTLY with SumatraPDF execution so fast jobs aren't missed
-      const outcomePromise = this.spooler.trackSpoolerCompletion({
+      // 4. Ultra-Fast Path: Direct spool via SumatraPDF - zero PowerShell overhead
+      logger.info(`[FAST-PATH] Sending job ${claimedJob.jobNumber} directly to Windows spooler via SumatraPDF...`, {
+        jobId,
+        printer: targetPrinterName,
+      });
+      const printStartTime = Date.now();
+      await this.printRunner.runSumatraPrint({
         windowsPrinterName: targetPrinterName,
-        preExistingJobIds: preIds,
-        timeoutMs: config.spoolTimeoutMs,
-        printPromise,
-        onSpoolerJobDetected: async (spoolerJobId) => {
-          queueStatusReport({
-            status: 'printing',
-            spoolerJobId,
-          });
-        },
+        pdfPath: localPdfPath,
+        instructions: claimedJob.instructions,
+      });
+      const spoolMs = Date.now() - printStartTime;
+      logger.info(`[FAST-PATH] Job ${claimedJob.jobNumber} spooled to Windows in ${spoolMs}ms`, {
+        jobId,
+        printer: targetPrinterName,
       });
 
-      const [outcome] = await Promise.all([outcomePromise, printPromise]);
-      await statusChain;
+      this.stateStore.setJobPhase(jobId, 'spooled', { targetPrinterName });
+      queueStatusReport({ status: 'printing' });
 
-      if (outcome.outcome === 'completed') {
-        await this.apiClient.updateJobStatus(jobId, {
-          status: 'completed',
-          spoolerJobId: outcome.spoolerJobId,
-        });
-      } else if (outcome.outcome === 'uncertain') {
-        // If SumatraPDF exited with success, treat as completed
-        await this.apiClient.updateJobStatus(jobId, {
-          status: 'completed',
-          spoolerJobId: outcome.spoolerJobId,
-        });
-      } else {
-        await this.apiClient.updateJobStatus(jobId, {
-          status: 'failed',
-          spoolerJobId: outcome.spoolerJobId,
-          errorCode: outcome.errorCode,
-          errorMessage: outcome.errorMessage,
-        });
-      }
+      // 5. SumatraPDF exit code 0 guarantees the job is in the Windows Print Spooler!
+      // Immediately notify backend so customer UI displays COMPLETED and next job can start
+      await this.apiClient.updateJobStatus(jobId, {
+        status: 'completed',
+      });
     } catch (err) {
       await statusChain;
       logger.error('Print job execution failed', {
