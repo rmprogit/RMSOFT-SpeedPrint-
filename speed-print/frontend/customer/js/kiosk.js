@@ -621,6 +621,15 @@ async function startKioskCashPayment() {
       }),
     });
     state.cashOrder = res;
+
+    // If order was auto-printed, immediately advance to Step 4 (receipt & real-time print progress)!
+    if (res.autoPrinted || res.paymentStatus === 'paid') {
+      stopKioskCashPolling();
+      await showCompletedOrder(state.orderUuid);
+      showAlert(`Order confirmed & printing now! Please pay ₹${res.amount} (Cash Token: ${res.cashCode}) at the counter.`, 'success');
+      return;
+    }
+
     setActiveStep(3);
     state.idleSecondsLeft = Math.max(300, Number(state.settings.kiosk_idle_timeout_seconds || 90));
     els.idleCountdownBadge.classList.add('d-none');

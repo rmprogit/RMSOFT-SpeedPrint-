@@ -19,6 +19,7 @@ const DEFAULT_EXTENDED_SETTINGS = [
   ['razorpay_key_secret_enc', '', 'string', 'Encrypted Razorpay Key Secret stored in DB', 0],
   ['razorpay_webhook_secret_enc', '', 'string', 'Encrypted Razorpay Webhook Secret stored in DB', 0],
   ['cash_counter_enabled', 'true', 'boolean', 'Enable pay-by-cash at shop counter with staff confirmation', 1],
+  ['cash_counter_auto_print', 'true', 'boolean', 'Auto-print cash counter orders immediately without waiting for staff approval', 1],
   ['upi_fallback_enabled', 'false', 'boolean', 'Enable merchant UPI QR fallback with counter payment confirmation', 1],
   ['upi_vpa', '', 'string', 'Merchant UPI VPA ID (e.g. shop@upi) for fallback QR', 1],
   ['upi_merchant_name', 'RMSoftSpeed', 'string', 'Merchant display name on UPI QR', 1],

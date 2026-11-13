@@ -398,20 +398,26 @@ async function createPaymentOrder(params) {
 }
 
 /**
- * Creates a Cash-at-Counter payment claim (requires explicit admin verification before printing).
+ * Creates a Cash-at-Counter payment claim with immediate auto-printing by default.
+ * Admin can still view and confirm cash collection in Admin Dashboard, but print job starts immediately.
  */
 async function createCashCounterOrder(params) {
   const rows = await db.query(
-    `SELECT setting_value FROM system_settings WHERE setting_key = 'cash_counter_enabled' LIMIT 1`
+    `SELECT setting_key, setting_value FROM system_settings
+     WHERE setting_key IN ('cash_counter_enabled', 'cash_counter_auto_print')`
   );
+  const cfg = Object.fromEntries(rows.map((r) => [r.setting_key, r.setting_value]));
   const cashEnabled =
-    rows.length === 0 ? true : String(rows[0].setting_value).toLowerCase() !== 'false';
+    cfg.cash_counter_enabled === undefined ? true : String(cfg.cash_counter_enabled).toLowerCase() !== 'false';
   if (!cashEnabled) {
     const err = new Error('Pay Cash at Counter is disabled in Admin Settings');
     err.statusCode = 400;
     err.code = 'CASH_NOT_ENABLED';
     throw err;
   }
+
+  const autoPrint =
+    cfg.cash_counter_auto_print === undefined ? true : String(cfg.cash_counter_auto_print).toLowerCase() !== 'false';
 
   const prepared = await prepareOrderForPayment(params);
   const gatewayOrderId = `cash_cnt_${crypto.randomBytes(6).toString('hex')}`;
@@ -423,14 +429,52 @@ async function createCashCounterOrder(params) {
       gatewayOrderId,
       method: 'cash_counter',
       rawPayload: {
-        type: 'cash_counter_pending',
+        type: 'cash_counter',
         cashCode,
         customerName: params.customerName || null,
         customerPhone: params.customerPhone || null,
         requestedAt: new Date().toISOString(),
+        counterCashConfirmed: false,
+        autoPrinted: autoPrint,
       },
     },
   });
+
+  if (autoPrint) {
+    const finalized = await finalizeVerifiedPayment({
+      razorpayOrderId: gatewayOrderId,
+      razorpayPaymentId: `counter_${cashCode}_${Date.now()}`,
+      verificationSource: 'cash_counter_autoprint',
+      rawPaymentPayload: {
+        type: 'cash_counter',
+        cashCode,
+        customerName: params.customerName || null,
+        customerPhone: params.customerPhone || null,
+        requestedAt: new Date().toISOString(),
+        counterCashConfirmed: false,
+        autoPrinted: true,
+        method: 'cash_counter',
+      },
+    });
+
+    return {
+      paymentMode: 'cash_counter',
+      orderUuid: prepared.order.order_uuid,
+      orderNumber: finalized.orderNumber,
+      gatewayOrderId,
+      cashCode,
+      amount: prepared.breakdown.totalAmount,
+      breakdown: prepared.breakdown,
+      autoPrinted: true,
+      paymentStatus: 'paid',
+      barcode: finalized.barcode,
+      printer: {
+        id: prepared.selectedPrinter.id,
+        displayName: prepared.selectedPrinter.display_name,
+        printerType: prepared.selectedPrinter.printer_type,
+      },
+    };
+  }
 
   return {
     paymentMode: 'cash_counter',
@@ -439,6 +483,8 @@ async function createCashCounterOrder(params) {
     cashCode,
     amount: prepared.breakdown.totalAmount,
     breakdown: prepared.breakdown,
+    autoPrinted: false,
+    paymentStatus: 'pending',
     printer: {
       id: prepared.selectedPrinter.id,
       displayName: prepared.selectedPrinter.display_name,
@@ -542,7 +588,7 @@ async function submitUpiUtrClaim({ orderUuid, gatewayOrderId, utr }) {
 
 async function approveCounterPayment({ paymentId, adminUserId, note = '', ipAddress, userAgent }) {
   const rows = await db.query(
-    `SELECT p.*, o.order_uuid
+    `SELECT p.*, o.order_uuid, o.order_number
      FROM print_payments p
      JOIN print_orders o ON o.id = p.order_id
      WHERE p.id = ? LIMIT 1`,
@@ -554,9 +600,6 @@ async function approveCounterPayment({ paymentId, adminUserId, note = '', ipAddr
     throw err;
   }
   const payment = rows[0];
-  if (payment.status === 'captured') {
-    return { alreadyProcessed: true };
-  }
 
   let rawPayload = {};
   try {
@@ -567,6 +610,37 @@ async function approveCounterPayment({ paymentId, adminUserId, note = '', ipAddr
   } catch {
     rawPayload = {};
   }
+
+  // If already auto-printed, mark cash physically collected by admin
+  if (payment.status === 'captured') {
+    rawPayload.counterCashConfirmed = true;
+    rawPayload.confirmedByAdminId = adminUserId;
+    rawPayload.confirmedAt = new Date().toISOString();
+    rawPayload.note = note || 'Confirmed cash received at counter';
+
+    await db.query(
+      `UPDATE print_payments SET raw_payload_json = ? WHERE id = ?`,
+      [JSON.stringify(rawPayload), payment.id]
+    );
+
+    await logAdminActivity({
+      userId: adminUserId,
+      action: 'COUNTER_PAYMENT_APPROVED',
+      entityType: 'print_payment',
+      entityId: payment.id,
+      ipAddress,
+      userAgent,
+      details: { orderUuid: payment.order_uuid, orderNumber: payment.order_number, note: rawPayload.note },
+    });
+
+    return {
+      alreadyProcessed: true,
+      confirmed: true,
+      orderNumber: payment.order_number,
+      orderUuid: payment.order_uuid,
+    };
+  }
+
   const refId = `counter_${rawPayload.cashCode || rawPayload.utr || payment.id}_${Date.now()}`;
 
   const finalized = await finalizeVerifiedPayment({
@@ -576,6 +650,7 @@ async function approveCounterPayment({ paymentId, adminUserId, note = '', ipAddr
     rawPaymentPayload: {
       ...rawPayload,
       method: payment.method || 'upi_counter',
+      counterCashConfirmed: true,
       approvedByAdminId: adminUserId,
       note,
     },

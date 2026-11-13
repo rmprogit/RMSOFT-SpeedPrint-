@@ -1523,7 +1523,12 @@ async function loadPayments({ silent = false } = {}) {
   let paidPaise = 0;
   for (const p of state.paymentsList) {
     state.paymentsById.set(Number(p.id), p);
-    if (['upi_counter', 'cash_counter'].includes(p.method) && p.status === 'created') {
+    let raw = p.raw_payload_json;
+    if (typeof raw === 'string') {
+      try { raw = JSON.parse(raw); } catch { raw = {}; }
+    }
+    const isUnconfirmedCash = p.method === 'cash_counter' && raw?.counterCashConfirmed === false;
+    if (['upi_counter', 'cash_counter'].includes(p.method) && (p.status === 'created' || isUnconfirmedCash)) {
       pendingCounter.push(p);
     }
     if (p.status === 'captured') {
@@ -1550,13 +1555,16 @@ async function loadPayments({ silent = false } = {}) {
           try { raw = JSON.parse(raw); } catch { raw = {}; }
         }
         const isCash = p.method === 'cash_counter';
+        const isAutoPrinted = raw?.autoPrinted === true;
         const modeBadge = isCash
-          ? '<span class="badge bg-success">CASH AT COUNTER</span>'
+          ? `<span class="badge bg-success">CASH AT COUNTER</span>${isAutoPrinted ? ' <span class="badge bg-info text-dark">AUTO-PRINTED</span>' : ''}`
           : '<span class="badge bg-primary">UPI QR COUNTER</span>';
         const refLine = isCash
-          ? `Cash Token: <span class="badge bg-dark fs-6 font-monospace-sm ms-1">${esc(raw?.cashCode || '-')}</span>`
+          ? `Cash Token: <span class="badge bg-dark fs-6 font-monospace-sm ms-1">${esc(raw?.cashCode || '-')}</span>${isAutoPrinted ? ' <span class="badge bg-success-subtle text-success border border-success-subtle ms-1">Auto-Printing</span>' : ''}`
           : `Claimed UTR: <code class="fs-6">${esc(raw?.utr || 'Awaiting UTR')}</code>`;
-        const approveLabel = isCash ? 'Confirm Cash Received &amp; Print' : 'Approve UPI &amp; Print';
+        const approveLabel = isCash
+          ? (isAutoPrinted ? 'Confirm Cash Received' : 'Confirm Cash Received &amp; Print')
+          : 'Approve UPI &amp; Print';
         const orderRef = p.order_number || p.order_uuid;
         return `<div class="col-md-6">
           <div class="ad-counter-card h-100 d-flex flex-column justify-content-between">
@@ -1679,10 +1687,15 @@ function renderPaymentsTable() {
             : p.method === 'upi_counter'
               ? '<span class="badge bg-primary-subtle text-primary-emphasis">UPI Counter</span>'
               : '<span class="badge bg-light text-dark border">Razorpay</span>';
-        const isCounterPending = ['upi_counter', 'cash_counter'].includes(p.method) && p.status === 'created';
+        const isCounterPending = ['upi_counter', 'cash_counter'].includes(p.method) && (p.status === 'created' || (p.method === 'cash_counter' && raw?.counterCashConfirmed === false));
         const isCounterRecord = ['upi_counter', 'cash_counter'].includes(p.method);
         const isRzpPending = !isCounterRecord && ['created', 'authorized'].includes(p.status);
         const timeStr = fmtDate(p.verified_at || p.created_at);
+        const cashDueBadge = p.method === 'cash_counter' && raw?.counterCashConfirmed === false
+          ? ' <span class="badge bg-warning text-dark ms-1">Cash Due</span>'
+          : p.method === 'cash_counter' && raw?.counterCashConfirmed === true
+            ? ' <span class="badge bg-success-subtle text-success ms-1">Received</span>'
+            : '';
         return `<tr>
           <td>
             <a href="#" class="fw-bold open-order-link text-decoration-none" data-ref="${esc(p.order_number || p.order_uuid)}">${esc(p.order_number || p.order_uuid.slice(0, 8))}</a>
@@ -1693,11 +1706,11 @@ function renderPaymentsTable() {
             ${shortRef ? `<code class="small text-dark">${esc(shortRef)}</code>` : ''}
           </td>
           <td class="fw-bold">₹${esc(p.amount)}</td>
-          <td>${fmtPaymentBadge(p.status)}</td>
+          <td>${fmtPaymentBadge(p.status)}${cashDueBadge}</td>
           <td class="small text-muted text-nowrap">${timeStr}</td>
           <td>
             ${isCounterPending && can('payments:approve')
-            ? `<button type="button" class="btn btn-sm btn-success fw-semibold approve-counter-btn text-nowrap" data-id="${p.id}">${p.method === 'cash_counter' ? 'Confirm Cash' : 'Approve UPI'}</button>`
+            ? `<button type="button" class="btn btn-sm btn-success fw-semibold approve-counter-btn text-nowrap" data-id="${p.id}">${p.method === 'cash_counter' ? (raw?.autoPrinted ? 'Confirm Cash' : 'Confirm &amp; Print') : 'Approve UPI'}</button>`
             : isRzpPending
               ? `<button type="button" class="btn btn-sm btn-outline-primary reconcile-btn text-nowrap" data-id="${p.id}">Check Status</button>`
               : p.status === 'captured' && p.razorpay_payment_id && !String(p.razorpay_payment_id).startsWith('counter_') && can('payments:refund')
@@ -3234,17 +3247,25 @@ document.body.addEventListener('click', async (e) => {
   if (approveBtn) {
     const payRow = state.paymentsById.get(Number(approveBtn.dataset.id));
     const isCash = payRow?.method === 'cash_counter';
+    let raw = payRow?.raw_payload_json;
+    if (typeof raw === 'string') {
+      try { raw = JSON.parse(raw); } catch { raw = {}; }
+    }
+    const isAutoPrinted = raw?.autoPrinted === true;
+
     const ok = await askConfirm({
-      title: 'Confirm Counter Payment & Auto-Print',
-      message: isCash
-        ? 'Confirm you have received the Cash payment at the counter. Approving immediately sends the PDF job to print!'
-        : 'Confirm you have received this Cash / UPI payment at the counter. Approving immediately sends the PDF job to print!',
-      confirmLabel: 'Approve & Auto-Print',
+      title: isAutoPrinted ? 'Confirm Cash Received' : 'Confirm Counter Payment & Auto-Print',
+      message: isAutoPrinted
+        ? 'Confirm that you have received the cash payment from the customer at the counter.'
+        : isCash
+          ? 'Confirm you have received the Cash payment at the counter. Approving immediately sends the PDF job to print!'
+          : 'Confirm you have received this Cash / UPI payment at the counter. Approving immediately sends the PDF job to print!',
+      confirmLabel: isAutoPrinted ? 'Confirm Received' : 'Approve & Auto-Print',
       confirmClass: 'btn-success',
     });
     if (!ok) return;
     try {
-      const res = await withButtonLoading(approveBtn, 'Approving & Printing...', async () => {
+      const res = await withButtonLoading(approveBtn, 'Confirming...', async () => {
         const result = await api(`/api/admin/payments/${approveBtn.dataset.id}/approve-counter`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -3254,7 +3275,12 @@ document.body.addEventListener('click', async (e) => {
         refreshShellAlerts();
         return result;
       });
-      notifyToast(`Payment approved! Order ${res.orderNumber || ''} sent to printer.`, 'success');
+      notifyToast(
+        isAutoPrinted
+          ? `Cash received confirmed for order ${res.orderNumber || ''}.`
+          : `Payment approved! Order ${res.orderNumber || ''} sent to printer.`,
+        'success'
+      );
     } catch (err) {
       notifyToast(err.message, 'danger');
     }
