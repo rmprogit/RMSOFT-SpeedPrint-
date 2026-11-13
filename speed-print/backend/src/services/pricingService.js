@@ -7,13 +7,23 @@ const {
   multiplyPaise,
 } = require('../utils/money');
 
-const PRICING_CACHE_TTL_MS = 5000;
+const PRICING_CACHE_TTL_MS = 60000;
 let matrixCache = { value: null, expiresAt: 0 };
 let taxSettingsCache = { value: null, expiresAt: 0 };
+const invalidateListeners = [];
+
+function onPricingInvalidated(fn) {
+  if (typeof fn === 'function') invalidateListeners.push(fn);
+}
 
 function invalidatePricingCache() {
   matrixCache = { value: null, expiresAt: 0 };
   taxSettingsCache = { value: null, expiresAt: 0 };
+  for (const listener of invalidateListeners) {
+    try {
+      listener();
+    } catch { }
+  }
 }
 
 async function getActivePricingMatrix() {
@@ -257,6 +267,7 @@ async function calculatePriceFromDb({
 
 module.exports = {
   invalidatePricingCache,
+  onPricingInvalidated,
   getActivePricingMatrix,
   getTaxAndOrderSettings,
   computePriceBreakdown,

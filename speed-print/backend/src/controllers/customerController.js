@@ -30,52 +30,83 @@ function resolveKioskSessionId(req, res) {
   return created.kioskSessionId;
 }
 
+let publicSessionCache = {
+  data: null,
+  expiresAt: 0,
+};
+
+function invalidatePublicSessionCache() {
+  publicSessionCache = { data: null, expiresAt: 0 };
+}
+
+if (typeof pricingService.onPricingInvalidated === 'function') {
+  pricingService.onPricingInvalidated(() => {
+    invalidatePublicSessionCache();
+  });
+}
+
 async function getKioskSession(req, res, next) {
   try {
     const { kioskSessionId, csrfToken } = ensureKioskSessionCookies(req, res);
-    const [settingsRows, pricingMatrix, printers] = await Promise.all([
-      db.query(
-        `SELECT setting_key, setting_value, value_type
-         FROM system_settings
-         WHERE is_public = 1`
-      ),
-      pricingService.getActivePricingMatrix(),
-      printerService.listPrinters({ onlyEnabled: true }),
-    ]);
+    const now = Date.now();
 
-    const settings = {};
-    for (const row of settingsRows) {
-      if (row.value_type === 'boolean') settings[row.setting_key] = row.setting_value === 'true';
-      else if (row.value_type === 'number') settings[row.setting_key] = Number(row.setting_value);
-      else settings[row.setting_key] = row.setting_value;
+    let cached = null;
+    if (publicSessionCache.data && now < publicSessionCache.expiresAt) {
+      cached = publicSessionCache.data;
+    } else {
+      const [settingsRows, pricingMatrix, printers] = await Promise.all([
+        db.query(
+          `SELECT setting_key, setting_value, value_type
+           FROM system_settings
+           WHERE is_public = 1`
+        ),
+        pricingService.getActivePricingMatrix(),
+        printerService.listPrinters({ onlyEnabled: true }),
+      ]);
+
+      const settings = {};
+      for (const row of settingsRows) {
+        if (row.value_type === 'boolean') settings[row.setting_key] = row.setting_value === 'true';
+        else if (row.value_type === 'number') settings[row.setting_key] = Number(row.setting_value);
+        else settings[row.setting_key] = row.setting_value;
+      }
+
+      const creds = razorpayConfig.getEffectiveCredentials();
+
+      cached = {
+        settings,
+        paymentCapabilities: {
+          razorpayConfigured: razorpayConfig.isConfigured(),
+          razorpayMode: creds.mode,
+          cashCounterEnabled: settings.cash_counter_enabled !== false,
+          upiFallbackEnabled: Boolean(settings.upi_fallback_enabled && settings.upi_vpa),
+          upiVpa: settings.upi_fallback_enabled ? settings.upi_vpa || '' : '',
+          upiMerchantName: settings.upi_merchant_name || settings.shop_name || 'RMSoftSpeed',
+        },
+        pricing: pricingMatrix,
+        printers: printers.map((p) => ({
+          id: p.id,
+          printerCode: p.printer_code,
+          displayName: p.display_name,
+          printerType: p.printer_type,
+          supportsColor: p.supports_color,
+          supportsDuplex: p.supports_duplex,
+          supportedPaperSizes: p.supported_paper_sizes,
+          status: p.status,
+          statusMessage: p.status_message,
+        })),
+      };
+
+      publicSessionCache = {
+        data: cached,
+        expiresAt: now + 60000,
+      };
     }
-
-    const creds = razorpayConfig.getEffectiveCredentials();
 
     return res.json({
       kioskSessionActive: Boolean(kioskSessionId),
       csrfToken,
-      settings,
-      paymentCapabilities: {
-        razorpayConfigured: razorpayConfig.isConfigured(),
-        razorpayMode: creds.mode,
-        cashCounterEnabled: settings.cash_counter_enabled !== false,
-        upiFallbackEnabled: Boolean(settings.upi_fallback_enabled && settings.upi_vpa),
-        upiVpa: settings.upi_fallback_enabled ? settings.upi_vpa || '' : '',
-        upiMerchantName: settings.upi_merchant_name || settings.shop_name || 'RMSoftSpeed',
-      },
-      pricing: pricingMatrix,
-      printers: printers.map((p) => ({
-        id: p.id,
-        printerCode: p.printer_code,
-        displayName: p.display_name,
-        printerType: p.printer_type,
-        supportsColor: p.supports_color,
-        supportsDuplex: p.supports_duplex,
-        supportedPaperSizes: p.supported_paper_sizes,
-        status: p.status,
-        statusMessage: p.status_message,
-      })),
+      ...cached,
     });
   } catch (err) {
     return next(err);
@@ -414,6 +445,7 @@ async function streamDocumentPreview(req, res, next) {
 
 module.exports = {
   getKioskSession,
+  invalidatePublicSessionCache,
   resetSession,
   uploadPdf,
   streamDocumentPreview,

@@ -1,6 +1,35 @@
-import * as pdfjsLib from '/vendor/pdfjs/pdf.min.mjs';
+let pdfjsLibInstance = null;
+let pdfjsLoadPromise = null;
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+function getPdfJs() {
+  if (pdfjsLibInstance) return Promise.resolve(pdfjsLibInstance);
+  if (!pdfjsLoadPromise) {
+    pdfjsLoadPromise = import('/vendor/pdfjs/pdf.min.mjs')
+      .then((lib) => {
+        lib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+        pdfjsLibInstance = lib;
+        return lib;
+      })
+      .catch((err) => {
+        pdfjsLoadPromise = null;
+        throw err;
+      });
+  }
+  return pdfjsLoadPromise;
+}
+
+// Silently pre-warm PDF.js in background during idle time so it is instantly ready when user selects a file
+if (typeof window !== 'undefined') {
+  const schedulePrewarm = () => {
+    if ('requestIdleCallback' in window) {
+      window.requestIdleCallback(() => getPdfJs().catch(() => {}), { timeout: 3500 });
+    } else {
+      setTimeout(() => getPdfJs().catch(() => {}), 2000);
+    }
+  };
+  if (document.readyState === 'complete') schedulePrewarm();
+  else window.addEventListener('load', schedulePrewarm, { once: true });
+}
 
 const state = {
   csrfToken: '',
@@ -273,7 +302,11 @@ async function initSession() {
   renderStandardRates();
   updateCameraAvailabilityHint();
   if (state.paymentCapabilities?.razorpayConfigured) {
-    loadRazorpayScript().catch(() => { });
+    if ('requestIdleCallback' in window) {
+      window.requestIdleCallback(() => loadRazorpayScript().catch(() => {}), { timeout: 4000 });
+    } else {
+      setTimeout(() => loadRazorpayScript().catch(() => {}), 2000);
+    }
   }
 
   const urlParams = new URLSearchParams(window.location.search);
@@ -579,6 +612,7 @@ async function loadPdfPreview(previewUrl, localFile = null) {
         // Fall back to remote preview URL if local File buffer cannot be read
       }
     }
+    const pdfjsLib = await getPdfJs();
     const loadingTask = pdfjsLib.getDocument(source);
     state.pdfDocProxy = await loadingTask.promise;
     await renderPreviewPage(1);
