@@ -23,6 +23,10 @@ class WsClient {
 
   connect() {
     if (this.stopped || !this.agentToken) return;
+    if (this.wsUrl && this.wsUrl.includes('vercel.app')) {
+      logger.info('WebSocket connection skipped: Vercel serverless does not support WebSockets. Active mode: Fast HTTP polling.');
+      return;
+    }
     try {
       this.ws = new WebSocket(this.wsUrl, {
         headers: { Authorization: `Bearer ${this.agentToken}` },

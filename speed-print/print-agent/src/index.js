@@ -37,16 +37,28 @@ async function main() {
 
   let lastHeartbeat = null;
   let lastPrinters = [];
+  let lastPrinterInspectionAt = 0;
+  const PRINTER_INSPECTION_INTERVAL_MS = 15 * 60 * 1000; // Cache Windows printers for 15 minutes
 
   async function sendHeartbeat() {
     try {
-      const printers = await inspectLocalWindowsPrinters();
-      lastPrinters = printers;
-      processor.setCachedPrinters(printers);
+      const now = Date.now();
+      if (!lastPrinters || lastPrinters.length === 0 || now - lastPrinterInspectionAt > PRINTER_INSPECTION_INTERVAL_MS) {
+        try {
+          const printers = await inspectLocalWindowsPrinters();
+          if (Array.isArray(printers) && printers.length > 0) {
+            lastPrinters = printers;
+            lastPrinterInspectionAt = now;
+            processor.setCachedPrinters(printers);
+          }
+        } catch (inspErr) {
+          logger.warn('Non-fatal printer discovery failed during heartbeat', { error: inspErr.message });
+        }
+      }
       const hb = await apiClient.heartbeat({
         hostname: os.hostname(),
         appVersion: config.appVersion,
-        printers,
+        printers: lastPrinters,
       });
       processor.paused = Boolean(hb.paused);
       lastHeartbeat = new Date().toISOString();

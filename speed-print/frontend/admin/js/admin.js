@@ -3,6 +3,9 @@ const state = {
   user: null,
   activePage: document.body.dataset.page || 'overview',
   ordersPage: 1,
+  reportType: 'summary',
+  reportData: null,
+  detailsPage: 1,
   auditType: new URLSearchParams(window.location.search).get('type') || 'admin',
   charts: { revenue: null, mode: null },
   printersById: new Map(),
@@ -1707,18 +1710,25 @@ function renderPaymentsTable() {
 }
 
 // ============================================================================
-// PAGE: REPORTS & EXPORTS
+// PAGE: REPORTS & EXPORTS (SUMMARY + DETAILS)
 // ============================================================================
 
-async function loadReports() {
-  const summaryEl = document.getElementById('reportSummaryContent');
-  if (summaryEl) {
-    summaryEl.innerHTML = `<div class="col-12">${loadingBlockHtml('Generating sales report...')}</div>`;
-  }
-  const from = document.getElementById('repFromDate')?.value || '2020-01-01';
-  const to = document.getElementById('repToDate')?.value || '2099-12-31';
-  const data = await api(`/api/admin/reports?fromDate=${encodeURIComponent(from)}&toDate=${encodeURIComponent(to)}`);
+function setActiveReportType(type) {
+  state.reportType = type === 'details' ? 'details' : 'summary';
+  document.querySelectorAll('.rep-type-tab').forEach((tab) => {
+    const isMatch = tab.dataset.reportType === state.reportType;
+    tab.classList.toggle('active', isMatch);
+    tab.classList.toggle('btn-primary', isMatch);
+    tab.classList.toggle('btn-outline-primary', !isMatch);
+  });
+  document.getElementById('reportSummaryView')?.classList.toggle('d-none', state.reportType !== 'summary');
+  document.getElementById('reportDetailsView')?.classList.toggle('d-none', state.reportType !== 'details');
+}
+
+function renderReportSummary(data) {
   const sum = data.summary || {};
+  const pmRows = data.paymentMethodWise || [];
+  const monRows = data.monthlySales || [];
 
   document.getElementById('reportSummaryContent').innerHTML = `
     <div class="col-12">
@@ -1731,14 +1741,14 @@ async function loadReports() {
         </div>
         <div class="col-6 col-lg-3">
           <div class="ad-kpi-card accent-slate">
-            <div class="ad-kpi-label">Pages Printed</div>
-            <div class="ad-kpi-val">${esc(sum.total_pages || 0)}</div>
+            <div class="ad-kpi-label">Pages / Sheets</div>
+            <div class="ad-kpi-val">${esc(sum.total_pages || 0)}p / ${esc(sum.total_sheets || 0)}s</div>
           </div>
         </div>
         <div class="col-6 col-lg-3">
-          <div class="ad-kpi-card accent-slate">
-            <div class="ad-kpi-label">Sheets Used</div>
-            <div class="ad-kpi-val">${esc(sum.total_sheets || 0)}</div>
+          <div class="ad-kpi-card accent-amber">
+            <div class="ad-kpi-label">Taxable / GST</div>
+            <div class="ad-kpi-val" style="font-size:1.2rem;">₹${esc(sum.total_taxable || '0.00')} <span class="fs-6 text-muted fw-semibold">+ ₹${esc(sum.total_gst || '0.00')}</span></div>
           </div>
         </div>
         <div class="col-6 col-lg-3">
@@ -1749,40 +1759,226 @@ async function loadReports() {
         </div>
       </div>
     </div>
-    <div class="col-md-6">
+
+    <div class="col-md-4">
+      <div class="ad-panel h-100">
+        <h6 class="fw-bold mb-3">Payment Method Summary</h6>
+        <div class="table-responsive">
+          <table class="table table-sm table-hover mb-0">
+            <thead><tr><th>Method</th><th class="text-end">Orders</th><th class="text-end">Revenue</th></tr></thead>
+            <tbody>${pmRows.map((r) => `<tr><td class="fw-semibold">${esc(r.method_label || r.payment_method)}</td><td class="text-end">${r.orders_count}</td><td class="text-end fw-bold">₹${esc(r.revenue_total)}</td></tr>`).join('') || '<tr><td colspan="3" class="text-muted text-center py-3">No sales data</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-md-4">
       <div class="ad-panel h-100">
         <h6 class="fw-bold mb-3">Printer-Wise Sales</h6>
         <div class="table-responsive">
           <table class="table table-sm table-hover mb-0">
-            <thead><tr><th>Printer</th><th>Orders</th><th>Pages</th><th>Revenue</th></tr></thead>
-            <tbody>${data.printerWise.map((r) => `<tr><td class="fw-semibold">${esc(r.printer_name)}</td><td>${r.orders_count}</td><td>${r.pages_printed}</td><td class="fw-bold">₹${esc(r.revenue_total)}</td></tr>`).join('') || '<tr><td colspan="4" class="text-muted text-center py-3">No sales data for selected range</td></tr>'}</tbody>
+            <thead><tr><th>Printer</th><th class="text-end">Orders</th><th class="text-end">Pages</th><th class="text-end">Revenue</th></tr></thead>
+            <tbody>${(data.printerWise || []).map((r) => `<tr><td class="fw-semibold">${esc(r.printer_name)}</td><td class="text-end">${r.orders_count}</td><td class="text-end">${r.pages_printed}</td><td class="text-end fw-bold">₹${esc(r.revenue_total)}</td></tr>`).join('') || '<tr><td colspan="4" class="text-muted text-center py-3">No sales data</td></tr>'}</tbody>
           </table>
         </div>
       </div>
     </div>
-    <div class="col-md-6">
+
+    <div class="col-md-4">
       <div class="ad-panel h-100">
         <h6 class="fw-bold mb-3">Color vs B&amp;W Summary</h6>
         <div class="table-responsive">
           <table class="table table-sm table-hover mb-0">
-            <thead><tr><th>Mode</th><th>Orders</th><th>Pages</th><th>Revenue</th></tr></thead>
-            <tbody>${data.colorVsBw.map((r) => `<tr><td><span class="badge bg-${r.color_mode === 'color' ? 'info text-dark' : 'dark'}">${esc(r.color_mode.toUpperCase())}</span></td><td>${r.orders_count}</td><td>${r.pages_printed}</td><td class="fw-bold">₹${esc(r.revenue_total)}</td></tr>`).join('') || '<tr><td colspan="4" class="text-muted text-center py-3">No sales data for selected range</td></tr>'}</tbody>
+            <thead><tr><th>Mode</th><th class="text-end">Orders</th><th class="text-end">Pages</th><th class="text-end">Revenue</th></tr></thead>
+            <tbody>${(data.colorVsBw || []).map((r) => `<tr><td><span class="badge bg-${r.color_mode === 'color' ? 'info text-dark' : 'dark'}">${esc(String(r.color_mode || '').toUpperCase())}</span></td><td class="text-end">${r.orders_count}</td><td class="text-end">${r.pages_printed}</td><td class="text-end fw-bold">₹${esc(r.revenue_total)}</td></tr>`).join('') || '<tr><td colspan="4" class="text-muted text-center py-3">No sales data</td></tr>'}</tbody>
           </table>
         </div>
       </div>
     </div>
+
+    ${monRows.length > 0 ? `
+    <div class="col-12">
+      <div class="ad-panel">
+        <h6 class="fw-bold mb-3">Monthly Sales Summary</h6>
+        <div class="table-responsive">
+          <table class="table table-sm table-hover mb-0">
+            <thead><tr><th>Month</th><th class="text-end">Orders</th><th class="text-end">Pages</th><th class="text-end">Sheets</th><th class="text-end">Taxable</th><th class="text-end">GST</th><th class="text-end">Total Revenue</th></tr></thead>
+            <tbody>${monRows.map((r) => `<tr><td class="fw-semibold">${esc(r.sale_month)}</td><td class="text-end">${r.orders_count}</td><td class="text-end">${r.pages_printed}</td><td class="text-end">${r.sheets_used || 0}</td><td class="text-end">₹${esc(r.taxable_total || '0.00')}</td><td class="text-end">₹${esc(r.gst_total || '0.00')}</td><td class="text-end fw-bold text-primary">₹${esc(r.revenue_total)}</td></tr>`).join('')}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>` : ''}
+
     <div class="col-12">
       <div class="ad-panel">
         <h6 class="fw-bold mb-3">Daily Sales Ledger</h6>
         <div class="table-responsive">
           <table class="table table-sm table-hover mb-0">
-            <thead><tr><th>Date</th><th>Orders</th><th>Pages</th><th>Taxable</th><th>GST</th><th>Total Revenue</th></tr></thead>
-            <tbody>${data.dailySales.map((r) => `<tr><td>${new Date(r.sale_date).toISOString().slice(0, 10)}</td><td>${r.orders_count}</td><td>${r.pages_printed}</td><td>₹${esc(r.taxable_total)}</td><td>₹${esc(r.gst_total)}</td><td class="fw-bold text-primary">₹${esc(r.revenue_total)}</td></tr>`).join('') || '<tr><td colspan="6" class="text-muted text-center py-3">No sales in selected date range</td></tr>'}</tbody>
+            <thead><tr><th>Date</th><th class="text-end">Orders</th><th class="text-end">Pages</th><th class="text-end">Sheets</th><th class="text-end">Taxable</th><th class="text-end">GST</th><th class="text-end">Total Revenue</th></tr></thead>
+            <tbody>${(data.dailySales || []).map((r) => `<tr><td>${esc(new Date(r.sale_date).toISOString().slice(0, 10))}</td><td class="text-end">${r.orders_count}</td><td class="text-end">${r.pages_printed}</td><td class="text-end">${r.sheets_used || 0}</td><td class="text-end">₹${esc(r.taxable_total)}</td><td class="text-end">₹${esc(r.gst_total)}</td><td class="text-end fw-bold text-primary">₹${esc(r.revenue_total)}</td></tr>`).join('') || '<tr><td colspan="7" class="text-muted text-center py-3">No sales in selected date range</td></tr>'}</tbody>
           </table>
         </div>
       </div>
     </div>
   `;
+}
+
+function renderReportDetails() {
+  const orders = state.reportData?.detailedOrders || [];
+  const search = (document.getElementById('detailsSearchInput')?.value || '').trim().toLowerCase();
+  const methodFilter = document.getElementById('detailsMethodFilter')?.value || '';
+  const colorFilter = document.getElementById('detailsColorFilter')?.value || '';
+
+  const filtered = orders.filter((o) => {
+    if (colorFilter && o.color_mode !== colorFilter) return false;
+    if (methodFilter) {
+      if (methodFilter === 'razorpay') {
+        if (['cash_counter', 'upi_counter'].includes(o.payment_method)) return false;
+      } else if (o.payment_method !== methodFilter) {
+        return false;
+      }
+    }
+    if (search) {
+      const hay = [
+        o.order_number,
+        o.order_uuid,
+        o.customer_name,
+        o.customer_phone,
+        o.original_filename,
+        o.printer_name,
+        o.payment_ref,
+        o.gateway_order_id,
+        o.source_barcode_code,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+
+  const totPages = filtered.reduce((a, o) => a + Number(o.printable_pages || 0), 0);
+  const totSheets = filtered.reduce((a, o) => a + Number(o.physical_sheets || 0), 0);
+  const totTaxable = filtered.reduce((a, o) => a + Number(o.taxable_amount || 0), 0);
+  const totGst = filtered.reduce((a, o) => a + Number(o.gst_amount || 0), 0);
+  const totRev = filtered.reduce((a, o) => a + Number(o.total_amount || 0), 0);
+
+  const statsEl = document.getElementById('reportDetailsStatsBar');
+  if (statsEl) {
+    statsEl.innerHTML = `
+      <div class="col-6 col-lg-3">
+        <div class="ad-kpi-card">
+          <div class="ad-kpi-label">Matching Orders</div>
+          <div class="ad-kpi-val">${filtered.length}</div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="ad-kpi-card accent-slate">
+          <div class="ad-kpi-label">Pages / Sheets</div>
+          <div class="ad-kpi-val">${totPages}p / ${totSheets}s</div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="ad-kpi-card accent-amber">
+          <div class="ad-kpi-label">Taxable / GST</div>
+          <div class="ad-kpi-val" style="font-size:1.2rem;">₹${totTaxable.toFixed(2)} <span class="fs-6 text-muted fw-semibold">+ ₹${totGst.toFixed(2)}</span></div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="ad-kpi-card accent-emerald">
+          <div class="ad-kpi-label">Filtered Total</div>
+          <div class="ad-kpi-val">₹${totRev.toFixed(2)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  const pageSize = 50;
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  state.detailsPage = Math.min(Math.max(1, state.detailsPage), totalPages);
+  const start = (state.detailsPage - 1) * pageSize;
+  const slice = filtered.slice(start, start + pageSize);
+
+  const tbody = document.getElementById('reportDetailsTableBody');
+  if (tbody) {
+    tbody.innerHTML =
+      slice
+        .map((o) => {
+          const payBadge =
+            o.payment_method === 'cash_counter'
+              ? '<span class="badge bg-success-subtle text-success-emphasis">Cash Counter</span>'
+              : o.payment_method === 'upi_counter'
+                ? '<span class="badge bg-primary-subtle text-primary-emphasis">UPI Counter</span>'
+                : `<span class="badge bg-light text-dark border">${esc(o.payment_method_label || 'Razorpay')}</span>`;
+          const modeBadge =
+            o.color_mode === 'color'
+              ? '<span class="badge bg-info text-dark">COLOR</span>'
+              : '<span class="badge bg-dark">B&amp;W</span>';
+          const orderRef = o.order_number || o.order_uuid;
+          return `<tr>
+            <td class="small text-muted text-nowrap">${fmtDate(o.paid_at || o.created_at)}</td>
+            <td>
+              <a href="#" class="fw-bold text-decoration-none open-order-link" data-ref="${esc(orderRef)}">${esc(o.order_number || o.order_uuid.slice(0, 8))}</a>
+              <div>${fmtOrderBadge(o.order_status)}</div>
+            </td>
+            <td class="small">
+              <div class="fw-semibold">${esc(o.customer_name || 'Walk-in')}</div>
+              ${o.customer_phone ? `<div class="text-muted">${esc(o.customer_phone)}</div>` : ''}
+            </td>
+            <td class="small">
+              <div class="fw-semibold text-truncate" style="max-width:220px;" title="${esc(o.original_filename || '-')}">${esc(o.original_filename || '-')}</div>
+              <div class="text-muted">${modeBadge} ${esc(o.paper_size)} &bull; ${esc(o.sides)} &bull; ${o.copies}x &bull; pg:${esc(o.page_range_spec || 'all')}</div>
+            </td>
+            <td class="small">${esc(o.printer_name || 'Unassigned')}</td>
+            <td class="small text-end text-nowrap">${o.printable_pages}p / ${o.physical_sheets}s</td>
+            <td class="small">
+              <div>${payBadge}</div>
+              ${o.payment_ref ? `<code class="small text-muted">${esc(o.payment_ref)}</code>` : ''}
+            </td>
+            <td class="small text-end">₹${esc(o.taxable_amount)}</td>
+            <td class="small text-end">₹${esc(o.gst_amount)}</td>
+            <td class="fw-bold text-end text-primary text-nowrap">₹${esc(o.total_amount)}</td>
+          </tr>`;
+        })
+        .join('') || '<tr><td colspan="10" class="text-muted text-center py-4">No matching paid orders found for selected filters.</td></tr>';
+  }
+
+  const infoEl = document.getElementById('detailsPaginationInfo');
+  if (infoEl) {
+    infoEl.textContent = `Page ${state.detailsPage} of ${totalPages} (${filtered.length} matching orders)`;
+  }
+  const prevBtn = document.getElementById('btnDetailsPrev');
+  const nextBtn = document.getElementById('btnDetailsNext');
+  if (prevBtn) prevBtn.disabled = state.detailsPage <= 1;
+  if (nextBtn) nextBtn.disabled = state.detailsPage >= totalPages;
+}
+
+async function loadReports() {
+  const summaryEl = document.getElementById('reportSummaryContent');
+  if (summaryEl) {
+    summaryEl.innerHTML = `<div class="col-12">${loadingBlockHtml('Generating summary & details reports...')}</div>`;
+  }
+  const fromVal = document.getElementById('repFromDate')?.value || '';
+  const toVal = document.getElementById('repToDate')?.value || '';
+  const from = fromVal || '2000-01-01';
+  const to = toVal || '2099-12-31';
+
+  const periodBadge = document.getElementById('repPeriodBadge');
+  if (periodBadge) {
+    periodBadge.textContent = fromVal || toVal ? `${fromVal || '...'} to ${toVal || '...'}` : 'All Time';
+  }
+
+  const data = await api(`/api/admin/reports?type=all&fromDate=${encodeURIComponent(from)}&toDate=${encodeURIComponent(to)}`);
+  state.reportData = data;
+  state.detailsPage = 1;
+
+  const badge = document.getElementById('detailsCountBadge');
+  if (badge) badge.textContent = String((data.detailedOrders || []).length);
+
+  renderReportSummary(data);
+  renderReportDetails();
+  setActiveReportType(state.reportType);
 }
 
 // ============================================================================

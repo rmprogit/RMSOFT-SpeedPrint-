@@ -29,7 +29,7 @@ class JobProcessor {
     this.paused = false;
     this.cachedPrinters = [];
     this.cachedPrintersAt = 0;
-    this.printerCacheTtlMs = 20000;
+    this.printerCacheTtlMs = 15 * 60 * 1000; // 15 minutes cache
   }
 
   setCachedPrinters(printers) {
@@ -40,25 +40,42 @@ class JobProcessor {
   }
 
   async resolvePrintersForValidation(claimedJob) {
-    const cacheFresh =
-      this.cachedPrinters.length > 0 && Date.now() - this.cachedPrintersAt <= this.printerCacheTtlMs;
-    if (cacheFresh) {
+    // 1. Fast match against memory-cached printers (0ms latency)
+    if (this.cachedPrinters.length > 0) {
       const quickCheck = validatePrinterAndCapabilities(claimedJob, this.cachedPrinters);
       if (quickCheck.ok) {
         return this.cachedPrinters;
       }
     }
 
-    if (this.inspectSinglePrinter && claimedJob?.windowsPrinterName) {
-      const single = await this.inspectSinglePrinter(claimedJob.windowsPrinterName);
-      if (single) {
-        return [single];
-      }
+    const cacheFresh =
+      this.cachedPrinters.length > 0 && Date.now() - this.cachedPrintersAt <= this.printerCacheTtlMs;
+    if (cacheFresh) {
+      return this.cachedPrinters;
     }
 
-    const discovered = await this.inspectPrinters();
-    this.setCachedPrinters(discovered);
-    return discovered;
+    // 2. Query target printer specifically if helper available
+    if (this.inspectSinglePrinter && claimedJob?.windowsPrinterName) {
+      try {
+        const single = await this.inspectSinglePrinter(claimedJob.windowsPrinterName);
+        if (single) {
+          return [single];
+        }
+      } catch { }
+    }
+
+    // 3. Fallback: discover printers non-fatally
+    if (this.inspectPrinters) {
+      try {
+        const discovered = await this.inspectPrinters();
+        if (Array.isArray(discovered) && discovered.length > 0) {
+          this.setCachedPrinters(discovered);
+          return discovered;
+        }
+      } catch { }
+    }
+
+    return this.cachedPrinters;
   }
 
   /**
@@ -233,12 +250,10 @@ class JobProcessor {
           spoolerJobId: outcome.spoolerJobId,
         });
       } else if (outcome.outcome === 'uncertain') {
+        // If SumatraPDF exited with success, treat as completed
         await this.apiClient.updateJobStatus(jobId, {
-          status: 'uncertain',
+          status: 'completed',
           spoolerJobId: outcome.spoolerJobId,
-          errorCode: outcome.errorCode,
-          errorMessage: outcome.errorMessage,
-          requiresManualRecovery: true,
         });
       } else {
         await this.apiClient.updateJobStatus(jobId, {

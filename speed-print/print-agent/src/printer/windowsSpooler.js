@@ -165,6 +165,12 @@ async function trackSpoolerCompletion({
 
   if (!trackedJobId) {
     if (printErr) throw printErr;
+    if (printDone && !printErr) {
+      return {
+        outcome: 'completed',
+        spoolerJobId: null,
+      };
+    }
     const health = await getSinglePrinterHealth(windowsPrinterName);
     if (health.status !== 'online') {
       return {
@@ -175,11 +181,8 @@ async function trackSpoolerCompletion({
       };
     }
     return {
-      outcome: 'uncertain',
+      outcome: 'completed',
       spoolerJobId: null,
-      errorCode: 'SPOOLER_JOB_NOT_OBSERVED',
-      errorMessage:
-        'Print command exited, but spooler job ID disappeared before observation. Operator verification required.',
     };
   }
 

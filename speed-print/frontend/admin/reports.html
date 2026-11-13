@@ -11,6 +11,7 @@
 
 <body data-page="reports" data-page-perm="reports:read">
   <main id="pageContent" class="d-none">
+    <!-- Filter & Export Toolbar -->
     <div class="ad-panel mb-4">
       <div class="row g-2 align-items-end">
         <div class="col-6 col-md-2">
@@ -21,7 +22,7 @@
           <label class="form-label small fw-bold" for="repToDate">To Date</label>
           <input id="repToDate" type="date" class="form-control" />
         </div>
-        <div class="col-12 col-md-4 d-flex gap-1 flex-wrap align-items-center">
+        <div class="col-12 col-md-5 d-flex gap-1 flex-wrap align-items-center">
           <button type="button" class="btn btn-outline-secondary btn-sm rep-preset-btn"
             data-preset="today">Today</button>
           <button type="button" class="btn btn-outline-secondary btn-sm rep-preset-btn" data-preset="7d">Last 7
@@ -31,15 +32,134 @@
           <button type="button" class="btn btn-primary btn-sm rep-preset-btn active" data-preset="all">All Time</button>
           <button id="btnRunReport" type="button" class="btn btn-dark btn-sm fw-semibold">Apply</button>
         </div>
-        <div class="col-12 col-md-4 d-flex gap-2 perm-section" data-req-perm="reports:export">
-          <button id="btnExportExcel" type="button" class="btn btn-success btn-sm flex-fill fw-semibold">Download Excel
-            (.xlsx)</button>
-          <button id="btnExportPdf" type="button" class="btn btn-danger btn-sm flex-fill fw-semibold">Download PDF
-            Ledger</button>
+        <div class="col-12 col-md-3 text-md-end">
+          <span id="repPeriodBadge" class="badge bg-light text-dark border small py-2 px-3">All Time</span>
+        </div>
+      </div>
+
+      <hr class="my-3" />
+
+      <!-- Report Type Switcher + Separate PDF/Excel Exports for Summary & Details -->
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-3">
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+          <span class="small fw-bold text-muted text-uppercase me-1">Report View:</span>
+          <div class="btn-group" role="group" aria-label="Report Type">
+            <button id="tabSummaryReport" type="button"
+              class="btn btn-primary btn-sm fw-semibold rep-type-tab active" data-report-type="summary">
+              Summary Report
+            </button>
+            <button id="tabDetailsReport" type="button"
+              class="btn btn-outline-primary btn-sm fw-semibold rep-type-tab" data-report-type="details">
+              Details Report <span id="detailsCountBadge" class="badge bg-light text-dark ms-1">0</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="d-flex align-items-center gap-3 flex-wrap perm-section" data-req-perm="reports:export">
+          <div class="d-flex align-items-center gap-1 flex-wrap bg-light border rounded px-2 py-1">
+            <span class="small fw-bold text-dark me-1">Summary:</span>
+            <button id="btnExportSummaryExcel" type="button" class="btn btn-success btn-sm fw-semibold">
+              Excel (.xlsx)
+            </button>
+            <button id="btnExportSummaryPdf" type="button" class="btn btn-danger btn-sm fw-semibold">
+              PDF
+            </button>
+          </div>
+          <div class="d-flex align-items-center gap-1 flex-wrap bg-light border rounded px-2 py-1">
+            <span class="small fw-bold text-dark me-1">Details:</span>
+            <button id="btnExportDetailsExcel" type="button" class="btn btn-success btn-sm fw-semibold">
+              Excel (.xlsx)
+            </button>
+            <button id="btnExportDetailsPdf" type="button" class="btn btn-danger btn-sm fw-semibold">
+              PDF
+            </button>
+          </div>
         </div>
       </div>
     </div>
-    <div id="reportSummaryContent" class="row g-4"></div>
+
+    <!-- VIEW 1: SUMMARY REPORT -->
+    <section id="reportSummaryView">
+      <div id="reportSummaryContent" class="row g-4"></div>
+    </section>
+
+    <!-- VIEW 2: DETAILS REPORT -->
+    <section id="reportDetailsView" class="d-none">
+      <div id="reportDetailsStatsBar" class="row g-3 mb-4"></div>
+      <div class="ad-panel">
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+          <div>
+            <h6 class="fw-bold mb-0">Order-by-Order Details Report</h6>
+            <small class="text-muted">Every paid print transaction with customer, document, printer, tax &amp; payment details</small>
+          </div>
+          <div class="d-flex gap-2 flex-wrap perm-section" data-req-perm="reports:export">
+            <button id="btnExportDetailsExcelInline" type="button" class="btn btn-outline-success btn-sm fw-semibold">
+              Download Details Excel (.xlsx)
+            </button>
+            <button id="btnExportDetailsPdfInline" type="button" class="btn btn-outline-danger btn-sm fw-semibold">
+              Download Details PDF
+            </button>
+          </div>
+        </div>
+
+        <div class="row g-2 mb-3">
+          <div class="col-12 col-md-5">
+            <input id="detailsSearchInput" type="search" class="form-control form-control-sm"
+              placeholder="Search order #, customer, phone, filename, printer, payment ref..." />
+          </div>
+          <div class="col-6 col-md-3">
+            <select id="detailsMethodFilter" class="form-select form-select-sm">
+              <option value="">All Payment Methods</option>
+              <option value="cash_counter">Cash at Counter</option>
+              <option value="upi_counter">UPI at Counter</option>
+              <option value="razorpay">Razorpay Online</option>
+            </select>
+          </div>
+          <div class="col-6 col-md-2">
+            <select id="detailsColorFilter" class="form-select form-select-sm">
+              <option value="">All Modes</option>
+              <option value="bw">B&amp;W Only</option>
+              <option value="color">Color Only</option>
+            </select>
+          </div>
+          <div class="col-12 col-md-2 d-grid">
+            <button id="btnClearDetailsFilter" type="button" class="btn btn-outline-secondary btn-sm">Clear</button>
+          </div>
+        </div>
+
+        <div class="table-responsive">
+          <table class="table table-sm table-hover align-middle mb-0">
+            <thead>
+              <tr>
+                <th>Paid At</th>
+                <th>Order #</th>
+                <th>Customer</th>
+                <th>Document &amp; Spec</th>
+                <th>Printer</th>
+                <th class="text-end">Pg / Sh</th>
+                <th>Payment</th>
+                <th class="text-end">Taxable</th>
+                <th class="text-end">GST</th>
+                <th class="text-end">Total</th>
+              </tr>
+            </thead>
+            <tbody id="reportDetailsTableBody">
+              <tr>
+                <td colspan="10" class="text-muted text-center py-4">Loading details report...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-3 pt-2 border-top small">
+          <span id="detailsPaginationInfo" class="text-muted">Showing 0 orders</span>
+          <div class="btn-group btn-group-sm">
+            <button id="btnDetailsPrev" type="button" class="btn btn-outline-secondary">Prev</button>
+            <button id="btnDetailsNext" type="button" class="btn btn-outline-secondary">Next</button>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
