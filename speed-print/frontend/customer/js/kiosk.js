@@ -602,41 +602,45 @@ function updateKioskPayButtons(canPay) {
 function openKioskCashConfirmModal() {
   if (!state.orderUuid || state.isPaymentBusy) return;
   const calc = state.latestCalculation;
-  if (!calc || !calc.breakdown) {
-    showAlert('Please wait for price calculation to finish.', 'warning');
-    return;
-  }
+  const b = calc?.breakdown;
+  const totalAmount = b?.totalAmount || '';
+
   const modalEl = document.getElementById('kioskCashConfirmModal');
-  if (!modalEl) {
-    startKioskCashPayment();
-    return;
-  }
-
-  const b = calc.breakdown;
-  const amountEl = document.getElementById('kioskModalCashAmount');
-  const summaryEl = document.getElementById('kioskModalCashSummary');
-  if (amountEl) {
-    amountEl.textContent = `\u20B9${b.totalAmount}`;
-  }
-  if (summaryEl) {
-    const pages = b.printablePages || 1;
-    const copies = b.copies || 1;
-    const color = b.colorMode === 'color' ? 'Full Color' : 'Black & White';
-    const sides = b.sides === 'double' ? 'Double Side' : 'Single Side';
-    summaryEl.textContent = `${pages} Page(s) \u2022 ${copies} Cop${copies > 1 ? 'ies' : 'y'} \u2022 ${color} \u2022 ${sides}`;
-  }
-
-  if (window.bootstrap?.Modal) {
-    const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
-    modal.show();
-  } else {
-    if (confirm(`Confirm cash payment of \u20B9${b.totalAmount} at counter to print?`)) {
-      startKioskCashPayment();
+  if (modalEl) {
+    const amountEl = document.getElementById('kioskModalCashAmount');
+    const summaryEl = document.getElementById('kioskModalCashSummary');
+    if (amountEl && totalAmount) {
+      amountEl.textContent = `\u20B9${totalAmount}`;
     }
+    if (summaryEl && b) {
+      const pages = b.printablePages || 1;
+      const copies = b.copies || 1;
+      const color = b.colorMode === 'color' ? 'Full Color' : 'Black & White';
+      const sides = b.sides === 'double' ? 'Double Side' : 'Single Side';
+      summaryEl.textContent = `${pages} Page(s) \u2022 ${copies} Cop${copies > 1 ? 'ies' : 'y'} \u2022 ${color} \u2022 ${sides}`;
+    }
+
+    if (window.bootstrap?.Modal) {
+      try {
+        const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+        modal.show();
+        return;
+      } catch (e) {
+        console.warn('Bootstrap modal failed to show, using fallback confirm', e);
+      }
+    }
+  }
+
+  const promptMsg = totalAmount
+    ? `Confirm cash payment of \u20B9${totalAmount} at counter to print?`
+    : `Confirm cash payment at counter to print your document?`;
+  if (confirm(promptMsg)) {
+    startKioskCashPayment();
   }
 }
 
 function renderPriceBreakdown(data) {
+  state.latestCalculation = data;
   const b = data.breakdown;
   const compat = data.printerCompatibility;
   els.pageRangeHint.textContent = `Selected: ${b.selectedPageCount} page(s) (${b.pageRangeSpec})`;
@@ -1269,8 +1273,10 @@ function bindEvents() {
     btnConfirmKioskCash.addEventListener('click', () => {
       const modalEl = document.getElementById('kioskCashConfirmModal');
       if (modalEl && window.bootstrap?.Modal) {
-        const modal = bootstrap.Modal.getInstance(modalEl);
-        if (modal) modal.hide();
+        try {
+          const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+          modal.hide();
+        } catch {}
       }
       startKioskCashPayment();
     });

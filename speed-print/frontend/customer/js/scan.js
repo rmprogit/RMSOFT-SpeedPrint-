@@ -36,6 +36,7 @@ const state = {
   settings: {},
   pricing: [],
   printers: [],
+  latestCalculation: null,
   paymentCapabilities: {
     razorpayConfigured: false,
     razorpayMode: 'unconfigured',
@@ -112,9 +113,11 @@ function clearAllPayBtnLoading() {
 
 function showAlert(message, type = 'danger') {
   const el = document.getElementById('scanAlert');
+  if (!el) return;
   el.textContent = message;
   el.className = `alert alert-${type}`;
   el.classList.remove('d-none');
+  el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 function hideAlert() {
@@ -357,37 +360,40 @@ function updatePaymentButtonsState(canPay) {
 function openScanCashConfirmModal() {
   if (!state.orderUuid || state.isPaymentBusy) return;
   const calc = state.latestCalculation;
-  if (!calc || !calc.breakdown) {
-    showAlert('Please wait for price calculation to complete.', 'warning');
-    return;
-  }
+  const b = calc?.breakdown;
+  const totalAmount = b?.totalAmount || '';
+
   const modalEl = document.getElementById('scanCashConfirmModal');
-  if (!modalEl) {
-    startCashCounterPayment();
-    return;
-  }
-
-  const b = calc.breakdown;
-  const amountEl = document.getElementById('scanModalCashAmount');
-  const summaryEl = document.getElementById('scanModalCashSummary');
-  if (amountEl) {
-    amountEl.textContent = `\u20B9${b.totalAmount}`;
-  }
-  if (summaryEl) {
-    const pages = b.printablePages || 1;
-    const copies = b.copies || 1;
-    const color = b.colorMode === 'color' ? 'Full Color' : 'Black & White';
-    const sides = b.sides === 'double' ? 'Double Side' : 'Single Side';
-    summaryEl.textContent = `${pages} Page(s) \u2022 ${copies} Cop${copies > 1 ? 'ies' : 'y'} \u2022 ${color} \u2022 ${sides}`;
-  }
-
-  if (window.bootstrap?.Modal) {
-    const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
-    modal.show();
-  } else {
-    if (confirm(`Confirm cash payment of \u20B9${b.totalAmount} at counter to print?`)) {
-      startCashCounterPayment();
+  if (modalEl) {
+    const amountEl = document.getElementById('scanModalCashAmount');
+    const summaryEl = document.getElementById('scanModalCashSummary');
+    if (amountEl && totalAmount) {
+      amountEl.textContent = `\u20B9${totalAmount}`;
     }
+    if (summaryEl && b) {
+      const pages = b.printablePages || 1;
+      const copies = b.copies || 1;
+      const color = b.colorMode === 'color' ? 'Full Color' : 'Black & White';
+      const sides = b.sides === 'double' ? 'Double Side' : 'Single Side';
+      summaryEl.textContent = `${pages} Page(s) \u2022 ${copies} Cop${copies > 1 ? 'ies' : 'y'} \u2022 ${color} \u2022 ${sides}`;
+    }
+
+    if (window.bootstrap?.Modal) {
+      try {
+        const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+        modal.show();
+        return;
+      } catch (e) {
+        console.warn('Bootstrap modal failed to show, falling back to confirm', e);
+      }
+    }
+  }
+
+  const promptMsg = totalAmount
+    ? `Confirm cash payment of \u20B9${totalAmount} at counter to print?`
+    : `Confirm cash payment at counter to print your document?`;
+  if (confirm(promptMsg)) {
+    startCashCounterPayment();
   }
 }
 
@@ -885,6 +891,7 @@ async function refreshPrice() {
 }
 
 function renderPriceBreakdown(data) {
+  state.latestCalculation = data;
   const b = data.breakdown;
   const compat = data.printerCompatibility || { available: true };
   const warnEl = document.getElementById('scanPrinterWarning');
@@ -1490,8 +1497,10 @@ function bindEvents() {
     btnConfirmScanCash.addEventListener('click', () => {
       const modalEl = document.getElementById('scanCashConfirmModal');
       if (modalEl && window.bootstrap?.Modal) {
-        const modal = bootstrap.Modal.getInstance(modalEl);
-        if (modal) modal.hide();
+        try {
+          const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+          modal.hide();
+        } catch {}
       }
       startCashCounterPayment();
     });
