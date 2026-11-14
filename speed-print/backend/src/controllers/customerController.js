@@ -198,8 +198,8 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
       ? pdfMeta.detectedPaperSize
       : 'A4';
     const defaultPaperSize = sourceBarcode ? sourceBarcode.paper_size : detectedPaperSize;
-    const defaultColorMode = sourceBarcode ? sourceBarcode.color_mode : 'bw';
-    const defaultSides = sourceBarcode ? sourceBarcode.sides : 'single';
+    const defaultColorMode = (sourceBarcode?.color_mode === 'all' || !sourceBarcode?.color_mode) ? 'bw' : sourceBarcode.color_mode;
+    const defaultSides = (sourceBarcode?.sides === 'all' || !sourceBarcode?.sides) ? 'single' : sourceBarcode.sides;
     const defaultCopies = sourceBarcode ? Number(sourceBarcode.copies || 1) : 1;
     const assignedPrinterId = sourceBarcode?.assigned_printer_id || null;
 

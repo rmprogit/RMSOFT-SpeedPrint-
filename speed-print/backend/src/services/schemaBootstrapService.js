@@ -94,7 +94,7 @@ async function ensureCoreSchemaAndAdminSeed() {
  * Ensures core schema, migration 003 tables/columns, stored_documents table, and default settings exist cleanly at boot
  * even if deployed to a fresh database or started without running `npm run migrate`.
  */
-const SCHEMA_BOOTSTRAP_VERSION = 'v1';
+const SCHEMA_BOOTSTRAP_VERSION = 'v2';
 
 async function ensureExtendedSchema() {
   try {
@@ -228,14 +228,6 @@ async function ensureExtendedSchema() {
       `).catch(() => { })
     );
 
-    ddlTasks.push(
-      db.query(`
-        ALTER TABLE print_barcodes
-        MODIFY COLUMN color_mode ENUM('bw', 'color', 'all') NOT NULL DEFAULT 'bw',
-        MODIFY COLUMN sides ENUM('single', 'double', 'all') NOT NULL DEFAULT 'single'
-      `).catch(() => {})
-    );
-
     const allSettings = [
       ...DEFAULT_EXTENDED_SETTINGS,
       ['schema_bootstrap_version', SCHEMA_BOOTSTRAP_VERSION, 'string', 'Internal schema bootstrap marker', 0],
@@ -244,8 +236,9 @@ async function ensureExtendedSchema() {
     const flatParams = allSettings.flat();
     ddlTasks.push(
       db.query(
-        `INSERT IGNORE INTO system_settings (setting_key, setting_value, value_type, description, is_public)
-         VALUES ${placeholders}`,
+        `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public)
+         VALUES ${placeholders}
+         ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
         flatParams
       )
     );
