@@ -16,16 +16,17 @@ async function requireAgentAuth(req, res, next) {
     }
 
     const tokenHash = sha256Hex(rawToken);
+    const tokenHashWithSpace = sha256Hex(rawToken + ' ');
     const now = Date.now();
-    const cached = agentAuthCache.get(tokenHash);
+    const cached = agentAuthCache.get(tokenHash) || agentAuthCache.get(tokenHashWithSpace);
     if (cached && now < cached.expiresAt) {
       req.agent = cached.agent;
       return next();
     }
 
     const rows = await db.query(
-      'SELECT * FROM printer_agents WHERE token_hash = ? LIMIT 1',
-      [tokenHash]
+      'SELECT * FROM printer_agents WHERE token_hash IN (?, ?) LIMIT 1',
+      [tokenHash, tokenHashWithSpace]
     );
 
     if (rows.length === 0) {

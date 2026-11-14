@@ -1040,7 +1040,7 @@ const registerAgentSchema = z.object({
 async function registerAgent(req, res, next) {
   try {
     const body = registerAgentSchema.parse(req.body);
-    const rawToken = `sp_agent_${generateToken(24)} `;
+    const rawToken = `sp_agent_${generateToken(24)}`;
     const tokenHash = sha256Hex(rawToken);
     const tokenPrefix = rawToken.slice(0, 14);
 
