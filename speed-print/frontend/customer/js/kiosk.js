@@ -520,31 +520,24 @@ async function refreshPrice() {
 
 function updateKioskPayButtons(canPay) {
   const caps = state.paymentCapabilities || {};
-  const rzpEnabled = Boolean(caps.razorpayConfigured);
   const cashEnabled = caps.cashCounterEnabled !== false;
-  const upiEnabled = Boolean(caps.upiFallbackEnabled);
 
-  if (rzpEnabled) {
-    els.btnProceedToPay.className = 'btn btn-success sp-btn-xl w-100';
-    els.btnProceedToPay.textContent = 'Proceed to Razorpay Payment \u2192';
-    els.btnProceedToPay.disabled = !canPay;
-    els.btnProceedToPay.classList.remove('d-none');
-  } else if (cashEnabled || upiEnabled) {
-    els.btnProceedToPay.classList.add('d-none');
-    els.btnProceedToPay.disabled = true;
-  } else {
-    els.btnProceedToPay.className = 'btn btn-secondary sp-btn-xl w-100';
-    els.btnProceedToPay.textContent = 'Payment Gateway Not Configured (Configure in Admin)';
-    els.btnProceedToPay.disabled = true;
-    els.btnProceedToPay.classList.remove('d-none');
+  // Razorpay is shown as temporarily offline / disabled
+  els.btnProceedToPay.className = 'btn btn-outline-secondary sp-btn-xl w-100 text-muted opacity-75';
+  els.btnProceedToPay.innerHTML = '<span>Proceed to Razorpay Payment &rarr;</span> <span class="badge bg-warning text-dark ms-2 fw-semibold">Temporarily Offline</span>';
+  els.btnProceedToPay.disabled = true;
+  els.btnProceedToPay.classList.remove('d-none');
+
+  const rzpNotice = document.getElementById('kioskRzpOfflineNotice');
+  if (rzpNotice) {
+    rzpNotice.classList.remove('d-none');
   }
 
+  // Cash Counter is the primary and only active payment method
   if (els.btnProceedCash) {
     if (cashEnabled) {
       els.btnProceedCash.classList.remove('d-none');
-      els.btnProceedCash.className = rzpEnabled
-        ? 'btn btn-outline-dark sp-btn-xl w-100'
-        : 'btn btn-success sp-btn-xl w-100';
+      els.btnProceedCash.className = 'btn btn-success sp-btn-xl w-100';
       els.btnProceedCash.disabled = !canPay;
     } else {
       els.btnProceedCash.classList.add('d-none');
@@ -552,16 +545,46 @@ function updateKioskPayButtons(canPay) {
     }
   }
 
-  if (upiEnabled) {
-    els.btnProceedUpi.classList.remove('d-none');
-    els.btnProceedUpi.className =
-      rzpEnabled || cashEnabled
-        ? 'btn btn-outline-primary fw-bold py-2'
-        : 'btn btn-success sp-btn-xl w-100';
-    els.btnProceedUpi.disabled = !canPay;
-  } else {
+  if (els.btnProceedUpi) {
     els.btnProceedUpi.classList.add('d-none');
     els.btnProceedUpi.disabled = true;
+  }
+}
+
+function openKioskCashConfirmModal() {
+  if (!state.orderUuid || state.isPaymentBusy) return;
+  const calc = state.latestCalculation;
+  if (!calc || !calc.breakdown) {
+    showAlert('Please wait for price calculation to finish.', 'warning');
+    return;
+  }
+  const modalEl = document.getElementById('kioskCashConfirmModal');
+  if (!modalEl) {
+    startKioskCashPayment();
+    return;
+  }
+
+  const b = calc.breakdown;
+  const amountEl = document.getElementById('kioskModalCashAmount');
+  const summaryEl = document.getElementById('kioskModalCashSummary');
+  if (amountEl) {
+    amountEl.textContent = `\u20B9${b.totalAmount}`;
+  }
+  if (summaryEl) {
+    const pages = b.printablePages || 1;
+    const copies = b.copies || 1;
+    const color = b.colorMode === 'color' ? 'Full Color' : 'Black & White';
+    const sides = b.sides === 'double' ? 'Double Side' : 'Single Side';
+    summaryEl.textContent = `${pages} Page(s) \u2022 ${copies} Cop${copies > 1 ? 'ies' : 'y'} \u2022 ${color} \u2022 ${sides}`;
+  }
+
+  if (window.bootstrap?.Modal) {
+    const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+    modal.show();
+  } else {
+    if (confirm(`Confirm cash payment of \u20B9${b.totalAmount} at counter to print?`)) {
+      startKioskCashPayment();
+    }
   }
 }
 
@@ -1192,7 +1215,18 @@ function bindEvents() {
 
   els.pageRangeInput.addEventListener('input', () => debouncedRefreshPrice(300));
   els.btnProceedToPay.addEventListener('click', startPaymentFlow);
-  if (els.btnProceedCash) els.btnProceedCash.addEventListener('click', startKioskCashPayment);
+  if (els.btnProceedCash) els.btnProceedCash.addEventListener('click', openKioskCashConfirmModal);
+  const btnConfirmKioskCash = document.getElementById('btnConfirmKioskCash');
+  if (btnConfirmKioskCash) {
+    btnConfirmKioskCash.addEventListener('click', () => {
+      const modalEl = document.getElementById('kioskCashConfirmModal');
+      if (modalEl && window.bootstrap?.Modal) {
+        const modal = bootstrap.Modal.getInstance(modalEl);
+        if (modal) modal.hide();
+      }
+      startKioskCashPayment();
+    });
+  }
   const btnKioskCashCancel = document.getElementById('btnKioskCashCancel');
   if (btnKioskCashCancel) btnKioskCashCancel.addEventListener('click', cancelKioskCashSelection);
   els.btnProceedUpi.addEventListener('click', startKioskUpiPayment);

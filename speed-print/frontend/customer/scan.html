@@ -144,10 +144,14 @@
           <div id="scanUploadCard" class="sp-card p-3 p-md-4 mb-3">
             <h4 class="h5 fw-bold mb-2">Upload Your Document</h4>
             <p class="text-muted small mb-3">
-              PDF, Word (DOC/DOCX), Images &bull; Max <span id="scanMaxSizeLabel">50</span> MB &bull; File auto-deletes after printing.
+              PDF, Word (DOC/DOCX), Images &bull; Max <span id="scanMaxSizeLabel">50</span> MB &bull; File auto-deletes
+              after printing.
             </p>
-            <input id="scanPdfFileInput" type="file" accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.webp,.bmp,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/*" class="d-none" />
-            <div id="scanDropzone" class="sp-dropzone" tabindex="0" role="button" aria-label="Upload document or image file">
+            <input id="scanPdfFileInput" type="file"
+              accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.webp,.bmp,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/*"
+              class="d-none" />
+            <div id="scanDropzone" class="sp-dropzone" tabindex="0" role="button"
+              aria-label="Upload document or image file">
               <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="#1d4ed8" stroke-width="1.8"
                 class="mb-2">
                 <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
@@ -302,15 +306,56 @@
 
             <div class="small fw-bold text-uppercase text-muted mt-3 mb-2">Choose Payment Option</div>
             <div class="d-grid gap-2">
-              <button id="btnScanPayRazorpay" type="button" class="btn btn-success sp-btn-xl" disabled>
-                Pay via Razorpay &amp; Auto-Print &rarr;
+              <button id="btnScanPayRazorpay" type="button"
+                class="btn btn-outline-secondary sp-btn-xl text-muted opacity-75" disabled>
+                <span>Pay via Razorpay &amp; Auto-Print &rarr;</span>
+                <span class="badge bg-warning text-dark ms-2 fw-semibold">Temporarily Offline</span>
               </button>
-              <button id="btnScanPayCash" type="button" class="btn btn-outline-dark sp-btn-xl" disabled>
+              <div id="scanRzpOfflineNotice" class="small text-muted text-center py-1">
+                Online payment is temporarily unavailable. Please pay cash at counter.
+              </div>
+              <button id="btnScanPayCash" type="button" class="btn btn-success sp-btn-xl" disabled>
                 Pay Cash at Counter &rarr;
               </button>
               <button id="btnScanPayUpi" type="button" class="btn btn-outline-primary fw-bold py-2 d-none" disabled>
                 Pay via Shop UPI QR (Counter Auto-Print)
               </button>
+            </div>
+
+            <!-- Mobile Scan Cash Payment Confirmation Modal -->
+            <div class="modal fade" id="scanCashConfirmModal" tabindex="-1" aria-labelledby="scanCashConfirmModalLabel"
+              aria-hidden="true">
+              <div class="modal-dialog modal-dialog-centered">
+                <div class="modal-content shadow-lg border-0 rounded-4">
+                  <div class="modal-header bg-light border-0 pb-2">
+                    <h5 class="modal-title fw-bold text-dark d-flex align-items-center gap-2"
+                      id="scanCashConfirmModalLabel">
+                      <span class="badge bg-success-subtle text-success p-2 rounded-circle fs-6">&#128181;</span>
+                      Confirm Cash Payment
+                    </h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                  </div>
+                  <div class="modal-body py-4 text-center">
+                    <div class="mb-3">
+                      <div class="text-muted small text-uppercase fw-semibold">Amount to Pay at Counter</div>
+                      <div class="display-6 fw-bold text-success my-1" id="scanModalCashAmount">&#8377;0.00</div>
+                      <div class="small text-muted" id="scanModalCashSummary">-</div>
+                    </div>
+                    <div class="alert alert-info py-2 px-3 small text-start mb-0">
+                      Please pay cash at the counter. Clicking <strong>Confirm &amp; Print</strong> will send your
+                      document to the printer immediately.
+                    </div>
+                  </div>
+                  <div class="modal-footer border-0 pt-0 d-flex justify-content-between">
+                    <button type="button" class="btn btn-outline-secondary px-4 fw-semibold" data-bs-dismiss="modal">
+                      Cancel
+                    </button>
+                    <button type="button" id="btnConfirmScanCash" class="btn btn-success px-4 fw-bold shadow-sm">
+                      Confirm &amp; Print &rarr;
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <!-- Pay Cash at Counter Panel -->

@@ -4,6 +4,7 @@ const logger = require('../config/logger');
 const localPrinterService = require('./localPrinterService');
 const queueService = require('./queueService');
 const documentStorageService = require('./documentStorageService');
+const retentionService = require('./retentionService');
 const agentSocket = require('../ws/agentSocket');
 const { logPrintEvent } = require('./auditService');
 
@@ -104,6 +105,15 @@ async function finalizeLocalJobStatus(job, status, extra = {}) {
       conn,
     });
   });
+
+  if (status === 'completed' && job.order_id) {
+    retentionService.purgeOrderDocuments(job.order_id).catch((err) => {
+      logger.warn('Failed to purge order documents after local print completion', {
+        orderId: job.order_id,
+        error: err.message,
+      });
+    });
+  }
 }
 
 async function processLocalQueueTick() {

@@ -77,7 +77,7 @@ async function runCleanupPass() {
     );
   }
 
-  // 2. Completed orders past retention window (keep metadata & barcode; purge document bytes)
+  // 2. Completed orders (immediately purge document bytes after printing, keep line items & metadata)
   const expiredPaid = await db.query(
     `SELECT o.id AS order_id, o.order_uuid, i.id AS item_id, i.document_token,
             i.original_pdf_path, i.processed_pdf_path
@@ -85,9 +85,7 @@ async function runCleanupPass() {
      JOIN print_order_items i ON i.order_id = o.id
      WHERE o.order_status = 'completed'
        AND o.document_purged_at IS NULL
-       AND o.completed_at < TIMESTAMPADD(HOUR, -?, NOW())
-     LIMIT 100`,
-    [paidHours]
+     LIMIT 100`
   );
 
   for (const row of expiredPaid) {
@@ -125,7 +123,60 @@ async function runCleanupPass() {
   };
 }
 
+/**
+ * Purges document bytes (stored_documents rows and physical PDF files)
+ * immediately after physical print completion, while strictly preserving
+ * all line items, financial totals, order rows, and audit logs.
+ */
+async function purgeOrderDocuments(orderId) {
+  if (!orderId) return { purged: false };
+  try {
+    const rows = await db.query(
+      `SELECT o.id AS order_id, o.order_uuid, i.id AS item_id, i.document_token,
+              i.original_pdf_path, i.processed_pdf_path
+       FROM print_orders o
+       LEFT JOIN print_order_items i ON i.order_id = o.id
+       WHERE o.id = ? AND o.document_purged_at IS NULL`,
+      [orderId]
+    );
+    if (!rows.length) return { purged: false };
+
+    let deletedFiles = 0;
+    for (const row of rows) {
+      if (row.original_pdf_path && (await safeUnlink(row.original_pdf_path))) deletedFiles += 1;
+      if (row.processed_pdf_path && (await safeUnlink(row.processed_pdf_path))) deletedFiles += 1;
+      if (row.document_token) {
+        if (await documentStorageService.deleteStoredDocument(`upload:${row.document_token}`)) {
+          deletedFiles += 1;
+        }
+      }
+      if (row.order_uuid) {
+        if (await documentStorageService.deleteStoredDocument(`processed:${row.order_uuid}`)) {
+          deletedFiles += 1;
+        }
+      }
+      if (row.item_id) {
+        await db.query(
+          `UPDATE print_order_items SET original_pdf_path = NULL, processed_pdf_path = NULL WHERE id = ?`,
+          [row.item_id]
+        );
+      }
+    }
+    await db.query(`UPDATE print_orders SET document_purged_at = NOW() WHERE id = ?`, [orderId]);
+    logger.info('Purged documents from stored_documents and disk after printing', {
+      orderId,
+      deletedEntries: deletedFiles,
+    });
+    return { purged: true, deletedEntries: deletedFiles };
+  } catch (err) {
+    logger.warn('Failed to purge order documents after printing', { orderId, error: err.message });
+    return { purged: false, error: err.message };
+  }
+}
+
 module.exports = {
   runCleanupPass,
+  purgeOrderDocuments,
+  safeUnlink,
 };
 

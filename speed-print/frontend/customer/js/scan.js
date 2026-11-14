@@ -322,31 +322,25 @@ function updatePaymentButtonsState(canPay) {
   const cashBtn = document.getElementById('btnScanPayCash');
   const upiBtn = document.getElementById('btnScanPayUpi');
   const caps = state.paymentCapabilities || {};
-  const rzpEnabled = Boolean(caps.razorpayConfigured);
   const cashEnabled = caps.cashCounterEnabled !== false;
-  const upiEnabled = Boolean(caps.upiFallbackEnabled);
 
-  if (rzpEnabled) {
-    rzpBtn.className = 'btn btn-success sp-btn-xl';
-    rzpBtn.textContent = 'Pay via Razorpay & Auto-Print \u2192';
-    rzpBtn.disabled = !canPay;
-    rzpBtn.classList.remove('d-none');
-  } else if (cashEnabled || upiEnabled) {
-    rzpBtn.classList.add('d-none');
-    rzpBtn.disabled = true;
-  } else {
-    rzpBtn.className = 'btn btn-secondary sp-btn-xl';
-    rzpBtn.textContent = 'Payment Gateway Not Configured (Ask Counter Admin)';
+  // Razorpay is temporarily offline / disabled as requested
+  if (rzpBtn) {
+    rzpBtn.className = 'btn btn-outline-secondary sp-btn-xl text-muted opacity-75';
+    rzpBtn.innerHTML = '<span>Pay via Razorpay &amp; Auto-Print &rarr;</span> <span class="badge bg-warning text-dark ms-2 fw-semibold">Temporarily Offline</span>';
     rzpBtn.disabled = true;
     rzpBtn.classList.remove('d-none');
   }
+  const rzpNotice = document.getElementById('scanRzpOfflineNotice');
+  if (rzpNotice) {
+    rzpNotice.classList.remove('d-none');
+  }
 
+  // Cash Counter is primary active payment
   if (cashBtn) {
     if (cashEnabled) {
       cashBtn.classList.remove('d-none');
-      cashBtn.className = rzpEnabled
-        ? 'btn btn-outline-dark sp-btn-xl'
-        : 'btn btn-success sp-btn-xl';
+      cashBtn.className = 'btn btn-success sp-btn-xl';
       cashBtn.disabled = !canPay;
     } else {
       cashBtn.classList.add('d-none');
@@ -354,16 +348,46 @@ function updatePaymentButtonsState(canPay) {
     }
   }
 
-  if (upiEnabled) {
-    upiBtn.classList.remove('d-none');
-    upiBtn.className =
-      rzpEnabled || cashEnabled
-        ? 'btn btn-outline-primary fw-bold py-2'
-        : 'btn btn-success sp-btn-xl';
-    upiBtn.disabled = !canPay;
-  } else {
+  if (upiBtn) {
     upiBtn.classList.add('d-none');
     upiBtn.disabled = true;
+  }
+}
+
+function openScanCashConfirmModal() {
+  if (!state.orderUuid || state.isPaymentBusy) return;
+  const calc = state.latestCalculation;
+  if (!calc || !calc.breakdown) {
+    showAlert('Please wait for price calculation to complete.', 'warning');
+    return;
+  }
+  const modalEl = document.getElementById('scanCashConfirmModal');
+  if (!modalEl) {
+    startCashCounterPayment();
+    return;
+  }
+
+  const b = calc.breakdown;
+  const amountEl = document.getElementById('scanModalCashAmount');
+  const summaryEl = document.getElementById('scanModalCashSummary');
+  if (amountEl) {
+    amountEl.textContent = `\u20B9${b.totalAmount}`;
+  }
+  if (summaryEl) {
+    const pages = b.printablePages || 1;
+    const copies = b.copies || 1;
+    const color = b.colorMode === 'color' ? 'Full Color' : 'Black & White';
+    const sides = b.sides === 'double' ? 'Double Side' : 'Single Side';
+    summaryEl.textContent = `${pages} Page(s) \u2022 ${copies} Cop${copies > 1 ? 'ies' : 'y'} \u2022 ${color} \u2022 ${sides}`;
+  }
+
+  if (window.bootstrap?.Modal) {
+    const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+    modal.show();
+  } else {
+    if (confirm(`Confirm cash payment of \u20B9${b.totalAmount} at counter to print?`)) {
+      startCashCounterPayment();
+    }
   }
 }
 
@@ -992,6 +1016,15 @@ async function startCashCounterPayment() {
       body: JSON.stringify(getOrderPayload()),
     });
     state.cashOrder = res;
+
+    // If order was auto-printed, immediately advance to receipt & real-time print progress!
+    if (res.autoPrinted || res.paymentStatus === 'paid') {
+      stopCashPolling();
+      await showCompletedOrder(state.orderUuid);
+      showAlert(`Order confirmed & printing now! Please pay \u20B9${res.amount} (Cash Token: ${res.cashCode}) at the counter.`, 'success');
+      return;
+    }
+
     setActiveStep(3);
 
     document.getElementById('scanCashCode').textContent = res.cashCode || 'CASH';
@@ -1360,7 +1393,18 @@ function bindEvents() {
   document.getElementById('scanPageRangeInput').addEventListener('input', () => refreshPrice());
   document.getElementById('btnScanPayRazorpay').addEventListener('click', startRazorpayPayment);
   const btnScanPayCash = document.getElementById('btnScanPayCash');
-  if (btnScanPayCash) btnScanPayCash.addEventListener('click', startCashCounterPayment);
+  if (btnScanPayCash) btnScanPayCash.addEventListener('click', openScanCashConfirmModal);
+  const btnConfirmScanCash = document.getElementById('btnConfirmScanCash');
+  if (btnConfirmScanCash) {
+    btnConfirmScanCash.addEventListener('click', () => {
+      const modalEl = document.getElementById('scanCashConfirmModal');
+      if (modalEl && window.bootstrap?.Modal) {
+        const modal = bootstrap.Modal.getInstance(modalEl);
+        if (modal) modal.hide();
+      }
+      startCashCounterPayment();
+    });
+  }
   const btnScanCashCancel = document.getElementById('btnScanCashCancel');
   if (btnScanCashCancel) btnScanCashCancel.addEventListener('click', cancelScanCashSelection);
   document.getElementById('btnScanPayUpi').addEventListener('click', startUpiCounterPayment);

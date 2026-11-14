@@ -4,6 +4,7 @@ const queueService = require('./queueService');
 const printerService = require('./printerService');
 const printBarcodeService = require('./printBarcodeService');
 const documentStorageService = require('./documentStorageService');
+const retentionService = require('./retentionService');
 const { logAdminActivity, logPrintEvent } = require('./auditService');
 
 async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null, trackingToken = null }) {
@@ -428,8 +429,12 @@ async function recoverUncertainJob({ jobId, action, note, adminUserId, ipAddress
       conn,
     });
 
-    return { jobId: job.id, action };
+    return { jobId: job.id, action, orderId: job.order_id };
   });
+
+  if (action === 'confirm_printed' && result.orderId) {
+    retentionService.purgeOrderDocuments(result.orderId).catch(() => { });
+  }
 
   if (jobToBroadcast) {
     queueService.notifyAgentsJobAvailable(jobToBroadcast);

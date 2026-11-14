@@ -1,7 +1,9 @@
 const fs = require('fs');
 const { z } = require('zod');
 const db = require('../config/database');
+const logger = require('../config/logger');
 const documentStorageService = require('../services/documentStorageService');
+const retentionService = require('../services/retentionService');
 const { logPrintEvent } = require('../services/auditService');
 
 const heartbeatSchema = z.object({
@@ -419,8 +421,17 @@ async function updateJobStatus(req, res, next) {
         conn,
       });
 
-      return { jobId: job.id, status: body.status };
+      return { jobId: job.id, status: body.status, orderId: job.order_id };
     });
+
+    if (body.status === 'completed' && updated.orderId) {
+      retentionService.purgeOrderDocuments(updated.orderId).catch((err) => {
+        logger.warn('Failed to purge order documents after agent print completion', {
+          orderId: updated.orderId,
+          error: err.message,
+        });
+      });
+    }
 
     return res.json({ ok: true, ...updated });
   } catch (err) {
