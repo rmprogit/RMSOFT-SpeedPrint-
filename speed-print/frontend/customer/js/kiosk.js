@@ -1276,7 +1276,7 @@ function bindEvents() {
         try {
           const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
           modal.hide();
-        } catch {}
+        } catch { }
       }
       startKioskCashPayment();
     });
