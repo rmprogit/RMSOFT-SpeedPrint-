@@ -163,8 +163,14 @@
               <span class="btn btn-primary fw-semibold mt-2 px-4">Select Document or Image</span>
             </div>
             <div id="scanUploadSpinner" class="mt-3 d-none text-center">
-              <div class="spinner-border text-primary me-2" role="status"></div>
-              <span class="fw-semibold">Processing document and analyzing pages...</span>
+              <div class="progress mb-2 mx-auto" style="height: 8px; max-width: 360px;">
+                <div id="scanUploadProgressBar" class="progress-bar progress-bar-striped progress-bar-animated bg-primary"
+                  role="progressbar" style="width: 0%"></div>
+              </div>
+              <div id="scanUploadStatusText" class="small text-muted fw-semibold">
+                <span class="spinner-border spinner-border-sm text-primary me-1" role="status" aria-hidden="true"></span>
+                <span id="scanUploadStatusLabel">Preparing file...</span>
+              </div>
             </div>
           </div>
 

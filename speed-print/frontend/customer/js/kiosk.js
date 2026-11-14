@@ -258,47 +258,93 @@ function uploadPdfWithProgress(file, onProgress) {
   });
 }
 
-async function ensureCompatibleImage(file) {
+async function ensureCompatibleImage(file, onStatusUpdate = null) {
   if (!file) return file;
   const ext = (file.name || '').split('.').pop().toLowerCase();
-  if (['jpg', 'jpeg', 'png', 'pdf', 'doc', 'docx'].includes(ext)) {
+
+  // PDF and Word documents are preserved as-is
+  if (
+    ['pdf', 'doc', 'docx'].includes(ext) ||
+    file.type === 'application/pdf' ||
+    file.type.includes('word') ||
+    file.type.includes('officedocument')
+  ) {
     return file;
   }
-  if (file.type.startsWith('image/') || ['webp', 'bmp', 'gif', 'svg'].includes(ext)) {
-    try {
-      return await new Promise((resolve) => {
-        const img = new Image();
-        const url = URL.createObjectURL(file);
-        img.onload = () => {
-          URL.revokeObjectURL(url);
-          const canvas = document.createElement('canvas');
-          canvas.width = img.naturalWidth || img.width;
-          canvas.height = img.naturalHeight || img.height;
-          const ctx = canvas.getContext('2d');
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(img, 0, 0);
-          canvas.toBlob((blob) => {
-            if (blob) {
-              const newName = file.name.replace(/\.[^/.]+$/, '') + '.jpg';
-              const converted = new File([blob], newName, { type: 'image/jpeg' });
+
+  const isImage =
+    file.type.startsWith('image/') ||
+    ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'svg', 'heic', 'heif'].includes(ext);
+
+  if (!isImage) {
+    return file;
+  }
+
+  if (typeof onStatusUpdate === 'function') {
+    onStatusUpdate('Optimizing image for fast printing...');
+  }
+
+  try {
+    return await new Promise((resolve) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const naturalW = img.naturalWidth || img.width;
+        const naturalH = img.naturalHeight || img.height;
+
+        if (!naturalW || !naturalH) {
+          return resolve(file);
+        }
+
+        // Limit maximum dimension to 2400px (standard A4 at ~250 DPI for crisp print quality)
+        // Drops massive 10MB-15MB camera photos down to ~350KB-600KB in ~100ms
+        const MAX_DIM = 2400;
+        let targetW = naturalW;
+        let targetH = naturalH;
+        if (targetW > MAX_DIM || targetH > MAX_DIM) {
+          if (targetW > targetH) {
+            targetH = Math.round((targetH * MAX_DIM) / targetW);
+            targetW = MAX_DIM;
+          } else {
+            targetW = Math.round((targetW * MAX_DIM) / targetH);
+            targetH = MAX_DIM;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d', { alpha: false });
+
+        // Clean white background (prevents transparent PNGs from printing as black blocks)
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        canvas.toBlob(
+          (blob) => {
+            if (blob && (blob.size < file.size || ext !== 'jpg')) {
+              const baseName = file.name.replace(/\.[^/.]+$/, '');
+              const converted = new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
               resolve(converted);
             } else {
               resolve(file);
             }
-          }, 'image/jpeg', 0.95);
-        };
-        img.onerror = () => {
-          URL.revokeObjectURL(url);
-          resolve(file);
-        };
-        img.src = url;
-      });
-    } catch {
-      return file;
-    }
+          },
+          'image/jpeg',
+          0.88
+        );
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(file);
+      };
+      img.src = url;
+    });
+  } catch {
+    return file;
   }
-  return file;
 }
 
 async function handleFileSelected(originalFile) {
@@ -306,7 +352,7 @@ async function handleFileSelected(originalFile) {
   if (!originalFile || state.isUploading) return;
 
   const ext = (originalFile.name || '').split('.').pop().toLowerCase();
-  const allowedExts = ['pdf', 'doc', 'docx', 'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'];
+  const allowedExts = ['pdf', 'doc', 'docx', 'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'heic', 'heif'];
   const isAllowed =
     allowedExts.includes(ext) ||
     originalFile.type === 'application/pdf' ||
@@ -334,7 +380,9 @@ async function handleFileSelected(originalFile) {
   if (statusText) statusText.textContent = 'Preparing file...';
 
   try {
-    const file = await ensureCompatibleImage(originalFile);
+    const file = await ensureCompatibleImage(originalFile, (msg) => {
+      if (statusText) statusText.textContent = msg;
+    });
     const uploaded = await uploadPdfWithProgress(file, (pct) => {
       if (progressBar) progressBar.style.width = `${pct}%`;
       if (statusText) {
