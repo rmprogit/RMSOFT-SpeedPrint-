@@ -436,7 +436,7 @@ async function createCashCounterOrder(params) {
   }
 
   const autoPrint =
-    cfg.cash_counter_auto_print === undefined ? true : String(cfg.cash_counter_auto_print).toLowerCase() !== 'false';
+    cfg.cash_counter_auto_print === undefined ? false : String(cfg.cash_counter_auto_print).toLowerCase() === 'true';
 
   const prepared = await prepareOrderForPayment(params);
   const gatewayOrderId = `cash_cnt_${crypto.randomBytes(6).toString('hex')}`;

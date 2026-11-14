@@ -632,8 +632,8 @@ function openKioskCashConfirmModal() {
   }
 
   const promptMsg = totalAmount
-    ? `Confirm cash payment of \u20B9${totalAmount} at counter to print?`
-    : `Confirm cash payment at counter to print your document?`;
+    ? `Request Cash Token to pay \u20B9${totalAmount} at the shop counter?`
+    : `Request Cash Token to pay at the shop counter?`;
   if (confirm(promptMsg)) {
     startKioskCashPayment();
   }
