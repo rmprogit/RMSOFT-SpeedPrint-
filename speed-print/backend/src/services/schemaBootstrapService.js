@@ -228,6 +228,14 @@ async function ensureExtendedSchema() {
       `).catch(() => { })
     );
 
+    ddlTasks.push(
+      db.query(`
+        ALTER TABLE print_barcodes
+        MODIFY COLUMN color_mode ENUM('bw', 'color', 'all') NOT NULL DEFAULT 'bw',
+        MODIFY COLUMN sides ENUM('single', 'double', 'all') NOT NULL DEFAULT 'single'
+      `).catch(() => {})
+    );
+
     const allSettings = [
       ...DEFAULT_EXTENDED_SETTINGS,
       ['schema_bootstrap_version', SCHEMA_BOOTSTRAP_VERSION, 'string', 'Internal schema bootstrap marker', 0],

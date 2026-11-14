@@ -138,13 +138,16 @@ async function createPrintBarcode({
     const storedPdfPath = path.join(env.storage.uploadsDir, `${documentToken}.pdf`);
     await documentStorageService.moveFileSafe(uploadedFile.path, storedPdfPath);
 
+    const effectiveOrderColorMode = colorMode === 'all' ? 'bw' : colorMode;
+    const effectiveOrderSides = sides === 'all' ? 'single' : sides;
+
     const rangeInfo = parsePageRange(pageRangeSpec, pdfMeta.pageCount);
     const breakdown = await pricingService.calculatePriceFromDb({
       totalPdfPages: pdfMeta.pageCount,
       pageRangeSpec: rangeInfo.normalizedSpec,
-      colorMode,
+      colorMode: effectiveOrderColorMode,
       paperSize,
-      sides,
+      sides: effectiveOrderSides,
       copies,
       customUnitPrice: customUnitPrice || null,
       fixedAmount: fixedAmount || null,
@@ -186,9 +189,9 @@ async function createPrintBarcode({
           custRows[0].id,
           sessionTokenHash,
           printer ? printer.id : null,
-          colorMode,
+          effectiveOrderColorMode,
           paperSize,
-          sides,
+          effectiveOrderSides,
           copies,
           breakdown.pageRangeSpec,
           pdfMeta.pageCount,
@@ -230,9 +233,9 @@ async function createPrintBarcode({
           breakdown.pageRangeSpec,
           JSON.stringify(breakdown.selectedPages),
           breakdown.selectedPageCount,
-          colorMode,
+          effectiveOrderColorMode,
           paperSize,
-          sides,
+          effectiveOrderSides,
           copies,
           breakdown.totalPrintablePages,
           breakdown.totalPhysicalSheets,
