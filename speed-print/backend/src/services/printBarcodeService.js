@@ -80,12 +80,22 @@ async function createPrintBarcode({
   ipAddress,
   userAgent,
 }) {
-  const ruleRows = await db.query(
-    `SELECT * FROM print_pricing WHERE color_mode = ? AND sides = ? AND paper_size = ? AND is_active = 1 LIMIT 1`,
-    [colorMode, sides, paperSize]
-  );
-  const pricingRule = ruleRows[0] || null;
-  if (!pricingRule) {
+  let pricingRule = null;
+  if (colorMode === 'all' || sides === 'all') {
+    const fallbackRows = await db.query(
+      `SELECT * FROM print_pricing WHERE paper_size = ? AND is_active = 1 ORDER BY (color_mode = 'bw' AND sides = 'single') DESC, id ASC LIMIT 1`,
+      [paperSize]
+    );
+    pricingRule = fallbackRows[0] || null;
+  } else {
+    const ruleRows = await db.query(
+      `SELECT * FROM print_pricing WHERE color_mode = ? AND sides = ? AND paper_size = ? AND is_active = 1 LIMIT 1`,
+      [colorMode, sides, paperSize]
+    );
+    pricingRule = ruleRows[0] || null;
+  }
+
+  if (!pricingRule && !customUnitPrice && !fixedAmount) {
     const err = new Error(`No active pricing rule configured for ${paperSize} / ${colorMode} / ${sides}`);
     err.statusCode = 400;
     err.code = 'PRICING_RULE_NOT_FOUND';
@@ -268,7 +278,7 @@ async function createPrintBarcode({
       title,
       description || null,
       barcodeType,
-      pricingRule.id,
+      pricingRule ? pricingRule.id : null,
       printer ? printer.id : null,
       colorMode,
       paperSize,

@@ -232,6 +232,31 @@ async function ensureExtendedSchema() {
       )
     );
 
+    // Auto-seed standard print pricing rules if table was truncated or empty
+    const pricingRows = await db.query('SELECT COUNT(*) AS cnt FROM print_pricing').catch(() => [{ cnt: 0 }]);
+    if (Number(pricingRows[0]?.cnt || 0) === 0) {
+      ddlTasks.push(
+        db.query(`
+          INSERT INTO print_pricing (
+            color_mode, sides, paper_size, pricing_unit, unit_price, min_order_amount, discount_percent, is_active
+          ) VALUES
+          ('bw',    'single', 'A4',     'per_page',  2.00,  0.00, 0.00, 1),
+          ('color', 'single', 'A4',     'per_page',  10.00, 0.00, 0.00, 1),
+          ('bw',    'double', 'A4',     'per_sheet', 3.00,  0.00, 0.00, 1),
+          ('color', 'double', 'A4',     'per_sheet', 15.00, 0.00, 0.00, 1),
+          ('bw',    'single', 'Letter', 'per_page',  2.00,  0.00, 0.00, 1),
+          ('color', 'single', 'Letter', 'per_page',  10.00, 0.00, 0.00, 1),
+          ('bw',    'double', 'Letter', 'per_sheet', 3.00,  0.00, 0.00, 1),
+          ('color', 'double', 'Letter', 'per_sheet', 15.00, 0.00, 0.00, 1),
+          ('bw',    'single', 'A3',     'per_page',  4.00,  0.00, 0.00, 1),
+          ('color', 'single', 'A3',     'per_page',  20.00, 0.00, 0.00, 1),
+          ('bw',    'double', 'A3',     'per_sheet', 6.00,  0.00, 0.00, 1),
+          ('color', 'double', 'A3',     'per_sheet', 30.00, 0.00, 0.00, 1)
+          ON DUPLICATE KEY UPDATE color_mode = VALUES(color_mode)
+        `).catch((err) => logger.warn('Failed to seed print pricing', { error: err.message }))
+      );
+    }
+
     await Promise.all(ddlTasks);
     return true;
   } catch (err) {
