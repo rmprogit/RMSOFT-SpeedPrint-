@@ -26,17 +26,45 @@ const storage = multer.diskStorage({
     ensureStorageDirs();
     cb(null, env.storage.tempDir);
   },
-  filename: (_req, _file, cb) => {
-    cb(null, `${generateUuid()}.pdf`);
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    cb(null, `${generateUuid()}${ext || '.tmp'}`);
   },
 });
+
+const ALLOWED_EXTS = new Set([
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.bmp',
+  '.gif',
+]);
+
+const ALLOWED_MIMES = new Set([
+  'application/pdf',
+  'application/x-pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'image/jpeg',
+  'image/pjpeg',
+  'image/png',
+  'image/webp',
+  'image/bmp',
+  'image/gif',
+  'application/octet-stream',
+]);
 
 function fileFilter(_req, file, cb) {
   const ext = path.extname(file.originalname || '').toLowerCase();
   const mime = (file.mimetype || '').toLowerCase();
-  const allowedMimes = ['application/pdf', 'application/x-pdf'];
-  if (ext !== '.pdf' || !allowedMimes.includes(mime)) {
-    const err = new Error('Only valid PDF files (.pdf, application/pdf) are accepted');
+  if (!ALLOWED_EXTS.has(ext) && !ALLOWED_MIMES.has(mime) && !mime.startsWith('image/')) {
+    const err = new Error(
+      'Only PDF, Word (.doc, .docx), and Image (.jpg, .png, etc.) files are accepted'
+    );
     err.statusCode = 400;
     err.code = 'INVALID_FILE_TYPE';
     return cb(err, false);
@@ -44,7 +72,7 @@ function fileFilter(_req, file, cb) {
   return cb(null, true);
 }
 
-const pdfUpload = multer({
+const baseUpload = multer({
   storage,
   fileFilter,
   limits: {
@@ -53,7 +81,30 @@ const pdfUpload = multer({
   },
 });
 
+const pdfUpload = {
+  single: (primaryField = 'pdf') => {
+    return (req, res, next) => {
+      baseUpload.fields([
+        { name: primaryField, maxCount: 1 },
+        { name: 'pdf', maxCount: 1 },
+        { name: 'file', maxCount: 1 },
+        { name: 'document', maxCount: 1 },
+      ])(req, res, (err) => {
+        if (err) return next(err);
+        if (req.files) {
+          req.file =
+            req.files[primaryField]?.[0] ||
+            req.files.pdf?.[0] ||
+            req.files.file?.[0] ||
+            req.files.document?.[0] ||
+            null;
+        }
+        next();
+      });
+    };
+  },
+};
+
 module.exports = {
   pdfUpload,
 };
-

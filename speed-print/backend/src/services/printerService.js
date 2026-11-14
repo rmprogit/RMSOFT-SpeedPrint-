@@ -42,20 +42,26 @@ function normalizePrinterRow(row) {
  * Never silently substitutes a B&W printer for Color or forces unsupported duplex/paper size.
  */
 async function selectPrinterForJob({ colorMode, paperSize, sides }) {
-  let rows = await db.query(
-    `SELECT * FROM printers
-     WHERE printer_type = ? AND is_enabled = 1
-     ORDER BY is_default DESC, id ASC`,
-    [colorMode]
-  );
-  // A color printer can safely print B&W (monochrome) jobs when no dedicated B&W printer is enabled,
-  // whereas a B&W printer must NEVER be substituted for a Color job.
-  if (rows.length === 0 && colorMode === 'bw') {
+  let rows;
+  if (colorMode === 'color') {
     rows = await db.query(
       `SELECT * FROM printers
-       WHERE printer_type = 'color' AND is_enabled = 1
-       ORDER BY is_default DESC, id ASC`
+       WHERE printer_type IN ('color', 'all') AND is_enabled = 1
+       ORDER BY (printer_type = 'color') DESC, is_default DESC, id ASC`
     );
+  } else {
+    rows = await db.query(
+      `SELECT * FROM printers
+       WHERE printer_type IN ('bw', 'all') AND is_enabled = 1
+       ORDER BY (printer_type = 'bw') DESC, is_default DESC, id ASC`
+    );
+    if (rows.length === 0) {
+      rows = await db.query(
+        `SELECT * FROM printers
+         WHERE printer_type IN ('color', 'all') AND is_enabled = 1
+         ORDER BY is_default DESC, id ASC`
+      );
+    }
   }
   const candidates = rows.map(normalizePrinterRow);
 
@@ -77,7 +83,9 @@ async function selectPrinterForJob({ colorMode, paperSize, sides }) {
     throw err;
   }
 
-  const colorCapable = onlineOrReady.filter((p) => (colorMode === 'color' ? p.supports_color : true));
+  const colorCapable = onlineOrReady.filter((p) =>
+    colorMode === 'color' ? Boolean(p.supports_color || p.printer_type === 'all' || p.printer_type === 'color') : true
+  );
   if (colorCapable.length === 0) {
     const err = new Error('Selected Color printer does not report color capability in its driver.');
     err.statusCode = 400;

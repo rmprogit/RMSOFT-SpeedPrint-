@@ -119,9 +119,9 @@ async function prepareOrderForPayment({
   let finalPageRangeSpec = pageRangeSpec;
 
   if (activeBarcode && !activeBarcode.allow_customer_config) {
-    finalColorMode = activeBarcode.color_mode;
-    finalPaperSize = activeBarcode.paper_size;
-    finalSides = activeBarcode.sides;
+    if (activeBarcode.color_mode && activeBarcode.color_mode !== 'all') finalColorMode = activeBarcode.color_mode;
+    if (activeBarcode.paper_size && activeBarcode.paper_size !== 'all') finalPaperSize = activeBarcode.paper_size;
+    if (activeBarcode.sides && activeBarcode.sides !== 'all') finalSides = activeBarcode.sides;
     if (activeBarcode.barcode_type === 'preloaded_job') {
       finalCopies = Number(activeBarcode.copies || order.copies || 1);
       finalPageRangeSpec = order.page_range_spec || 'all';
@@ -139,7 +139,7 @@ async function prepareOrderForPayment({
         const unhealthy = new Set(['offline', 'paper_out', 'jam', 'error', 'paused']);
         if (
           !unhealthy.has(candidate.status) &&
-          candidate.printer_type === finalColorMode &&
+          (candidate.printer_type === finalColorMode || candidate.printer_type === 'all' || (finalColorMode === 'bw' && candidate.supports_color)) &&
           candidate.supported_paper_sizes.includes(finalPaperSize) &&
           (finalSides !== 'double' || candidate.supports_duplex)
         ) {
@@ -173,10 +173,10 @@ async function prepareOrderForPayment({
     }),
     item.document_token
       ? db
-          .query(`SELECT 1 AS ok FROM stored_documents WHERE doc_key = ? LIMIT 1`, [
-            `upload:${item.document_token}`,
-          ])
-          .catch(() => [])
+        .query(`SELECT 1 AS ok FROM stored_documents WHERE doc_key = ? LIMIT 1`, [
+          `upload:${item.document_token}`,
+        ])
+        .catch(() => [])
       : Promise.resolve([]),
   ]);
 

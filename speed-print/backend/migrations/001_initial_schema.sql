@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS printers (
   windows_printer_name VARCHAR(200) NOT NULL,
   driver_name VARCHAR(200) NULL,
   port_name VARCHAR(120) NULL,
-  printer_type ENUM('bw', 'color') NOT NULL,
+  printer_type ENUM('bw', 'color', 'all') NOT NULL,
   supports_color TINYINT(1) NOT NULL DEFAULT 0,
   supports_duplex TINYINT(1) NOT NULL DEFAULT 0,
   supported_paper_sizes JSON NOT NULL,

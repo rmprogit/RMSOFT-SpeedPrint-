@@ -15,6 +15,13 @@ router.post(
   pdfUpload.single('pdf'),
   customerController.uploadPdf
 );
+router.post(
+  '/upload-document',
+  uploadLimiter,
+  requireCsrfIfCookieAuth,
+  pdfUpload.single('file'),
+  customerController.uploadPdf
+);
 router.get('/barcodes/:code', customerController.resolveBarcode);
 router.post(
   '/barcodes/:code/upload-pdf',

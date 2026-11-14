@@ -59,9 +59,9 @@ async function calculatePrice(req, res, next) {
         customUnitPrice = pb.custom_unit_price;
         fixedAmount = pb.fixed_amount;
         if (!pb.allow_customer_config) {
-          colorMode = pb.color_mode;
-          paperSize = pb.paper_size;
-          sides = pb.sides;
+          if (pb.color_mode && pb.color_mode !== 'all') colorMode = pb.color_mode;
+          if (pb.paper_size && pb.paper_size !== 'all') paperSize = pb.paper_size;
+          if (pb.sides && pb.sides !== 'all') sides = pb.sides;
         }
       }
     }

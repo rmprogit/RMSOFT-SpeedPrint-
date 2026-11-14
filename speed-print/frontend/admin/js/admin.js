@@ -1018,7 +1018,7 @@ async function loadPrintersAndAgents() {
                 </div>
 
                 <div class="d-flex flex-wrap gap-1 my-3">
-                  <span class="badge bg-${p.printer_type === 'color' ? 'info text-dark' : 'dark'}">${p.printer_type === 'color' ? 'Color' : 'Black &amp; White'}</span>
+                  <span class="badge bg-${p.printer_type === 'all' ? 'primary' : p.printer_type === 'color' ? 'info text-dark' : 'dark'}">${p.printer_type === 'all' ? 'All (B&amp;W + Color)' : p.printer_type === 'color' ? 'Color' : 'Black &amp; White'}</span>
                   <span class="badge bg-light text-dark border">${p.supports_duplex ? 'Double-Side' : 'Single-Side'}</span>
                   <span class="badge bg-light text-dark border">${esc((p.supported_paper_sizes || ['A4']).join(', '))}</span>
                 </div>
@@ -1149,7 +1149,7 @@ function populatePrinterModal(printerObj = null) {
   document.getElementById('pWindowsName').value = printerObj?.windows_printer_name || '';
   document.getElementById('pDriverName').value = printerObj?.driver_name || '';
   document.getElementById('pPortName').value = printerObj?.port_name || '';
-  document.getElementById('pType').value = printerObj?.printer_type || (printerObj?.supports_color ? 'color' : 'bw');
+  document.getElementById('pType').value = printerObj?.printer_type || 'all';
 
   const papers = new Set(printerObj?.supported_paper_sizes || ['A4', 'Letter']);
   document.querySelectorAll('.p-paper-chk').forEach((chk) => {
@@ -1258,14 +1258,24 @@ function updateBarcodeRateHint() {
   const sides = document.getElementById('bcSides').value;
   const custom = document.getElementById('bcCustomUnitPrice').value.trim();
   const fixed = document.getElementById('bcFixedAmount').value.trim();
+  if (fixed) {
+    const mStr = mode === 'all' ? 'Any Color/BW' : mode.toUpperCase();
+    const sStr = sides === 'all' ? 'Any Side' : sides;
+    hint.textContent = `Customer pays fixed total: ₹${fixed} (incl. GST) -> Auto-prints on ${paper} ${mStr} (${sStr})`;
+    return;
+  }
+  if (custom) {
+    hint.textContent = `Custom unit override: ₹${custom} per page/sheet (+ GST if enabled)`;
+    return;
+  }
+  if (mode === 'all' || sides === 'all') {
+    hint.textContent = `Flexible mode: Standard shop rates apply based on customer choice (${paper} • ${mode === 'all' ? 'All Colors' : mode.toUpperCase()} • ${sides === 'all' ? 'All Sides' : sides})`;
+    return;
+  }
   const rule = state.pricingRules.find(
     (r) => r.paper_size === paper && r.color_mode === mode && r.sides === sides && r.is_active
   );
-  if (fixed) {
-    hint.textContent = `Customer pays fixed total: ₹${fixed} (incl. GST) -> Auto-prints on ${paper} ${mode.toUpperCase()} (${sides})`;
-  } else if (custom) {
-    hint.textContent = `Custom unit override: ₹${custom} per ${rule?.pricing_unit === 'per_sheet' ? 'sheet' : 'page'} (+ GST if enabled)`;
-  } else if (rule) {
+  if (rule) {
     hint.textContent = `Active pricing rule: ₹${rule.unit_price} / ${rule.pricing_unit === 'per_sheet' ? 'sheet' : 'page'} (${paper} ${mode.toUpperCase()} ${sides})`;
   } else {
     hint.textContent = `Warning: No active pricing rule found for ${paper} ${mode.toUpperCase()} (${sides})`;
@@ -1286,9 +1296,11 @@ function openStickerModal(b) {
       ? `Document: ${b.original_filename || 'Ready PDF'} (${b.printable_pages || b.total_pages || '-'} pages)`
       : 'Upload PDF after scanning QR / Barcode');
 
+  const colorDisplay = b.color_mode === 'all' ? 'Any Color/BW' : b.color_mode.toUpperCase();
+  const sidesDisplay = b.sides === 'all' ? 'Single/Double' : b.sides;
   const priceLine = b.fixed_amount
-    ? `Total Payable: ₹${b.fixed_amount} • ${b.paper_size} ${b.color_mode.toUpperCase()} (${b.sides})`
-    : `Rate: ₹${b.custom_unit_price || b.rule_unit_price || '-'} / ${b.rule_pricing_unit === 'per_sheet' ? 'sheet' : 'page'} • ${b.paper_size} ${b.color_mode.toUpperCase()} (${b.sides})`;
+    ? `Total Payable: ₹${b.fixed_amount} • ${b.paper_size} ${colorDisplay} (${sidesDisplay})`
+    : `Rate: ₹${b.custom_unit_price || b.rule_unit_price || '-'} / ${b.rule_pricing_unit === 'per_sheet' ? 'sheet' : 'page'} • ${b.paper_size} ${colorDisplay} (${sidesDisplay})`;
   document.getElementById('stPriceBadge').textContent = priceLine;
 
   if (window.QRCode) {
@@ -2279,7 +2291,7 @@ onEl('btnCloseDiscovery', 'click', () => {
 onEl('btnOpenAddPrinter', 'click', () => populatePrinterModal(null));
 onEl('pType', 'change', (e) => {
   const sc = document.getElementById('pSupportsColor');
-  if (sc && e.target.value === 'color') sc.checked = true;
+  if (sc && (e.target.value === 'color' || e.target.value === 'all')) sc.checked = true;
 });
 
 onEl('printerForm', 'submit', async (e) => {
@@ -2299,7 +2311,10 @@ onEl('printerForm', 'submit', async (e) => {
     portName: document.getElementById('pPortName').value.trim() || null,
     printerType: document.getElementById('pType').value,
     supportedPaperSizes: paperSizes,
-    supportsColor: document.getElementById('pSupportsColor').checked || document.getElementById('pType').value === 'color',
+    supportsColor:
+      document.getElementById('pSupportsColor').checked ||
+      document.getElementById('pType').value === 'color' ||
+      document.getElementById('pType').value === 'all',
     supportsDuplex: document.getElementById('pSupportsDuplex').checked,
     isDefault: document.getElementById('pIsDefault').checked,
     isEnabled: document.getElementById('pIsEnabled').checked,
@@ -3114,7 +3129,7 @@ document.body.addEventListener('click', async (e) => {
     if (!p) return;
     document.getElementById('tpPrinterId').value = String(p.id);
     document.getElementById('tpPrinterLabel').textContent = `Target Queue: ${p.display_name} (${p.windows_printer_name})`;
-    document.getElementById('tpColorMode').value = p.printer_type;
+    document.getElementById('tpColorMode').value = p.printer_type === 'color' ? 'color' : 'bw';
     document.getElementById('tpSides').value = 'single';
     document.getElementById('tpScaling').value = p.capabilities_json?.printProfile?.scaling || 'fit';
     getModal('testPrintModal')?.show();

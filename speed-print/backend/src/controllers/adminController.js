@@ -595,15 +595,15 @@ async function controlPrinterSpooler(req, res, next) {
 
     await logPrintEvent({
       printerId: id,
-      eventType: `SPOOLER_${ body.action.toUpperCase() }`,
+      eventType: `SPOOLER_${body.action.toUpperCase()}`,
       level: 'info',
-      message: `Executed spooler action "${body.action}" on ${ printer.windows_printer_name }`,
+      message: `Executed spooler action "${body.action}" on ${printer.windows_printer_name}`,
       details: body,
     });
 
     await logAdminActivity({
       userId: req.user.id,
-      action: `PRINTER_SPOOLER_${ body.action.toUpperCase() }`,
+      action: `PRINTER_SPOOLER_${body.action.toUpperCase()}`,
       entityType: 'printer',
       entityId: id,
       ipAddress: req.ip,
@@ -637,7 +637,7 @@ const printerSchema = z.object({
   windowsPrinterName: z.string().trim().min(2).max(200),
   driverName: z.string().trim().max(200).optional().nullable(),
   portName: z.string().trim().max(120).optional().nullable(),
-  printerType: z.enum(['bw', 'color']),
+  printerType: z.enum(['bw', 'color', 'all']),
   supportsColor: z.boolean(),
   supportsDuplex: z.boolean(),
   supportedPaperSizes: z.array(z.enum(['A4', 'A3', 'Letter'])).min(1),
@@ -844,7 +844,7 @@ async function testPrinter(req, res, next) {
         printerId: printer.id,
         eventType: 'TEST_PRINT_REQUESTED',
         level: 'info',
-        message: `Sent test print for ${ printer.windows_printer_name } to ${ sentCount } Print Agent(s)`,
+        message: `Sent test print for ${printer.windows_printer_name} to ${sentCount} Print Agent(s)`,
         details: testOptions,
       });
       await logAdminActivity({
@@ -860,7 +860,7 @@ async function testPrinter(req, res, next) {
       return res.json({
         ok: true,
         mode: 'agent',
-        message: `Test print command dispatched to ${ printer.windows_printer_name } via Print Agent.`,
+        message: `Test print command dispatched to ${printer.windows_printer_name} via Print Agent.`,
       });
     }
 
@@ -913,7 +913,7 @@ async function testPrinter(req, res, next) {
           agentId: httpAgent.id,
           eventType: 'TEST_PRINT_REQUESTED',
           level: 'info',
-          message: `Queued HTTP test print for ${ printer.windows_printer_name } on Print Agent ${ httpAgent.agent_name } `,
+          message: `Queued HTTP test print for ${printer.windows_printer_name} on Print Agent ${httpAgent.agent_name} `,
           details: testOptions,
         });
         await logAdminActivity({
@@ -929,7 +929,7 @@ async function testPrinter(req, res, next) {
         return res.json({
           ok: true,
           mode: 'agent_http',
-          message: `Test print queued for ${ printer.windows_printer_name } via ${ httpAgent.agent_name }. It will print within ~4 seconds.`,
+          message: `Test print queued for ${printer.windows_printer_name} via ${httpAgent.agent_name}. It will print within ~4 seconds.`,
         });
       }
     }
@@ -941,7 +941,7 @@ async function testPrinter(req, res, next) {
           printerId: printer.id,
           eventType: 'TEST_PRINT_LOCAL_SENT',
           level: 'info',
-          message: `Executed local host test print for ${ printer.windows_printer_name }`,
+          message: `Executed local host test print for ${printer.windows_printer_name}`,
           details: localRes,
         });
         await logAdminActivity({
@@ -957,14 +957,14 @@ async function testPrinter(req, res, next) {
         return res.json({
           ok: true,
           mode: 'local_host',
-          message: `Test page sent directly to ${ printer.windows_printer_name } via SumatraPDF.`,
+          message: `Test page sent directly to ${printer.windows_printer_name} via SumatraPDF.`,
         });
       } catch (err) {
         await logPrintEvent({
           printerId: printer.id,
           eventType: 'TEST_PRINT_FAILED',
           level: 'error',
-          message: `Local host test print failed: ${ err.message } `,
+          message: `Local host test print failed: ${err.message} `,
         });
         err.statusCode = 500;
         throw err;
@@ -1040,7 +1040,7 @@ const registerAgentSchema = z.object({
 async function registerAgent(req, res, next) {
   try {
     const body = registerAgentSchema.parse(req.body);
-    const rawToken = `sp_agent_${ generateToken(24) } `;
+    const rawToken = `sp_agent_${generateToken(24)} `;
     const tokenHash = sha256Hex(rawToken);
     const tokenPrefix = rawToken.slice(0, 14);
 
@@ -1094,7 +1094,7 @@ async function setAgentState(req, res, next) {
 
     await logAdminActivity({
       userId: req.user.id,
-      action: `AGENT_${ mode.toUpperCase() } `,
+      action: `AGENT_${mode.toUpperCase()} `,
       entityType: 'printer_agent',
       entityId: agentId,
       ipAddress: req.ip,
@@ -1188,7 +1188,7 @@ async function createPricingRule(req, res, next) {
       if (err.code === 'ER_DUP_ENTRY') {
         return res.status(409).json({
           error: 'PRICING_RULE_EXISTS',
-          message: `A rule for ${ body.paperSize } ${ body.colorMode.toUpperCase() } (${ body.sides }) already exists.Edit the existing row instead.`,
+          message: `A rule for ${body.paperSize} ${body.colorMode.toUpperCase()} (${body.sides}) already exists.Edit the existing row instead.`,
         });
       }
       throw err;
@@ -1357,9 +1357,9 @@ const createBarcodeBodySchema = z.object({
   title: z.string().trim().min(2).max(120),
   description: z.string().trim().max(255).optional().nullable(),
   barcodeType: z.enum(['pricing_preset', 'preloaded_job']).default('pricing_preset'),
-  colorMode: z.enum(['bw', 'color']).default('bw'),
+  colorMode: z.enum(['bw', 'color', 'all']).default('bw'),
   paperSize: z.enum(['A4', 'A3', 'Letter']).default('A4'),
-  sides: z.enum(['single', 'double']).default('single'),
+  sides: z.enum(['single', 'double', 'all']).default('single'),
   copies: z.number().int().min(1).max(200).default(1),
   pageRangeSpec: z.string().trim().max(120).default('all'),
   assignedPrinterId: z.number().int().positive().nullable().optional(),
@@ -1412,7 +1412,10 @@ async function createBarcode(req, res, next) {
       copies: Number(raw.copies || 1),
       pageRangeSpec: raw.pageRangeSpec || 'all',
       assignedPrinterId: parseOptionalInt(raw.assignedPrinterId),
-      allowCustomerConfig: parseBoolInput(raw.allowCustomerConfig, false),
+      allowCustomerConfig:
+        parseBoolInput(raw.allowCustomerConfig, false) ||
+        raw.colorMode === 'all' ||
+        raw.sides === 'all',
       customUnitPrice,
       fixedAmount,
       autoPrintOnPay: parseBoolInput(raw.autoPrintOnPay, true),
@@ -1541,7 +1544,7 @@ async function getPaymentGatewaySettings(req, res, next) {
         hasWebhookSecret: Boolean(creds.webhookSecret),
         mode: creds.mode,
         source: creds.source,
-        webhookUrl: `${ env.appBaseUrl } /api/payment / webhook`,
+        webhookUrl: `${env.appBaseUrl} /api/payment / webhook`,
       },
       cash: {
         enabled:
@@ -1665,7 +1668,7 @@ async function listPayments(req, res, next) {
          FROM print_payments p
          JOIN print_orders o ON o.id = p.order_id
          LEFT JOIN customers c ON c.id = o.customer_id
-         ${ statusFilter }
+         ${statusFilter}
          ORDER BY p.id DESC
          LIMIT 120`,
         params

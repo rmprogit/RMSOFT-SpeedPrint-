@@ -390,9 +390,9 @@ async function resolvePublicScannedCode(code) {
     let printerCompat = { available: true, printer: null, message: null };
     try {
       const p = await printerService.selectPrinterForJob({
-        colorMode: pb.color_mode,
+        colorMode: pb.color_mode === 'all' ? 'bw' : pb.color_mode,
         paperSize: pb.paper_size,
-        sides: pb.sides,
+        sides: pb.sides === 'all' ? 'single' : pb.sides,
       });
       printerCompat.printer = {
         id: p.id,

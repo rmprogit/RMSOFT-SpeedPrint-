@@ -581,7 +581,7 @@ async function runLocalTestPrint({ printer, testOptions = {} }) {
     const instructions = {
       copies: 1,
       sides: testOptions.sides || 'single',
-      colorMode: testOptions.colorMode || printer.printer_type || 'bw',
+      colorMode: testOptions.colorMode || (printer.printer_type === 'color' ? 'color' : 'bw'),
       paperSize: testOptions.paperSize || 'A4',
       scaling: testOptions.scaling || profile.scaling || settings.defaultScaling || 'fit',
       orientation: testOptions.orientation || profile.orientation || settings.defaultOrientation || 'auto',

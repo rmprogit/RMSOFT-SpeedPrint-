@@ -6,6 +6,7 @@ const env = require('../config/env');
 const razorpayConfig = require('../config/razorpay');
 const { generateUuid, sha256Hex } = require('../utils/crypto');
 const pdfService = require('../services/pdfService');
+const fileConvertService = require('../services/fileConvertService');
 const clamavService = require('../services/clamavService');
 const pricingService = require('../services/pricingService');
 const printerService = require('../services/printerService');
@@ -119,12 +120,12 @@ async function resetSession(req, res) {
 }
 
 async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOverride = null) {
-  const tempPath = req.file?.path;
+  let tempPath = req.file?.path;
   let storedPdfPath = null;
   let persisted = false;
   try {
     if (!req.file) {
-      const err = new Error('No PDF file uploaded (field name must be "pdf")');
+      const err = new Error('No document uploaded (field name must be "pdf" or "file")');
       err.statusCode = 400;
       err.code = 'MISSING_FILE';
       throw err;
@@ -179,10 +180,13 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
       throw err;
     }
 
-    // 2. Inspect PDF structure, magic header, encryption, page count, dimensions
+    // 2. Convert Image or Word document to standard A4 PDF if necessary
+    tempPath = await fileConvertService.ensurePdf(tempPath, req.file.originalname, req.file.mimetype);
+
+    // 3. Inspect PDF structure, magic header, encryption, page count, dimensions
     const pdfMeta = await pdfService.inspectPdf(tempPath);
 
-    // 3. Move to private uploads storage using generated UUID filename
+    // 4. Move to private uploads storage using generated UUID filename
     const documentToken = generateUuid();
     const orderUuid = generateUuid();
     const safeFilename = path.basename(req.file.originalname || 'document.pdf').slice(0, 255);
@@ -373,10 +377,10 @@ async function streamBarcodePreloadedPreview(req, res, next) {
     const docToken = rows[0]?.document_token;
     const filePath = rawPath
       ? await documentStorageService.ensureLocalDocument({
-          filePath: rawPath,
-          docKey: docToken ? `upload:${docToken}` : null,
-          kind: 'upload',
-        })
+        filePath: rawPath,
+        docKey: docToken ? `upload:${docToken}` : null,
+        kind: 'upload',
+      })
       : null;
     if (!filePath || !fs.existsSync(filePath)) {
       return res.status(410).json({ error: 'DOCUMENT_PURGED', message: 'Document is no longer available' });
@@ -420,10 +424,10 @@ async function streamDocumentPreview(req, res, next) {
     const rawPath = rows[0].original_pdf_path;
     const filePath = rawPath
       ? await documentStorageService.ensureLocalDocument({
-          filePath: rawPath,
-          docKey: `upload:${rows[0].document_token || documentToken}`,
-          kind: 'upload',
-        })
+        filePath: rawPath,
+        docKey: `upload:${rows[0].document_token || documentToken}`,
+        kind: 'upload',
+      })
       : null;
     if (!filePath || !fs.existsSync(filePath)) {
       return res.status(410).json({ error: 'DOCUMENT_PURGED', message: 'Document is no longer available' });

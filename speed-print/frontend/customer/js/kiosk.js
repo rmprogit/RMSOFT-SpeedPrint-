@@ -258,15 +258,69 @@ function uploadPdfWithProgress(file, onProgress) {
   });
 }
 
-async function handleFileSelected(file) {
+async function ensureCompatibleImage(file) {
+  if (!file) return file;
+  const ext = (file.name || '').split('.').pop().toLowerCase();
+  if (['jpg', 'jpeg', 'png', 'pdf', 'doc', 'docx'].includes(ext)) {
+    return file;
+  }
+  if (file.type.startsWith('image/') || ['webp', 'bmp', 'gif', 'svg'].includes(ext)) {
+    try {
+      return await new Promise((resolve) => {
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth || img.width;
+          canvas.height = img.naturalHeight || img.height;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0);
+          canvas.toBlob((blob) => {
+            if (blob) {
+              const newName = file.name.replace(/\.[^/.]+$/, '') + '.jpg';
+              const converted = new File([blob], newName, { type: 'image/jpeg' });
+              resolve(converted);
+            } else {
+              resolve(file);
+            }
+          }, 'image/jpeg', 0.95);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve(file);
+        };
+        img.src = url;
+      });
+    } catch {
+      return file;
+    }
+  }
+  return file;
+}
+
+async function handleFileSelected(originalFile) {
   hideAlert();
-  if (!file || state.isUploading) return;
-  if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-    showAlert('Only PDF files (.pdf) are accepted.');
+  if (!originalFile || state.isUploading) return;
+
+  const ext = (originalFile.name || '').split('.').pop().toLowerCase();
+  const allowedExts = ['pdf', 'doc', 'docx', 'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'];
+  const isAllowed =
+    allowedExts.includes(ext) ||
+    originalFile.type === 'application/pdf' ||
+    originalFile.type.startsWith('image/') ||
+    originalFile.type.includes('word') ||
+    originalFile.type.includes('officedocument');
+
+  if (!isAllowed) {
+    showAlert('Only PDF, Word (.doc, .docx), and Image (.jpg, .png, etc.) files are accepted.');
     return;
   }
+
   const maxBytes = Number(state.settings.max_pdf_size_mb || 50) * 1024 * 1024;
-  if (file.size > maxBytes) {
+  if (originalFile.size > maxBytes) {
     showAlert(`File is too large. Maximum allowed size is ${state.settings.max_pdf_size_mb || 50} MB.`);
     return;
   }
@@ -277,13 +331,14 @@ async function handleFileSelected(file) {
   const progressBar = document.getElementById('uploadProgressBar');
   const statusText = document.getElementById('uploadStatusText');
   if (progressBar) progressBar.style.width = '0%';
-  if (statusText) statusText.textContent = 'Uploading PDF (0%)...';
+  if (statusText) statusText.textContent = 'Preparing file...';
 
   try {
+    const file = await ensureCompatibleImage(originalFile);
     const uploaded = await uploadPdfWithProgress(file, (pct) => {
       if (progressBar) progressBar.style.width = `${pct}%`;
       if (statusText) {
-        statusText.textContent = pct >= 95 ? 'Processing PDF & analyzing pages...' : `Uploading PDF (${pct}%)...`;
+        statusText.textContent = pct >= 95 ? 'Processing document & analyzing pages...' : `Uploading file (${pct}%)...`;
       }
     });
 
@@ -353,7 +408,12 @@ async function loadPdfPreview(previewUrl, localFile = null) {
   setPreviewLoading(true);
   try {
     let source = { url: previewUrl, withCredentials: true };
-    if (localFile && typeof localFile.arrayBuffer === 'function') {
+    if (
+      localFile &&
+      typeof localFile.arrayBuffer === 'function' &&
+      localFile.name &&
+      localFile.name.toLowerCase().endsWith('.pdf')
+    ) {
       try {
         const buf = await localFile.arrayBuffer();
         source = { data: new Uint8Array(buf) };
@@ -367,7 +427,7 @@ async function loadPdfPreview(previewUrl, localFile = null) {
     await renderPreviewPage(1);
   } catch (err) {
     setPreviewLoading(false);
-    showAlert(`Unable to load PDF preview: ${err.message}`, 'warning');
+    showAlert(`Unable to load preview: ${err.message}`, 'warning');
   }
 }
 

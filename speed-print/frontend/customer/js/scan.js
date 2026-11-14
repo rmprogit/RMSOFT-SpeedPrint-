@@ -373,10 +373,11 @@ function applyBarcodeConfigLocks() {
   const allowEdit = Boolean(b.allowCustomerConfig);
   const isPreloaded = b.barcodeType === 'preloaded_job';
 
+  const hasFlexibleOptions = b.colorMode === 'all' || b.sides === 'all';
   const lockBadge = document.getElementById('configLockBadge');
-  if (allowEdit) {
+  if (allowEdit || hasFlexibleOptions) {
     lockBadge.className = 'badge bg-primary';
-    lockBadge.textContent = 'Customer Editable Options';
+    lockBadge.textContent = 'Customer Selectable Options';
   } else if (isPreloaded) {
     lockBadge.className = 'badge bg-dark';
     lockBadge.textContent = 'Pre-Loaded Fixed Job';
@@ -389,7 +390,11 @@ function applyBarcodeConfigLocks() {
     const group = btn.dataset.group;
     const val = btn.dataset.value;
     btn.classList.toggle('selected', state.config[group] === val);
-    btn.disabled = !allowEdit;
+    const isGroupEditable =
+      allowEdit ||
+      (group === 'colorMode' && b.colorMode === 'all') ||
+      (group === 'sides' && b.sides === 'all');
+    btn.disabled = !isGroupEditable;
   });
 
   const lockCopiesAndRange = isPreloaded && !allowEdit;
@@ -434,9 +439,9 @@ async function lookupBarcode(rawCode) {
     document.getElementById('scanUpiStatusBox').classList.add('d-none');
 
     state.config = {
-      colorMode: b.colorMode || 'bw',
-      paperSize: b.paperSize || 'A4',
-      sides: b.sides || 'single',
+      colorMode: b.colorMode && b.colorMode !== 'all' ? b.colorMode : 'bw',
+      paperSize: b.paperSize && b.paperSize !== 'all' ? b.paperSize : 'A4',
+      sides: b.sides && b.sides !== 'all' ? b.sides : 'single',
       copies: Number(b.copies || 1),
       pageRangeSpec: res.preloadedOrder?.pageRangeSpec || 'all',
       isCustomRange:
@@ -465,7 +470,11 @@ async function lookupBarcode(rawCode) {
       priceBadge.textContent = `Fixed Total: \u20B9${b.fixedAmount}`;
     } else {
       const u = b.pricingUnit === 'per_sheet' ? 'sheet' : 'page';
-      priceBadge.textContent = `\u20B9${b.effectiveUnitPrice} / ${u} (${b.paperSize} ${b.colorMode.toUpperCase()} ${b.sides})`;
+      const cStr = b.colorMode === 'all' ? 'Any Color/BW' : b.colorMode.toUpperCase();
+      const sStr = b.sides === 'all' ? 'Single/Double' : b.sides;
+      priceBadge.textContent = b.effectiveUnitPrice
+        ? `\u20B9${b.effectiveUnitPrice} / ${u} (${b.paperSize} ${cStr} ${sStr})`
+        : `Standard Rates (${b.paperSize} ${cStr} ${sStr})`;
     }
 
     const autoBadge = document.getElementById('activeAutoPrintBadge');
@@ -530,15 +539,69 @@ async function lookupBarcode(rawCode) {
   }
 }
 
-async function handleFileSelected(file) {
+async function ensureCompatibleImage(file) {
+  if (!file) return file;
+  const ext = (file.name || '').split('.').pop().toLowerCase();
+  if (['jpg', 'jpeg', 'png', 'pdf', 'doc', 'docx'].includes(ext)) {
+    return file;
+  }
+  if (file.type.startsWith('image/') || ['webp', 'bmp', 'gif', 'svg'].includes(ext)) {
+    try {
+      return await new Promise((resolve) => {
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth || img.width;
+          canvas.height = img.naturalHeight || img.height;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0);
+          canvas.toBlob((blob) => {
+            if (blob) {
+              const newName = file.name.replace(/\.[^/.]+$/, '') + '.jpg';
+              const converted = new File([blob], newName, { type: 'image/jpeg' });
+              resolve(converted);
+            } else {
+              resolve(file);
+            }
+          }, 'image/jpeg', 0.95);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve(file);
+        };
+        img.src = url;
+      });
+    } catch {
+      return file;
+    }
+  }
+  return file;
+}
+
+async function handleFileSelected(originalFile) {
   hideAlert();
-  if (!state.barcode || !file || state.isUploading) return;
-  if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-    showAlert('Only PDF files (.pdf) are accepted.');
+  if (!state.barcode || !originalFile || state.isUploading) return;
+
+  const ext = (originalFile.name || '').split('.').pop().toLowerCase();
+  const allowedExts = ['pdf', 'doc', 'docx', 'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'];
+  const isAllowed =
+    allowedExts.includes(ext) ||
+    originalFile.type === 'application/pdf' ||
+    originalFile.type.startsWith('image/') ||
+    originalFile.type.includes('word') ||
+    originalFile.type.includes('officedocument');
+
+  if (!isAllowed) {
+    showAlert('Only PDF, Word (.doc, .docx), and Image (.jpg, .png, etc.) files are accepted.');
     return;
   }
+
   const maxBytes = Number(state.settings.max_pdf_size_mb || 50) * 1024 * 1024;
-  if (file.size > maxBytes) {
+  if (originalFile.size > maxBytes) {
     showAlert(`File exceeds ${state.settings.max_pdf_size_mb || 50} MB limit.`);
     return;
   }
@@ -548,6 +611,7 @@ async function handleFileSelected(file) {
   scanDropzone.classList.add('is-uploading');
   document.getElementById('scanUploadSpinner').classList.remove('d-none');
   try {
+    const file = await ensureCompatibleImage(originalFile);
     const fd = new FormData();
     fd.append('pdf', file);
     const uploaded = await apiFetch(
@@ -604,7 +668,12 @@ async function loadPdfPreview(previewUrl, localFile = null) {
   setPreviewLoading(true);
   try {
     let source = { url: previewUrl, withCredentials: true };
-    if (localFile && typeof localFile.arrayBuffer === 'function') {
+    if (
+      localFile &&
+      typeof localFile.arrayBuffer === 'function' &&
+      localFile.name &&
+      localFile.name.toLowerCase().endsWith('.pdf')
+    ) {
       try {
         const buf = await localFile.arrayBuffer();
         source = { data: new Uint8Array(buf) };
@@ -618,7 +687,7 @@ async function loadPdfPreview(previewUrl, localFile = null) {
     await renderPreviewPage(1);
   } catch (err) {
     setPreviewLoading(false);
-    showAlert(`Unable to load PDF preview: ${err.message}`, 'warning');
+    showAlert(`Unable to load preview: ${err.message}`, 'warning');
   }
 }
 

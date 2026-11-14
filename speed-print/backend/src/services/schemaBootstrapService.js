@@ -135,9 +135,9 @@ async function ensureExtendedSchema() {
           barcode_type ENUM('pricing_preset', 'preloaded_job') NOT NULL DEFAULT 'pricing_preset',
           pricing_rule_id BIGINT UNSIGNED NULL,
           assigned_printer_id BIGINT UNSIGNED NULL,
-          color_mode ENUM('bw', 'color') NOT NULL DEFAULT 'bw',
+          color_mode ENUM('bw', 'color', 'all') NOT NULL DEFAULT 'bw',
           paper_size ENUM('A4', 'A3', 'Letter') NOT NULL DEFAULT 'A4',
-          sides ENUM('single', 'double') NOT NULL DEFAULT 'single',
+          sides ENUM('single', 'double', 'all') NOT NULL DEFAULT 'single',
           copies INT UNSIGNED NOT NULL DEFAULT 1,
           allow_customer_config TINYINT(1) NOT NULL DEFAULT 0,
           custom_unit_price DECIMAL(10, 2) NULL,
@@ -192,6 +192,15 @@ async function ensureExtendedSchema() {
       db.query(`
         ALTER TABLE print_payments
         MODIFY COLUMN verification_source VARCHAR(64) NULL
+      `).catch(() => { }),
+      db.query(`
+        ALTER TABLE printers
+        MODIFY COLUMN printer_type ENUM('bw', 'color', 'all') NOT NULL
+      `).catch(() => { }),
+      db.query(`
+        ALTER TABLE print_barcodes
+        MODIFY COLUMN color_mode ENUM('bw', 'color', 'all') NOT NULL DEFAULT 'bw',
+        MODIFY COLUMN sides ENUM('single', 'double', 'all') NOT NULL DEFAULT 'single'
       `).catch(() => { })
     );
 
