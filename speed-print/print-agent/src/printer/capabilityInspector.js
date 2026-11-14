@@ -60,7 +60,7 @@ function mapRawWmiPrinterItem(item) {
   return {
     windowsPrinterName: item.Name,
     driverName: item.DriverName || null,
-    portName: item.PortName || null,
+    portName: item.PortName ? String(item.PortName).slice(0, 120) : null,
     status: mapped.status,
     statusMessage: mapped.statusMessage,
     supportsColor: Boolean(supportsColor),

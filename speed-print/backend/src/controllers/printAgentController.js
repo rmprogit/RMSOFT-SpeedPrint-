@@ -14,7 +14,7 @@ const heartbeatSchema = z.object({
       z.object({
         windowsPrinterName: z.string().min(1).max(200),
         driverName: z.string().max(200).optional().nullable(),
-        portName: z.string().max(120).optional().nullable(),
+        portName: z.string().max(300).optional().nullable(),
         status: z.enum(['online', 'offline', 'paused', 'error', 'paper_out', 'jam', 'unknown']),
         statusMessage: z.string().max(255).optional().nullable(),
         supportsColor: z.boolean().optional(),
@@ -83,7 +83,7 @@ async function heartbeat(req, res, next) {
                WHERE id = ?`,
               [
                 p.driverName || null,
-                p.portName || null,
+                p.portName ? String(p.portName).slice(0, 120) : null,
                 p.status,
                 p.statusMessage || null,
                 typeof p.supportsColor === 'boolean' ? (p.supportsColor ? 1 : 0) : null,
@@ -300,11 +300,11 @@ async function downloadJobFile(req, res, next) {
 
     const resolvedPath = job.file_path
       ? await documentStorageService.ensureLocalDocument({
-          filePath: job.file_path,
-          docKey: job.order_uuid ? `processed:${job.order_uuid}` : null,
-          fallbackDocKey: job.document_token ? `upload:${job.document_token}` : null,
-          kind: 'processed',
-        })
+        filePath: job.file_path,
+        docKey: job.order_uuid ? `processed:${job.order_uuid}` : null,
+        fallbackDocKey: job.document_token ? `upload:${job.document_token}` : null,
+        kind: 'processed',
+      })
       : null;
     if (!resolvedPath || !fs.existsSync(resolvedPath)) {
       return res.status(410).json({ error: 'FILE_MISSING', message: 'Print PDF file is missing on server' });
