@@ -10,7 +10,12 @@ function normalizeReportType(type, fallback = 'all') {
 
 function normalizeDateInput(val, fallback) {
   const s = String(val || '').trim();
-  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : fallback;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(s)) {
+    const [d, m, y] = s.split('/');
+    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+  }
+  return fallback;
 }
 
 function formatPaymentMethodLabel(method) {
@@ -23,21 +28,40 @@ function formatPaymentMethodLabel(method) {
 
 function fmtDateTimeIso(val) {
   if (!val) return '-';
-  const d = new Date(val);
+  const d = val instanceof Date ? val : new Date(val);
   if (Number.isNaN(d.getTime())) return String(val);
   const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const day = pad(d.getDate());
+  const month = pad(d.getMonth() + 1);
+  const year = d.getFullYear();
+  let hours = d.getHours();
+  const minutes = pad(d.getMinutes());
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12;
+  const hoursStr = pad(hours ? hours : 12);
+  return `${day}/${month}/${year}, ${hoursStr}:${minutes} ${ampm}`;
 }
 
 function fmtDateOnly(val) {
   if (!val) return '';
-  if (val instanceof Date && !Number.isNaN(val.getTime())) {
-    return val.toISOString().slice(0, 10);
+  const pad = (n) => String(n).padStart(2, '0');
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val.trim())) {
+    const [y, m, d] = val.trim().slice(0, 10).split('-');
+    return `${d}/${m}/${y}`;
   }
-  const s = String(val);
-  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
-  const d = new Date(s);
-  return Number.isNaN(d.getTime()) ? s : d.toISOString().slice(0, 10);
+  const d = val instanceof Date ? val : new Date(val);
+  if (Number.isNaN(d.getTime())) return String(val);
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+}
+
+function fmtMonthOnly(val) {
+  if (!val) return '';
+  const s = String(val).trim();
+  if (/^\d{4}-\d{2}/.test(s)) {
+    const [y, m] = s.slice(0, 7).split('-');
+    return `${m}/${y}`;
+  }
+  return s;
 }
 
 function toNum(val) {
@@ -90,14 +114,14 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
             COALESCE(SUM(gst_amount), 0.00) AS total_gst,
             COALESCE(SUM(total_amount), 0.00) AS total_revenue
      FROM print_orders
-     WHERE payment_status = 'paid' AND DATE(paid_at) BETWEEN ? AND ?`,
+     WHERE payment_status = 'paid' AND DATE(COALESCE(paid_at, created_at)) BETWEEN ? AND ?`,
     [from, to]
   );
 
   const summaryPromises = includeSummary
     ? [
         db.query(
-          `SELECT DATE(paid_at) AS sale_date,
+          `SELECT DATE(COALESCE(paid_at, created_at)) AS sale_date,
                   COUNT(*) AS orders_count,
                   COALESCE(SUM(printable_pages), 0) AS pages_printed,
                   COALESCE(SUM(physical_sheets), 0) AS sheets_used,
@@ -105,13 +129,13 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                   COALESCE(SUM(gst_amount), 0.00) AS gst_total,
                   COALESCE(SUM(total_amount), 0.00) AS revenue_total
            FROM print_orders
-           WHERE payment_status = 'paid' AND DATE(paid_at) BETWEEN ? AND ?
-           GROUP BY DATE(paid_at)
+           WHERE payment_status = 'paid' AND DATE(COALESCE(paid_at, created_at)) BETWEEN ? AND ?
+           GROUP BY DATE(COALESCE(paid_at, created_at))
            ORDER BY sale_date DESC`,
           [from, to]
         ),
         db.query(
-          `SELECT DATE_FORMAT(paid_at, '%Y-%m') AS sale_month,
+          `SELECT DATE_FORMAT(COALESCE(paid_at, created_at), '%Y-%m') AS sale_month,
                   COUNT(*) AS orders_count,
                   COALESCE(SUM(printable_pages), 0) AS pages_printed,
                   COALESCE(SUM(physical_sheets), 0) AS sheets_used,
@@ -119,8 +143,8 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                   COALESCE(SUM(gst_amount), 0.00) AS gst_total,
                   COALESCE(SUM(total_amount), 0.00) AS revenue_total
            FROM print_orders
-           WHERE payment_status = 'paid' AND DATE(paid_at) BETWEEN ? AND ?
-           GROUP BY DATE_FORMAT(paid_at, '%Y-%m')
+           WHERE payment_status = 'paid' AND DATE(COALESCE(paid_at, created_at)) BETWEEN ? AND ?
+           GROUP BY DATE_FORMAT(COALESCE(paid_at, created_at), '%Y-%m')
            ORDER BY sale_month DESC`,
           [from, to]
         ),
@@ -133,7 +157,7 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                   COALESCE(SUM(o.total_amount), 0.00) AS revenue_total
            FROM print_orders o
            LEFT JOIN printers p ON p.id = o.assigned_printer_id
-           WHERE o.payment_status = 'paid' AND DATE(o.paid_at) BETWEEN ? AND ?
+           WHERE o.payment_status = 'paid' AND DATE(COALESCE(o.paid_at, o.created_at)) BETWEEN ? AND ?
            GROUP BY p.id, p.display_name, p.printer_type, o.color_mode
            ORDER BY revenue_total DESC`,
           [from, to]
@@ -145,7 +169,7 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                   COALESCE(SUM(physical_sheets), 0) AS sheets_used,
                   COALESCE(SUM(total_amount), 0.00) AS revenue_total
            FROM print_orders
-           WHERE payment_status = 'paid' AND DATE(paid_at) BETWEEN ? AND ?
+           WHERE payment_status = 'paid' AND DATE(COALESCE(paid_at, created_at)) BETWEEN ? AND ?
            GROUP BY color_mode`,
           [from, to]
         ),
@@ -166,7 +190,7 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                GROUP BY order_id
              ) pm ON pm.max_id = p1.id
            ) pay ON pay.order_id = o.id
-           WHERE o.payment_status = 'paid' AND DATE(o.paid_at) BETWEEN ? AND ?
+           WHERE o.payment_status = 'paid' AND DATE(COALESCE(o.paid_at, o.created_at)) BETWEEN ? AND ?
            GROUP BY COALESCE(pay.method, 'razorpay')
            ORDER BY revenue_total DESC`,
           [from, to]
@@ -229,8 +253,8 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
              GROUP BY order_id
            ) pm ON pm.max_id = p1.id
          ) pay ON pay.order_id = o.id
-         WHERE o.payment_status = 'paid' AND DATE(o.paid_at) BETWEEN ? AND ?
-         ORDER BY o.paid_at DESC, o.id DESC`,
+         WHERE o.payment_status = 'paid' AND DATE(COALESCE(o.paid_at, o.created_at)) BETWEEN ? AND ?
+         ORDER BY COALESCE(o.paid_at, o.created_at) DESC, o.id DESC`,
         [from, to]
       )
     : Promise.resolve([]);
@@ -379,7 +403,7 @@ async function generateSummaryExcelBuffer(reportData) {
   workbook.creator = shopName;
   workbook.created = new Date();
 
-  const periodText = `Period: ${reportData.range.fromDate} to ${reportData.range.toDate} | Generated: ${fmtDateTimeIso(new Date())}`;
+  const periodText = `Period: ${fmtDateOnly(reportData.range.fromDate)} to ${fmtDateOnly(reportData.range.toDate)} | Generated: ${fmtDateTimeIso(new Date())}`;
   const s = reportData.summary || {};
 
   // 1. Overview Sheet
@@ -496,7 +520,7 @@ async function generateSummaryExcelBuffer(reportData) {
 
   // 3. Monthly Sales Sheet
   const monthlyRows = (reportData.monthlySales || []).map((r) => ({
-    sale_month: r.sale_month || '',
+    sale_month: fmtMonthOnly(r.sale_month),
     orders_count: Number(r.orders_count || 0),
     pages_printed: Number(r.pages_printed || 0),
     sheets_used: Number(r.sheets_used || 0),
@@ -601,7 +625,7 @@ async function generateDetailsExcelBuffer(reportData) {
 
   const orders = reportData.detailedOrders || [];
   const s = reportData.summary || {};
-  const subtitle = `Period: ${reportData.range.fromDate} to ${reportData.range.toDate} | Orders: ${orders.length} | Total Revenue: INR ${s.total_revenue || '0.00'} | Generated: ${fmtDateTimeIso(new Date())}`;
+  const subtitle = `Period: ${fmtDateOnly(reportData.range.fromDate)} to ${fmtDateOnly(reportData.range.toDate)} | Orders: ${orders.length} | Total Revenue: INR ${s.total_revenue || '0.00'} | Generated: ${fmtDateTimeIso(new Date())}`;
 
   const detailRows = orders.map((o, idx) => ({
     sno: idx + 1,
@@ -636,7 +660,7 @@ async function generateDetailsExcelBuffer(reportData) {
     subtitle,
     columns: [
       { header: '#', key: 'sno', width: 7, align: 'center', numFmt: '#,##0' },
-      { header: 'Paid Date & Time', key: 'paid_at', width: 18 },
+      { header: 'Paid Date & Time', key: 'paid_at', width: 22 },
       { header: 'Order Number', key: 'order_number', width: 18 },
       { header: 'Order Status', key: 'order_status', width: 14 },
       { header: 'Customer Name', key: 'customer_name', width: 20 },
@@ -718,7 +742,7 @@ function drawPdfHeader(doc, { shopMeta, reportTitle, fromDate, toDate }) {
     doc.font('Helvetica').fontSize(8.5).fillColor('#475569').text(metaParts.join(' | '));
   }
   doc.font('Helvetica').fontSize(9).fillColor('#475569').text(
-    `Period: ${fromDate} to ${toDate}   |   Generated: ${fmtDateTimeIso(new Date())}`
+    `Period: ${fmtDateOnly(fromDate)} to ${fmtDateOnly(toDate)}   |   Generated: ${fmtDateTimeIso(new Date())}`
   );
   doc.moveDown(0.35);
   doc.moveTo(startX, doc.y).lineTo(startX + usableW, doc.y).strokeColor('#cbd5e1').lineWidth(1).stroke();
@@ -956,7 +980,7 @@ function generateSummaryPdfBuffer(reportData) {
 
     // 4. Monthly Sales Summary
     const monRows = (reportData.monthlySales || []).map((r) => ({
-      month: r.sale_month || '',
+      month: fmtMonthOnly(r.sale_month),
       orders: String(r.orders_count || 0),
       pages: String(r.pages_printed || 0),
       taxable: toMoneyStr(r.taxable_total),

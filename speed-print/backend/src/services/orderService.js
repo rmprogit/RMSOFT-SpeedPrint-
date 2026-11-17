@@ -105,27 +105,31 @@ async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null
 }
 
 /**
- * Admin-only barcode scan lookup.
+ * Admin-only barcode scan lookup & quick search.
  */
 async function scanBarcodeForAdmin({ barcodeValue, adminUserId, ipAddress, userAgent }) {
-  const rows = await db.query(
-    `SELECT b.*, o.id AS order_id, o.order_uuid, o.order_number, o.order_status, o.payment_status,
+  const rawCode = String(barcodeValue || '').trim();
+  const cleanCode = rawCode.replace(/^[#]/, '').trim();
+
+  let rows = await db.query(
+    `SELECT b.id AS barcode_record_id, b.barcode_value, b.scan_count,
+            o.id AS order_id, o.order_uuid, o.order_number, o.order_status, o.payment_status,
             o.total_amount, o.color_mode, o.paper_size, o.sides, o.copies, o.printable_pages, o.physical_sheets,
             o.paid_at, o.completed_at, o.created_at,
             c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email,
             pay.razorpay_order_id, pay.razorpay_payment_id, pay.status AS pay_status
-     FROM barcode_records b
-     JOIN print_orders o ON o.id = b.order_id
-     JOIN customers c ON c.id = o.customer_id
+     FROM print_orders o
+     LEFT JOIN barcode_records b ON b.order_id = o.id
+     LEFT JOIN customers c ON c.id = o.customer_id
      LEFT JOIN print_payments pay ON pay.order_id = o.id
-     WHERE b.barcode_value = ?
-     ORDER BY pay.id DESC
+     WHERE b.barcode_value = ? OR b.barcode_value = ? OR o.order_number = ? OR o.order_number = ? OR o.order_uuid = ? OR o.order_uuid = ?
+     ORDER BY o.id DESC, pay.id DESC
      LIMIT 1`,
-    [barcodeValue]
+    [rawCode, cleanCode, rawCode, cleanCode, rawCode, cleanCode]
   );
 
   if (rows.length === 0) {
-    const pb = await printBarcodeService.getBarcodeByCode(barcodeValue).catch(() => null);
+    const pb = await printBarcodeService.getBarcodeByCode(cleanCode || rawCode).catch(() => null);
     if (pb) {
       await logAdminActivity({
         userId: adminUserId,
@@ -142,19 +146,43 @@ async function scanBarcodeForAdmin({ barcodeValue, adminUserId, ipAddress, userA
       };
     }
 
-    const err = new Error(`Barcode "${barcodeValue}" not found`);
-    err.statusCode = 404;
-    err.code = 'BARCODE_NOT_FOUND';
-    throw err;
+    // Try partial order number, token, or customer phone lookup
+    const partialMatch = await db.query(
+      `SELECT b.id AS barcode_record_id, b.barcode_value, b.scan_count,
+              o.id AS order_id, o.order_uuid, o.order_number, o.order_status, o.payment_status,
+              o.total_amount, o.color_mode, o.paper_size, o.sides, o.copies, o.printable_pages, o.physical_sheets,
+              o.paid_at, o.completed_at, o.created_at,
+              c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email,
+              pay.razorpay_order_id, pay.razorpay_payment_id, pay.status AS pay_status
+       FROM print_orders o
+       LEFT JOIN barcode_records b ON b.order_id = o.id
+       LEFT JOIN customers c ON c.id = o.customer_id
+       LEFT JOIN print_payments pay ON pay.order_id = o.id
+       WHERE o.order_number LIKE ? OR o.order_uuid LIKE ? OR c.phone = ? OR b.barcode_value LIKE ?
+       ORDER BY o.id DESC, pay.id DESC
+       LIMIT 1`,
+      [`%${cleanCode}%`, `%${cleanCode}%`, cleanCode, `%${cleanCode}%`]
+    );
+
+    if (partialMatch.length > 0) {
+      rows = partialMatch;
+    } else {
+      const err = new Error(`Order or barcode "${barcodeValue}" not found`);
+      err.statusCode = 404;
+      err.code = 'BARCODE_NOT_FOUND';
+      throw err;
+    }
   }
 
   const record = rows[0];
-  await db.query(
-    `UPDATE barcode_records
-     SET scan_count = scan_count + 1, last_scanned_at = NOW(), last_scanned_by = ?
-     WHERE id = ?`,
-    [adminUserId, record.id]
-  );
+  if (record.barcode_record_id) {
+    await db.query(
+      `UPDATE barcode_records
+       SET scan_count = scan_count + 1, last_scanned_at = NOW(), last_scanned_by = ?
+       WHERE id = ?`,
+      [adminUserId, record.barcode_record_id]
+    ).catch(() => { });
+  }
 
   const [jobs, reprints, items] = await Promise.all([
     db.query('SELECT * FROM print_jobs WHERE order_id = ? ORDER BY id DESC', [record.order_id]),
@@ -431,10 +459,6 @@ async function recoverUncertainJob({ jobId, action, note, adminUserId, ipAddress
 
     return { jobId: job.id, action, orderId: job.order_id };
   });
-
-  if (action === 'confirm_printed' && result.orderId) {
-    retentionService.purgeOrderDocuments(result.orderId).catch(() => { });
-  }
 
   if (jobToBroadcast) {
     queueService.notifyAgentsJobAvailable(jobToBroadcast);

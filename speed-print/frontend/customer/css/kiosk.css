@@ -507,3 +507,93 @@ body {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ==========================================================================
+   DEVELOPED BY RUPAM MANDAL BRANDING
+   ========================================================================== */
+.sp-header-badges {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.sp-header-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 9999px;
+  padding: 0.28rem 0.75rem;
+  font-size: 0.78rem;
+  color: #f1f5f9;
+  letter-spacing: 0.01em;
+  backdrop-filter: blur(6px);
+}
+
+.sp-header-badge.dev-badge {
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.35) 0%, rgba(30, 58, 138, 0.5) 100%);
+  border-color: rgba(147, 197, 253, 0.35);
+  font-weight: 500;
+}
+
+.sp-header-badge.dev-badge strong {
+  color: #93c5fd;
+  font-weight: 700;
+}
+
+.sp-footer {
+  background: #090e17;
+  color: #94a3b8;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  margin-top: 3.5rem;
+  padding: 1.25rem 0;
+  position: relative;
+  z-index: 10;
+}
+
+.sp-footer-inner {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+.sp-dev-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.22) 0%, rgba(30, 64, 175, 0.15) 100%);
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  padding: 0.45rem 1.1rem;
+  border-radius: 9999px;
+  font-size: 0.85rem;
+  color: #e2e8f0;
+  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.15);
+  transition: all 0.2s ease;
+}
+
+.sp-dev-pill:hover {
+  border-color: rgba(96, 165, 250, 0.6);
+  box-shadow: 0 4px 16px rgba(37, 99, 235, 0.25);
+}
+
+.sp-dev-tag {
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 0.15rem 0.45rem;
+  border-radius: 5px;
+}
+
+.sp-dev-name {
+  color: #ffffff;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+

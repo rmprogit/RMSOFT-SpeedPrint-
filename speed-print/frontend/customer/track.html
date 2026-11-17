@@ -25,6 +25,15 @@
           <div class="sp-brand-sub text-truncate">Live Order Tracker</div>
         </div>
       </div>
+      <div class="sp-header-badges d-none d-md-flex">
+        <span class="sp-header-badge dev-badge">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="16 18 22 12 16 6"></polyline>
+            <polyline points="8 6 2 12 8 18"></polyline>
+          </svg>
+          <span>Developed by: <strong>Rupam Mandal</strong></span>
+        </span>
+      </div>
       <div class="d-flex gap-2">
         <a href="/" class="btn btn-outline-light btn-sm fw-semibold">New Print Order</a>
       </div>
@@ -40,7 +49,7 @@
             <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
               <div class="min-w-0">
                 <h3 class="h4 fw-bold mb-0 text-break">Order <span id="tOrderNum">-</span></h3>
-                <small class="text-muted">Paid: <span id="tPaidAt">-</span></small>
+                <small class="text-muted d-block">Paid: <span id="tPaidAt">-</span></small>
               </div>
               <span id="tStatusBadge" class="badge bg-primary fs-6">-</span>
             </div>
@@ -48,9 +57,11 @@
               <svg id="tBarcode" class="w-100"></svg>
             </div>
             <div id="tSummary" class="small mb-3"></div>
-            <a id="tInvoiceBtn" href="#" class="btn btn-outline-primary w-100 fw-semibold py-2">Download Tax Invoice PDF</a>
+            <a id="tInvoiceBtn" href="#" class="btn btn-outline-primary w-100 fw-semibold py-2">Download Tax Invoice
+              PDF</a>
           </div>
-          <div id="trackLoading" class="text-center py-4 text-muted d-flex align-items-center justify-content-center gap-2">
+          <div id="trackLoading"
+            class="text-center py-4 text-muted d-flex align-items-center justify-content-center gap-2">
             <div class="spinner-border spinner-border-sm text-primary" role="status" aria-hidden="true"></div>
             <span>Loading order status...</span>
           </div>
@@ -58,6 +69,17 @@
       </div>
     </div>
   </main>
+
+  <footer class="sp-footer">
+    <div class="container">
+      <div class="sp-footer-inner justify-content-center">
+        <div class="sp-dev-pill">
+          <span class="sp-dev-tag">Developer</span>
+          <span>Developed by: <strong class="sp-dev-name">Rupam Mandal</strong></span>
+        </div>
+      </div>
+    </div>
+  </footer>
 
   <script src="/vendor/jsbarcode/JsBarcode.all.min.js"></script>
   <script src="/js/track.js"></script>

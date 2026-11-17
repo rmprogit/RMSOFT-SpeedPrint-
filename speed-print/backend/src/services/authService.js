@@ -25,6 +25,7 @@ const ROLE_PERMISSIONS = {
     'reports:read',
     'reports:export',
     'audit:read',
+    'audit:clear',
     'settings:write',
     'users:read',
     'users:write',
@@ -49,6 +50,7 @@ const ROLE_PERMISSIONS = {
     'reports:read',
     'reports:export',
     'audit:read',
+    'audit:clear',
     'settings:write',
   ]),
   operator: new Set([
@@ -63,6 +65,7 @@ const ROLE_PERMISSIONS = {
     'barcodes:read',
     'payments:read',
     'reports:read',
+    'reports:export',
   ]),
   auditor: new Set([
     'dashboard:read',

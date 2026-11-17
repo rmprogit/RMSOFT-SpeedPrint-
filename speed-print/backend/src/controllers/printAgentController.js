@@ -340,6 +340,37 @@ async function updateJobStatus(req, res, next) {
         throw err;
       }
 
+      // Monotonic status guard: never let late/out-of-order intermediate status updates
+      // overwrite a completed or failed job (prevents async race conditions from reverting
+      // completed jobs back to 'printing' or 'spooling').
+      const statusRank = {
+        pending: 0,
+        claimed: 1,
+        downloading: 2,
+        spooling: 3,
+        printing: 4,
+        uncertain: 5,
+        completed: 6,
+        failed: 6,
+      };
+      const currentStatus = String(job.status || '');
+      const incomingStatus = String(body.status || '');
+      const isTerminal = currentStatus === 'completed' || currentStatus === 'failed';
+      const isStaleBackward =
+        isTerminal ||
+        (statusRank[incomingStatus] !== undefined &&
+          statusRank[currentStatus] !== undefined &&
+          statusRank[incomingStatus] < statusRank[currentStatus]);
+
+      if (isStaleBackward) {
+        return {
+          jobId: job.id,
+          status: currentStatus,
+          orderId: job.order_id,
+          ignoredStaleUpdate: true,
+        };
+      }
+
       const requiresRecovery =
         typeof body.requiresManualRecovery === 'boolean'
           ? body.requiresManualRecovery
@@ -424,14 +455,9 @@ async function updateJobStatus(req, res, next) {
       return { jobId: job.id, status: body.status, orderId: job.order_id };
     });
 
-    if (body.status === 'completed' && updated.orderId) {
-      retentionService.purgeOrderDocuments(updated.orderId).catch((err) => {
-        logger.warn('Failed to purge order documents after agent print completion', {
-          orderId: updated.orderId,
-          error: err.message,
-        });
-      });
-    }
+    // Do NOT purge order PDFs immediately on completion — retain them until the
+    // scheduled retention cleanup window (paid_retention_hours) so reprints and
+    // jam recovery remain possible and completion latency stays minimal.
 
     return res.json({ ok: true, ...updated });
   } catch (err) {

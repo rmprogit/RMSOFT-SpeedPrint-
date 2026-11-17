@@ -196,6 +196,31 @@
         <a href="/scan.html" target="_blank" class="btn btn-outline-success btn-sm fw-semibold">Open Customer Scanner
           &rarr;</a>
       </div>
+
+      <div class="row g-2 mb-3 align-items-center">
+        <div class="col-12 col-md-5">
+          <input id="barcodeSearchInput" type="search" class="form-control form-control-sm"
+            placeholder="Search code (SPK-/SPP-), title, printer, price..." />
+        </div>
+        <div class="col-6 col-md-3">
+          <select id="filterBarcodeType" class="form-select form-select-sm">
+            <option value="">All Barcode Types</option>
+            <option value="pricing_preset">Pricing Presets (SPK-...)</option>
+            <option value="preloaded_job">Pre-Loaded Jobs (SPP-...)</option>
+          </select>
+        </div>
+        <div class="col-6 col-md-2">
+          <select id="filterBarcodeStatus" class="form-select form-select-sm">
+            <option value="">All Statuses</option>
+            <option value="active">Active Only</option>
+            <option value="inactive">Disabled Only</option>
+          </select>
+        </div>
+        <div class="col-12 col-md-2 d-grid">
+          <button id="btnClearBarcodeFilters" type="button" class="btn btn-outline-secondary btn-sm">Clear</button>
+        </div>
+      </div>
+
       <div class="table-responsive">
         <table class="table table-sm table-hover align-middle mb-0">
           <thead>

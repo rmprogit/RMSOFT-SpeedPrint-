@@ -136,7 +136,7 @@ test('Checksum verification detects tampered PDF files', async () => {
   }
 });
 
-test('JobProcessor uses fresh cached printers and runs trackSpoolerCompletion concurrently with printing', async () => {
+test('JobProcessor uses fresh cached printers, fast-path printing, and never lets intermediate status overwrite completed', async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sp-job-fast-test-'));
   try {
     const stateFile = path.join(tmpDir, 'agent-state.json');
@@ -145,7 +145,7 @@ test('JobProcessor uses fresh cached printers and runs trackSpoolerCompletion co
     const expectedHash = sha256Hex(pdfPayload);
     const statuses = [];
     let inspectCalls = 0;
-    let printFinishedDuringTrack = false;
+    let printCalled = false;
 
     const mockApi = {
       claimJob: async () => ({
@@ -158,6 +158,10 @@ test('JobProcessor uses fresh cached printers and runs trackSpoolerCompletion co
         },
       }),
       updateJobStatus: async (jobId, payload) => {
+        // Simulate slow network for intermediate updates to verify strict ordering before 'completed'
+        if (payload.status === 'downloading' || payload.status === 'spooling') {
+          await new Promise((r) => setTimeout(r, 60));
+        }
         statuses.push({ jobId, ...payload });
       },
       downloadJobFile: async (_jobId, destPath) => {
@@ -175,19 +179,9 @@ test('JobProcessor uses fresh cached printers and runs trackSpoolerCompletion co
       },
       printRunner: {
         runSumatraPrint: async () => {
-          await new Promise((r) => setTimeout(r, 40));
+          printCalled = true;
+          await new Promise((r) => setTimeout(r, 20));
           return { ok: true };
-        },
-      },
-      spooler: {
-        getSpoolerJobs: async () => [],
-        trackSpoolerCompletion: async ({ printPromise, onSpoolerJobDetected }) => {
-          // Verify printPromise was passed immediately rather than awaited sequentially beforehand
-          assert.ok(printPromise && typeof printPromise.then === 'function');
-          if (onSpoolerJobDetected) await onSpoolerJobDetected(777);
-          await printPromise;
-          printFinishedDuringTrack = true;
-          return { outcome: 'completed', spoolerJobId: 777 };
         },
       },
     });
@@ -203,10 +197,12 @@ test('JobProcessor uses fresh cached printers and runs trackSpoolerCompletion co
     ]);
 
     await processor.executeSingleJob({ id: 99 });
+    // Wait briefly to prove no stray background status updates fire after executeSingleJob resolves
+    await new Promise((r) => setTimeout(r, 100));
     assert.equal(inspectCalls, 0);
-    assert.equal(printFinishedDuringTrack, true);
+    assert.equal(printCalled, true);
     assert.equal(statuses[statuses.length - 1].status, 'completed');
-    assert.equal(statuses[statuses.length - 1].spoolerJobId, 777);
+    assert.equal(statuses.filter((s) => s.status === 'printing').length, 0);
     assert.equal(store.getJob(99), null);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });

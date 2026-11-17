@@ -10,6 +10,9 @@ const state = {
   charts: { revenue: null, mode: null },
   printersById: new Map(),
   barcodesById: new Map(),
+  barcodesList: [],
+  staffList: [],
+  auditLogsList: [],
   usersById: new Map(),
   paymentsById: new Map(),
   paymentsList: [],
@@ -39,6 +42,14 @@ function onEl(id, event, handler) {
   if (el) el.addEventListener(event, handler);
 }
 
+function debounce(fn, delay = 300) {
+  let timer;
+  return function (...args) {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn.apply(this, args), delay);
+  };
+}
+
 function esc(val) {
   return String(val ?? '')
     .replace(/&/g, '&amp;')
@@ -47,17 +58,55 @@ function esc(val) {
     .replace(/"/g, '&quot;');
 }
 
-function fmtDate(val) {
+function fmtDateOnly(val) {
   if (!val) return '-';
-  const d = new Date(val);
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val.trim())) {
+    const [y, m, d] = val.trim().slice(0, 10).split('-');
+    return `${d}/${m}/${y}`;
+  }
+  const d = val instanceof Date ? val : new Date(val);
   if (Number.isNaN(d.getTime())) return String(val);
-  return d.toLocaleString(undefined, {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+}
+
+function fmtMonthOnly(val) {
+  if (!val) return '-';
+  const s = String(val).trim();
+  if (/^\d{4}-\d{2}/.test(s)) {
+    const [y, m] = s.slice(0, 7).split('-');
+    return `${m}/${y}`;
+  }
+  return s;
+}
+
+function fmtDate(val, includeTime = true) {
+  if (!val) return '-';
+  const d = val instanceof Date ? val : new Date(val);
+  if (Number.isNaN(d.getTime())) return String(val);
+  const pad = (n) => String(n).padStart(2, '0');
+  const day = pad(d.getDate());
+  const month = pad(d.getMonth() + 1);
+  const year = d.getFullYear();
+  const dateStr = `${day}/${month}/${year}`;
+  if (!includeTime) return dateStr;
+  let hours = d.getHours();
+  const minutes = pad(d.getMinutes());
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12;
+  const hoursStr = pad(hours ? hours : 12);
+  return `${dateStr}, ${hoursStr}:${minutes} ${ampm}`;
+}
+
+function fmtTimeAgo(val) {
+  if (!val) return '';
+  const d = val instanceof Date ? val : new Date(val);
+  if (Number.isNaN(d.getTime())) return '';
+  const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+  if (diffSec < 60) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return fmtDateOnly(val);
 }
 
 function fmtPaymentBadge(status) {
@@ -300,6 +349,7 @@ function initPageQueryFilters() {
       ['orderStatus', 'filterOrderStatus'],
       ['colorMode', 'filterColorMode'],
       ['fromDate', 'filterFromDate'],
+      ['toDate', 'filterToDate'],
     ];
     for (const [param, id] of map) {
       const val = qp.get(param);
@@ -316,9 +366,10 @@ function syncOrderQuickChips() {
   const cm = document.getElementById('filterColorMode')?.value || '';
   const s = document.getElementById('filterSearch')?.value.trim() || '';
   const fd = document.getElementById('filterFromDate')?.value || '';
+  const td = document.getElementById('filterToDate')?.value || '';
 
   let activeChip = '';
-  if (!ps && !os && !cm && !s && !fd) activeChip = 'all';
+  if (!ps && !os && !cm && !s && !fd && !td) activeChip = 'all';
   else if (ps === 'pending' && !os) activeChip = 'pending_pay';
   else if (os === 'queued' && !ps) activeChip = 'queued';
   else if (os === 'completed' && !ps) activeChip = 'completed';
@@ -328,12 +379,12 @@ function syncOrderQuickChips() {
     const match = btn.dataset.chip === activeChip;
     const isDanger = btn.dataset.chip === 'uncertain';
     btn.className = `btn btn-sm ad-filter-chip order-quick-chip ${match
-        ? isDanger
-          ? 'btn-danger'
-          : 'btn-primary'
-        : isDanger
-          ? 'btn-outline-danger'
-          : 'btn-outline-secondary'
+      ? isDanger
+        ? 'btn-danger'
+        : 'btn-primary'
+      : isDanger
+        ? 'btn-outline-danger'
+        : 'btn-outline-secondary'
       }`;
   });
 }
@@ -448,7 +499,7 @@ async function loadActivePage({ silent = false } = {}) {
       else if (state.activePage === 'audit') await loadAuditPage();
     }
     const syncEl = document.getElementById('lastSyncText');
-    if (syncEl) syncEl.textContent = `Synced ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+    if (syncEl) syncEl.textContent = `Synced ${fmtDate(new Date())}`;
   } catch (err) {
     if (!silent) notifyToast(err.message, 'danger');
   } finally {
@@ -485,43 +536,13 @@ function renderAttentionBanners(alerts = {}) {
     cntBadge.classList.toggle('d-none', pendingUpi === 0);
   }
 
+  // Keep all admin pages clean without raw stacked line-item alert stripes;
+  // live badges in the sidebar & KPI cards already highlight pending actions cleanly.
   const bannersEl = document.getElementById('attentionBanners');
-  if (!bannersEl) return;
-
-  const items = [];
-  if (!alerts.razorpayConfigured && state.activePage !== 'gateway') {
-    items.push(`
-      <div class="alert alert-warning d-flex justify-content-between align-items-center flex-wrap gap-2 py-2 mb-2">
-        <div class="small fw-semibold">Razorpay online keys are not configured yet (Cash at Counter remains ready to use).</div>
-        <a href="/admin/gateway.html" class="btn btn-sm btn-dark fw-semibold text-nowrap">Configure Payment Methods</a>
-      </div>
-    `);
+  if (bannersEl) {
+    bannersEl.innerHTML = '';
+    bannersEl.classList.add('d-none');
   }
-  if (pendingUpi > 0 && state.activePage !== 'payments') {
-    items.push(`
-      <div class="alert alert-info d-flex justify-content-between align-items-center flex-wrap gap-2 py-2 mb-2">
-        <div class="small fw-semibold"><strong>${pendingUpi}</strong> customer Cash/UPI order(s) waiting for counter approval to start auto-print.</div>
-        <a href="/admin/payments.html" class="btn btn-sm btn-primary fw-semibold text-nowrap">Review &amp; Approve Now</a>
-      </div>
-    `);
-  }
-  if (Number(alerts.uncertainJobs || 0) > 0 && state.activePage !== 'orders') {
-    items.push(`
-      <div class="alert alert-danger d-flex justify-content-between align-items-center flex-wrap gap-2 py-2 mb-2">
-        <div class="small fw-semibold"><strong>${alerts.uncertainJobs}</strong> print job(s) need operator confirmation/recovery.</div>
-        <a href="/admin/orders.html?orderStatus=uncertain" class="btn btn-sm btn-danger fw-semibold text-nowrap">Inspect Orders</a>
-      </div>
-    `);
-  }
-  if (Number(alerts.connectedAgentsCount || 0) === 0 && !alerts.directSpoolerEnabled && !['print-setup', 'printers'].includes(state.activePage)) {
-    items.push(`
-      <div class="alert alert-secondary d-flex justify-content-between align-items-center flex-wrap gap-2 py-2 mb-2">
-        <div class="small fw-semibold">No Print Agent is online and Direct Server Spooler is off. Turn on Direct Spooler or start a Print Agent.</div>
-        <a href="/admin/print-setup.html" class="btn btn-sm btn-outline-dark fw-semibold text-nowrap">Open Print Setup</a>
-      </div>
-    `);
-  }
-  bannersEl.innerHTML = items.join('');
 }
 
 // ============================================================================
@@ -534,37 +555,143 @@ async function loadOverview({ silent = false } = {}) {
     kpiEl.innerHTML = `<div class="col-12">${loadingBlockHtml('Loading dashboard overview...')}</div>`;
   }
   const data = await api('/api/admin/dashboard');
-  const s = data.stats;
+  const s = data.stats || {};
   renderAttentionBanners(data.alerts || {});
-  const onlinePrinters = data.printers.filter((p) => p.status === 'online').length;
+
+  // Live real-time clock ticker
+  if (!state.heroClockInterval) {
+    const updateClock = () => {
+      const el = document.getElementById('heroLiveClock');
+      if (el) {
+        const now = new Date();
+        const dateStr = now.toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short' });
+        const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });
+        el.textContent = `${dateStr} • ${timeStr}`;
+      }
+    };
+    updateClock();
+    state.heroClockInterval = setInterval(updateClock, 1000);
+  }
+
+  // Greeting
+  const greetingEl = document.getElementById('heroGreeting');
+  if (greetingEl) {
+    const staffName = state.user?.fullName ? state.user.fullName.split(' ')[0] : 'Operator';
+    greetingEl.textContent = `Kiosk Workstation — Hello, ${staffName}!`;
+  }
+
+  const onlinePrinters = (data.printers || []).filter((p) => p.status === 'online').length;
+  const totalPrinters = (data.printers || []).length;
   const counterPending = Number(s.pendingCounterApprovals || 0);
 
+  // Hero status badge & summary
+  const heroSummaryPill = document.getElementById('heroSummaryPill');
+  if (heroSummaryPill) {
+    heroSummaryPill.innerHTML = `Fleet: <strong class="text-white">${onlinePrinters}/${totalPrinters} Online</strong> &bull; Queue: <strong class="text-white">${s.pendingJobs || 0}</strong>`;
+  }
+
+  const heroSystemStatus = document.getElementById('heroSystemStatus');
+  if (heroSystemStatus) {
+    if (onlinePrinters === 0 && totalPrinters > 0) {
+      heroSystemStatus.className = 'badge bg-danger text-white border border-danger d-inline-flex align-items-center gap-1 px-2 py-1 shadow-sm';
+      heroSystemStatus.innerHTML = '<span class="pulse-indicator pulse-white"></span><span id="heroStatusLabel">PRINTERS OFFLINE</span>';
+    } else if (counterPending > 0) {
+      heroSystemStatus.className = 'badge bg-warning text-dark border border-warning d-inline-flex align-items-center gap-1 px-2 py-1 shadow-sm';
+      heroSystemStatus.innerHTML = `<span class="pulse-indicator pulse-amber"></span><span id="heroStatusLabel">${counterPending} CASH PENDING</span>`;
+    } else {
+      heroSystemStatus.className = 'badge bg-success text-white border border-success d-inline-flex align-items-center gap-1 px-2 py-1 shadow-sm';
+      heroSystemStatus.innerHTML = '<span class="pulse-indicator pulse-white"></span><span id="heroStatusLabel">SYSTEM ONLINE</span>';
+    }
+  }
+
+  // Clear overview attention wrap if present
+  const attentionWrap = document.getElementById('overviewAttentionWrap');
+  if (attentionWrap) {
+    attentionWrap.innerHTML = '';
+    attentionWrap.classList.add('d-none');
+  }
+
+  // Quick Counter Badge on Workstation Bar
+  const quickCounterBadge = document.getElementById('quickBadgeCounter');
+  if (quickCounterBadge) {
+    quickCounterBadge.textContent = String(counterPending);
+    quickCounterBadge.className = 'badge bg-danger text-white ms-1';
+    quickCounterBadge.classList.toggle('d-none', counterPending === 0);
+  }
+
+  // Enhanced KPI Cards
   const cards = [
-    { label: "Today's Orders", val: s.todayOrders, hint: 'Paid today', href: '/admin/orders.html', accent: '' },
-    { label: "Today's Revenue", val: `₹${s.todayRevenue}`, hint: 'View daily ledger →', href: '/admin/reports.html', accent: 'accent-emerald' },
-    { label: 'Total Paid Orders', val: s.totalOrders, hint: 'Browse paid orders →', href: '/admin/orders.html?paymentStatus=paid', accent: '' },
-    { label: 'Total Revenue', val: `₹${s.totalRevenue}`, hint: 'All-time shop sales', href: '/admin/reports.html', accent: 'accent-emerald' },
     {
-      label: counterPending > 0 ? 'Pending Cash / UPI' : 'Active Print Queue',
-      val: counterPending > 0 ? counterPending : s.pendingJobs,
-      hint: counterPending > 0 ? 'Needs counter approval →' : 'Waiting / printing now',
-      href: counterPending > 0 ? '/admin/payments.html' : '/admin/orders.html?orderStatus=queued',
-      accent: counterPending > 0 || s.pendingJobs > 0 ? 'accent-amber' : 'accent-slate',
-    },
-    { label: 'Completed Prints', val: s.completedJobs, hint: 'Delivered jobs', href: '/admin/orders.html?orderStatus=completed', accent: 'accent-emerald' },
-    {
-      label: 'Failed / Uncertain',
-      val: `${s.failedJobs} / ${s.uncertainJobs}`,
-      hint: s.failedJobs + s.uncertainJobs > 0 ? 'Needs recovery check →' : 'All healthy',
-      href: '/admin/orders.html?orderStatus=uncertain',
-      accent: s.failedJobs + s.uncertainJobs > 0 ? 'accent-danger' : 'accent-slate',
+      label: "Today's Revenue",
+      val: `₹${s.todayRevenue}`,
+      hint: `${s.todayOrders} paid today &bull; View ledger &rarr;`,
+      href: '/admin/reports.html',
+      accent: 'accent-emerald',
+      iconClass: 'emerald',
+      iconSvg: '<line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>',
     },
     {
-      label: 'Barcodes / Printers Ready',
-      val: `${s.activeBarcodes || 0} / ${onlinePrinters}p`,
-      hint: 'Manage hardware →',
+      label: "Today's Orders",
+      val: s.todayOrders,
+      hint: 'Customer print jobs today',
+      href: '/admin/orders.html',
+      accent: 'accent-blue',
+      iconClass: 'blue',
+      iconSvg: '<path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/>',
+    },
+    {
+      label: 'Active Print Queue',
+      val: s.pendingJobs,
+      hint: s.pendingJobs > 0 ? 'Spooling / printing now' : 'Queue idle & ready',
+      href: '/admin/orders.html?orderStatus=queued',
+      accent: s.pendingJobs > 0 ? 'accent-amber' : 'accent-slate',
+      iconClass: s.pendingJobs > 0 ? 'amber' : 'slate',
+      iconSvg: '<polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>',
+    },
+    {
+      label: 'Pending Cash / UPI',
+      val: counterPending,
+      hint: counterPending > 0 ? 'Needs counter approval &rarr;' : 'No pending approvals',
+      href: '/admin/payments.html',
+      accent: counterPending > 0 ? 'accent-amber' : 'accent-slate',
+      iconClass: counterPending > 0 ? 'amber' : 'slate',
+      iconSvg: '<rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/>',
+    },
+    {
+      label: 'Total Revenue',
+      val: `₹${s.totalRevenue}`,
+      hint: 'All-time shop sales &rarr;',
+      href: '/admin/reports.html',
+      accent: 'accent-violet',
+      iconClass: 'violet',
+      iconSvg: '<path d="M23 6l-9.5 9.5-5-5L1 18"/><path d="M17 6h6v6"/>',
+    },
+    {
+      label: 'Total Paid Orders',
+      val: s.totalOrders,
+      hint: 'All-time delivered orders',
+      href: '/admin/orders.html?paymentStatus=paid',
+      accent: 'accent-cyan',
+      iconClass: 'cyan',
+      iconSvg: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    },
+    {
+      label: 'Completed Prints',
+      val: s.completedJobs,
+      hint: s.failedJobs > 0 ? `${s.failedJobs} failed &bull; Check log` : 'All healthy prints',
+      href: '/admin/orders.html?orderStatus=completed',
+      accent: s.failedJobs > 0 ? 'accent-danger' : 'accent-emerald',
+      iconClass: s.failedJobs > 0 ? 'danger' : 'emerald',
+      iconSvg: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
+    },
+    {
+      label: 'Printers & Barcodes',
+      val: `${onlinePrinters}p / ${s.activeBarcodes || 0}bc`,
+      hint: `${onlinePrinters}/${totalPrinters} online &bull; Fleet setup &rarr;`,
       href: '/admin/printers.html',
       accent: 'accent-slate',
+      iconClass: 'slate',
+      iconSvg: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/>',
     },
   ];
 
@@ -572,74 +699,261 @@ async function loadOverview({ silent = false } = {}) {
     .map(
       (c) => `<div class="col-6 col-md-4 col-xl-3">
         <a href="${c.href}" class="ad-kpi-card is-link ${c.accent}">
-          <div class="ad-kpi-label">${esc(c.label)}</div>
-          <div class="ad-kpi-val">${esc(c.val)}</div>
-          <div class="ad-kpi-hint">${esc(c.hint)}</div>
+          <div>
+            <div class="ad-kpi-header">
+              <span class="ad-kpi-label">${esc(c.label)}</span>
+              <span class="ad-kpi-icon-box ${c.iconClass}">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  ${c.iconSvg}
+                </svg>
+              </span>
+            </div>
+            <div class="ad-kpi-val">${esc(c.val)}</div>
+          </div>
+          <div class="ad-kpi-hint">${c.hint}</div>
         </a>
       </div>`
     )
     .join('');
 
-  if (window.Chart && document.getElementById('revenueChart')) {
-    if (state.charts.revenue) state.charts.revenue.destroy();
-    state.charts.revenue = new window.Chart(document.getElementById('revenueChart'), {
-      type: 'bar',
-      data: {
-        labels: data.dailyChart.map((d) => new Date(d.day).toISOString().slice(0, 10)),
-        datasets: [
-          {
-            label: 'Revenue (INR)',
-            data: data.dailyChart.map((d) => Number(d.revenue)),
-            backgroundColor: '#2563eb',
-            borderRadius: 6,
-          },
-        ],
-      },
-      options: { responsive: true, plugins: { legend: { display: false } } },
-    });
-  }
+  // Daily Chart Stats & Rendering
+  state.overviewDailyChart = data.dailyChart || [];
+  state.chartMetric = state.chartMetric || 'revenue';
+
+  const total14Rev = (data.dailyChart || []).reduce((acc, d) => acc + Number(d.revenue || 0), 0);
+  const total14Orders = (data.dailyChart || []).reduce((acc, d) => acc + Number(d.orders || 0), 0);
+  const avg14Rev = data.dailyChart && data.dailyChart.length ? total14Rev / data.dailyChart.length : 0;
+  let peakDay = '-';
+  let peakRev = 0;
+  (data.dailyChart || []).forEach((d) => {
+    if (Number(d.revenue) > peakRev) {
+      peakRev = Number(d.revenue);
+      peakDay = fmtDateOnly(d.day);
+    }
+  });
+
+  const chipTotalPeriodRevenue = document.getElementById('chipTotalPeriodRevenue');
+  if (chipTotalPeriodRevenue) chipTotalPeriodRevenue.innerHTML = `14-Day Sales: <strong>₹${total14Rev.toFixed(2)}</strong>`;
+  const chipDailyAverage = document.getElementById('chipDailyAverage');
+  if (chipDailyAverage) chipDailyAverage.innerHTML = `Daily Avg: <strong>₹${avg14Rev.toFixed(2)}</strong>`;
+  const chipPeriodOrders = document.getElementById('chipPeriodOrders');
+  if (chipPeriodOrders) chipPeriodOrders.innerHTML = `Total Orders: <strong>${total14Orders}</strong>`;
+  const chipPeakDay = document.getElementById('chipPeakDay');
+  if (chipPeakDay) chipPeakDay.innerHTML = `Peak Day: <strong>${peakDay} (₹${peakRev.toFixed(2)})</strong>`;
+
+  renderOverviewRevenueChart();
+
+  // Mode Chart (B&W vs Color)
+  const bwPages = Number(s.bwPages || 0);
+  const colorPages = Number(s.colorPages || 0);
+  const totalPages = bwPages + colorPages;
+  const bwPct = totalPages > 0 ? Math.round((bwPages / totalPages) * 100) : 0;
+  const colorPct = totalPages > 0 ? 100 - bwPct : 0;
+
+  const summaryBwPages = document.getElementById('summaryBwPages');
+  if (summaryBwPages) summaryBwPages.textContent = `${bwPages.toLocaleString()} pages`;
+  const summaryBwPct = document.getElementById('summaryBwPct');
+  if (summaryBwPct) summaryBwPct.textContent = `${bwPct}% of total`;
+
+  const summaryColorPages = document.getElementById('summaryColorPages');
+  if (summaryColorPages) summaryColorPages.textContent = `${colorPages.toLocaleString()} pages`;
+  const summaryColorPct = document.getElementById('summaryColorPct');
+  if (summaryColorPct) summaryColorPct.textContent = `${colorPct}% of total`;
 
   if (window.Chart && document.getElementById('modeChart')) {
     if (state.charts.mode) state.charts.mode.destroy();
     state.charts.mode = new window.Chart(document.getElementById('modeChart'), {
       type: 'doughnut',
       data: {
-        labels: ['Black & White Pages', 'Color Pages'],
+        labels: ['Black & White', 'Color Document'],
         datasets: [
           {
-            data: [s.bwPages || 0, s.colorPages || 0],
-            backgroundColor: ['#334155', '#2563eb'],
+            data: [bwPages, colorPages],
+            backgroundColor: ['#1e293b', '#2563eb'],
+            borderWidth: 2,
+            borderColor: '#ffffff',
           },
         ],
+      },
+      options: {
+        responsive: true,
+        plugins: {
+          legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } },
+        },
+        cutout: '68%',
       },
     });
   }
 
-  document.getElementById('overviewPrinters').innerHTML =
-    data.printers
-      .map(
-        (p) => `<div class="d-flex justify-content-between align-items-center border-bottom py-2">
-          <div class="min-w-0 pe-2">
-            <div class="fw-bold text-truncate">${esc(p.display_name)} ${p.is_default ? '<span class="badge bg-primary-subtle text-primary">Default</span>' : ''}</div>
-            <small class="text-muted text-truncate d-block">${esc(p.windows_printer_name)} &bull; ${esc(p.printer_type.toUpperCase())}</small>
-          </div>
-          <span class="badge bg-${p.status === 'online' ? 'success' : p.status === 'unknown' ? 'warning text-dark' : 'danger'}">${esc(p.status)}</span>
-        </div>`
-      )
-      .join('') || '<div class="text-muted small py-3 text-center">No printers configured yet. <a href="/admin/printers.html">Set up printers &rarr;</a></div>';
+  // Printers List
+  state.printersById = new Map((data.printers || []).map((p) => [p.id, p]));
+  const printersContainer = document.getElementById('overviewPrinters');
+  if (printersContainer) {
+    if (!data.printers || data.printers.length === 0) {
+      printersContainer.innerHTML = '<div class="text-muted small py-4 text-center">No printers configured yet. <a href="/admin/printers.html" class="fw-bold">Add printer now &rarr;</a></div>';
+    } else {
+      printersContainer.innerHTML = data.printers
+        .map((p) => {
+          const isOnline = p.status === 'online';
+          const isPaused = p.status === 'paused' || p.status === 'unknown';
+          const statusCls = isOnline ? 'success' : isPaused ? 'warning text-dark' : 'danger';
+          const pulseCls = isOnline ? 'bg-success' : isPaused ? 'pulse-amber' : 'bg-danger';
+          return `
+            <div class="ad-printer-item d-flex justify-content-between align-items-center">
+              <div class="min-w-0 pe-2">
+                <div class="d-flex align-items-center gap-2">
+                  <span class="pulse-indicator ${pulseCls}"></span>
+                  <span class="fw-bold text-dark text-truncate">${esc(p.display_name)}</span>
+                  ${p.is_default ? '<span class="badge bg-primary-subtle text-primary border border-primary-subtle" style="font-size: 0.65rem;">DEFAULT</span>' : ''}
+                </div>
+                <div class="small text-muted text-truncate mt-1" style="font-size: 0.74rem;">
+                  ${esc(p.windows_printer_name || 'Standard Spooler')} &bull;
+                  <span class="text-uppercase fw-semibold">${esc(p.printer_type || 'bw')}</span>
+                </div>
+              </div>
+              <div class="d-flex align-items-center gap-2 flex-shrink-0">
+                <span class="badge bg-${statusCls}">${esc(p.status)}</span>
+                <a href="/admin/printers.html" class="btn btn-xs btn-outline-secondary" title="View in hardware settings">Manage</a>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+  }
 
-  document.getElementById('overviewRecentOrders').innerHTML =
-    data.recentOrders
-      .map(
-        (o) => `<tr>
-          <td><a href="#" class="fw-bold open-order-link text-decoration-none" data-ref="${esc(o.order_number || o.order_uuid)}">${esc(o.order_number || o.order_uuid.slice(0, 8))}</a></td>
-          <td class="small">${esc(o.color_mode.toUpperCase())} / ${esc(o.paper_size)} / ${o.printable_pages}p</td>
-          <td class="fw-semibold">₹${esc(o.total_amount)}</td>
-          <td>${fmtPaymentBadge(o.payment_status)}</td>
-          <td>${fmtOrderBadge(o.order_status)}</td>
-        </tr>`
-      )
-      .join('') || '<tr><td colspan="5" class="text-muted small text-center py-3">No orders yet.</td></tr>';
+  // Hardware agent status footer
+  const agentStatusEl = document.getElementById('overviewAgentStatus');
+  if (agentStatusEl) {
+    const agents = data.agents || [];
+    const connectedAgent = agents.find((a) => a.wsConnected || a.httpConnected || a.status === 'active');
+    if (connectedAgent) {
+      agentStatusEl.innerHTML = `<span class="pulse-indicator bg-success" style="width: 6px; height: 6px;"></span> <span>Print Agent: <strong>${esc(connectedAgent.agent_name || connectedAgent.hostname || 'Active')}</strong></span>`;
+    } else if (data.printSettings?.directSpoolerEnabled) {
+      agentStatusEl.innerHTML = `<span class="pulse-indicator bg-primary" style="width: 6px; height: 6px;"></span> <span>Direct Windows Spooler Mode</span>`;
+    } else {
+      agentStatusEl.innerHTML = `<span class="pulse-indicator bg-secondary" style="width: 6px; height: 6px;"></span> <span>Local Spooler Active</span>`;
+    }
+  }
+
+  // Spooler Hardware Telemetry Widget
+  const spoolerTel = document.getElementById('overviewSpoolerTelemetry');
+  if (spoolerTel) {
+    spoolerTel.innerHTML = `
+      <div class="col-4">
+        <div class="border rounded p-2 bg-light">
+          <div class="small text-muted fw-bold" style="font-size: 0.68rem;">QUEUE</div>
+          <div class="fw-bold text-dark fs-6">${s.pendingJobs || 0}</div>
+          <div class="text-muted" style="font-size: 0.65rem;">Active Jobs</div>
+        </div>
+      </div>
+      <div class="col-4">
+        <div class="border rounded p-2 bg-light">
+          <div class="small text-muted fw-bold" style="font-size: 0.68rem;">FLEET</div>
+          <div class="fw-bold fs-6 ${onlinePrinters > 0 ? 'text-success' : 'text-danger'}">${onlinePrinters}/${totalPrinters}</div>
+          <div class="text-muted" style="font-size: 0.65rem;">Online</div>
+        </div>
+      </div>
+      <div class="col-4">
+        <div class="border rounded p-2 bg-light">
+          <div class="small text-muted fw-bold" style="font-size: 0.68rem;">COMPLETED</div>
+          <div class="fw-bold text-dark fs-6">${s.completedJobs || 0}</div>
+          <div class="text-muted" style="font-size: 0.65rem;">Total Prints</div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Recent Orders Table: Show maximum 5 recent active/paid orders
+  const recentOrdersEl = document.getElementById('overviewRecentOrders');
+  if (recentOrdersEl) {
+    const rawOrders = data.recentOrders || [];
+    // Prioritize active & completed orders over cancelled drafts
+    const filtered = rawOrders.filter((o) => o.order_status !== 'cancelled');
+    const recentList = (filtered.length ? filtered : rawOrders).slice(0, 5);
+
+    if (recentList.length === 0) {
+      recentOrdersEl.innerHTML = '<tr><td colspan="6" class="text-muted small text-center py-4">No recent kiosk orders yet.</td></tr>';
+    } else {
+      recentOrdersEl.innerHTML = recentList
+        .map((o) => {
+          const ref = o.order_number || o.order_uuid;
+          const isCounterPending = ['upi_counter', 'cash_counter'].includes(o.payment_method) && o.payment_status === 'pending';
+          const isFailed = ['uncertain', 'failed'].includes(o.order_status);
+
+          let actionBtn = `<button type="button" class="btn btn-xs btn-outline-primary open-order-link" data-ref="${esc(ref)}">Inspect</button>`;
+          if (isCounterPending) {
+            actionBtn = `<a href="/admin/payments.html" class="btn btn-xs btn-warning fw-bold text-dark">Approve Cash</a>`;
+          } else if (isFailed) {
+            actionBtn = `<button type="button" class="btn btn-xs btn-danger fw-bold open-order-link" data-ref="${esc(ref)}">Recover</button>`;
+          }
+
+          return `
+            <tr>
+              <td>
+                <a href="#" class="fw-bold open-order-link text-decoration-none" data-ref="${esc(ref)}">
+                  ${esc(o.order_number || o.order_uuid.slice(0, 8))}
+                </a>
+                <div class="text-muted" style="font-size: 0.7rem;">${fmtTimeAgo(o.created_at)}</div>
+              </td>
+              <td class="small">
+                <span class="badge bg-light text-dark border">
+                  ${esc((o.color_mode || 'bw').toUpperCase())} &bull; ${esc(o.paper_size || 'A4')}
+                </span>
+                <span class="text-muted ms-1">${o.printable_pages || 1}p / ${o.copies || 1}x</span>
+              </td>
+              <td class="fw-bold text-dark">₹${esc(o.total_amount)}</td>
+              <td>${fmtPaymentBadge(o.payment_status)}</td>
+              <td>${fmtOrderBadge(o.order_status)}</td>
+              <td class="text-end">${actionBtn}</td>
+            </tr>
+          `;
+        })
+        .join('');
+    }
+  }
+}
+
+function renderOverviewRevenueChart() {
+  if (!window.Chart || !document.getElementById('revenueChart')) return;
+  const isRev = state.chartMetric === 'revenue';
+  const daily = state.overviewDailyChart || [];
+
+  if (state.charts.revenue) state.charts.revenue.destroy();
+  state.charts.revenue = new window.Chart(document.getElementById('revenueChart'), {
+    type: 'bar',
+    data: {
+      labels: daily.map((d) => fmtDateOnly(d.day)),
+      datasets: [
+        {
+          label: isRev ? 'Revenue (INR)' : 'Orders Count',
+          data: daily.map((d) => (isRev ? Number(d.revenue) : Number(d.orders))),
+          backgroundColor: isRev ? '#2563eb' : '#059669',
+          borderRadius: 6,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            label: (ctx) => (isRev ? ` Revenue: ₹${Number(ctx.raw).toFixed(2)}` : ` Orders: ${ctx.raw}`),
+          },
+        },
+      },
+      scales: {
+        y: {
+          beginAtZero: true,
+          ticks: {
+            callback: (v) => (isRev ? `₹${v}` : v),
+          },
+        },
+      },
+    },
+  });
 }
 
 // ============================================================================
@@ -660,6 +974,7 @@ async function loadOrders({ silent = false } = {}) {
     orderStatus: document.getElementById('filterOrderStatus')?.value || '',
     colorMode: document.getElementById('filterColorMode')?.value || '',
     fromDate: document.getElementById('filterFromDate')?.value || '',
+    toDate: document.getElementById('filterToDate')?.value || '',
   });
   const data = await api(`/api/admin/orders?${qs.toString()}`);
 
@@ -748,6 +1063,9 @@ async function openOrderInspector(orderRef, isBarcodeScan = false) {
             <div>Gateway Payment: <code>${esc(o.razorpay_payment_id || data.payments?.[0]?.razorpay_payment_id || '-')}</code></div>
             <div>Paid At: ${fmtDate(o.paid_at)}</div>
           </div>
+        </div>
+        <div class="col-12 mt-2 pt-2 border-top text-center text-muted" style="font-size: 0.76rem;">
+          Developed by: <strong class="text-dark">Rupam Mandal</strong>
         </div>
       </div>
 
@@ -912,8 +1230,8 @@ async function runPrinterDiscovery() {
       const statusBadge = ag.wsConnected
         ? '<span class="badge bg-success ms-1">Online</span>'
         : ag.httpConnected || recentHb
-        ? '<span class="badge bg-success ms-1">Online (HTTP)</span>'
-        : '<span class="badge bg-secondary ms-1">Offline</span>';
+          ? '<span class="badge bg-success ms-1">Online (HTTP)</span>'
+          : '<span class="badge bg-secondary ms-1">Offline</span>';
       const header = `<div class="fw-bold mb-1 mt-3">Counter PC: ${esc(ag.agentName)} ${statusBadge}</div>`;
       if (ag.printers && ag.printers.length > 0) {
         sections.push(header + renderDiscoveredPrinterTable(ag.printers, `agent_${ag.agentId}`));
@@ -1203,13 +1521,44 @@ async function loadBarcodesPage() {
     if (prevVal) bcSelect.value = prevVal;
   }
 
-  renderBarcodesTable(bData.barcodes || []);
+  state.barcodesList = bData.barcodes || [];
+  renderBarcodesTable();
   updateBarcodeRateHint();
 }
 
-function renderBarcodesTable(barcodes) {
+function renderBarcodesTable(barcodes = null) {
+  if (!Array.isArray(barcodes)) {
+    const searchVal = (document.getElementById('barcodeSearchInput')?.value || '').trim().toLowerCase();
+    const typeFilter = document.getElementById('filterBarcodeType')?.value || '';
+    const statusFilter = document.getElementById('filterBarcodeStatus')?.value || '';
+
+    barcodes = (state.barcodesList || []).filter((b) => {
+      if (typeFilter && b.barcode_type !== typeFilter) return false;
+      if (statusFilter === 'active' && !b.is_active) return false;
+      if (statusFilter === 'inactive' && b.is_active) return false;
+      if (searchVal) {
+        const hay = [
+          b.barcode_code,
+          b.title,
+          b.description,
+          b.printer_name,
+          b.original_filename,
+          b.paper_size,
+          b.color_mode,
+          b.custom_unit_price,
+          b.fixed_amount,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(searchVal)) return false;
+      }
+      return true;
+    });
+  }
+
   state.barcodesById.clear();
-  for (const b of barcodes) state.barcodesById.set(Number(b.id), b);
+  for (const b of state.barcodesList || []) state.barcodesById.set(Number(b.id), b);
 
   const body = document.getElementById('barcodesTableBody');
   if (!body) return;
@@ -1247,7 +1596,7 @@ function renderBarcodesTable(barcodes) {
           </td>
         </tr>`;
       })
-      .join('') || '<tr><td colspan="7" class="text-muted text-center py-3">No scan-to-print barcodes created yet. Use the studio above to generate one!</td></tr>';
+      .join('') || '<tr><td colspan="7" class="text-muted text-center py-3">No matching scan-to-print barcodes found.</td></tr>';
 }
 
 function updateBarcodeRateHint() {
@@ -1649,18 +1998,30 @@ function renderPaymentsTable() {
   });
 
   const filtered = state.paymentsList.filter((p) => {
-    if (statusFilter && p.status !== statusFilter) return false;
-    if (chip === 'pending' && p.status !== 'created') return false;
+    let raw = p.raw_payload_json;
+    if (typeof raw === 'string') {
+      try { raw = JSON.parse(raw); } catch { raw = {}; }
+    }
+    const isCounterPending =
+      ['upi_counter', 'cash_counter'].includes(p.method) &&
+      (p.status === 'created' || (p.method === 'cash_counter' && raw?.counterCashConfirmed === false));
+
+    if (statusFilter) {
+      if (statusFilter === 'created') {
+        if (!isCounterPending && p.status !== 'created') return false;
+      } else if (p.status !== statusFilter) {
+        return false;
+      }
+    }
+
+    if (chip === 'pending' && !isCounterPending && p.status !== 'created') return false;
     if (chip === 'captured' && p.status !== 'captured') return false;
     if (chip === 'failed' && p.status !== 'failed') return false;
     if (chip === 'cash' && p.method !== 'cash_counter') return false;
     if (chip === 'online' && ['cash_counter', 'upi_counter'].includes(p.method)) return false;
 
     if (searchVal) {
-      let raw = p.raw_payload_json;
-      if (typeof raw === 'string') {
-        try { raw = JSON.parse(raw); } catch { raw = {}; }
-      }
+      const methodStr = p.method === 'cash_counter' ? 'cash counter' : p.method === 'upi_counter' ? 'upi counter' : 'razorpay online';
       const hay = [
         p.order_number,
         p.order_uuid,
@@ -1668,6 +2029,9 @@ function renderPaymentsTable() {
         p.customer_phone,
         p.razorpay_payment_id,
         p.razorpay_order_id,
+        p.amount != null ? String(p.amount) : '',
+        p.status,
+        methodStr,
         raw?.cashCode,
         raw?.utr,
       ]
@@ -1828,7 +2192,7 @@ function renderReportSummary(data) {
         <div class="table-responsive">
           <table class="table table-sm table-hover mb-0">
             <thead><tr><th>Month</th><th class="text-end">Orders</th><th class="text-end">Pages</th><th class="text-end">Sheets</th><th class="text-end">Taxable</th><th class="text-end">GST</th><th class="text-end">Total Revenue</th></tr></thead>
-            <tbody>${monRows.map((r) => `<tr><td class="fw-semibold">${esc(r.sale_month)}</td><td class="text-end">${r.orders_count}</td><td class="text-end">${r.pages_printed}</td><td class="text-end">${r.sheets_used || 0}</td><td class="text-end">₹${esc(r.taxable_total || '0.00')}</td><td class="text-end">₹${esc(r.gst_total || '0.00')}</td><td class="text-end fw-bold text-primary">₹${esc(r.revenue_total)}</td></tr>`).join('')}</tbody>
+            <tbody>${monRows.map((r) => `<tr><td class="fw-semibold">${esc(fmtMonthOnly(r.sale_month))}</td><td class="text-end">${r.orders_count}</td><td class="text-end">${r.pages_printed}</td><td class="text-end">${r.sheets_used || 0}</td><td class="text-end">₹${esc(r.taxable_total || '0.00')}</td><td class="text-end">₹${esc(r.gst_total || '0.00')}</td><td class="text-end fw-bold text-primary">₹${esc(r.revenue_total)}</td></tr>`).join('')}</tbody>
           </table>
         </div>
       </div>
@@ -1840,7 +2204,7 @@ function renderReportSummary(data) {
         <div class="table-responsive">
           <table class="table table-sm table-hover mb-0">
             <thead><tr><th>Date</th><th class="text-end">Orders</th><th class="text-end">Pages</th><th class="text-end">Sheets</th><th class="text-end">Taxable</th><th class="text-end">GST</th><th class="text-end">Total Revenue</th></tr></thead>
-            <tbody>${(data.dailySales || []).map((r) => `<tr><td>${esc(new Date(r.sale_date).toISOString().slice(0, 10))}</td><td class="text-end">${r.orders_count}</td><td class="text-end">${r.pages_printed}</td><td class="text-end">${r.sheets_used || 0}</td><td class="text-end">₹${esc(r.taxable_total)}</td><td class="text-end">₹${esc(r.gst_total)}</td><td class="text-end fw-bold text-primary">₹${esc(r.revenue_total)}</td></tr>`).join('') || '<tr><td colspan="7" class="text-muted text-center py-3">No sales in selected date range</td></tr>'}</tbody>
+            <tbody>${(data.dailySales || []).map((r) => `<tr><td>${esc(fmtDateOnly(r.sale_date))}</td><td class="text-end">${r.orders_count}</td><td class="text-end">${r.pages_printed}</td><td class="text-end">${r.sheets_used || 0}</td><td class="text-end">₹${esc(r.taxable_total)}</td><td class="text-end">₹${esc(r.gst_total)}</td><td class="text-end fw-bold text-primary">₹${esc(r.revenue_total)}</td></tr>`).join('') || '<tr><td colspan="7" class="text-muted text-center py-3">No sales in selected date range</td></tr>'}</tbody>
           </table>
         </div>
       </div>
@@ -1874,6 +2238,12 @@ function renderReportDetails() {
         o.payment_ref,
         o.gateway_order_id,
         o.source_barcode_code,
+        o.total_amount != null ? String(o.total_amount) : '',
+        o.color_mode,
+        o.paper_size,
+        o.sides,
+        o.order_status,
+        o.payment_method,
       ]
         .filter(Boolean)
         .join(' ')
@@ -2014,30 +2384,48 @@ async function loadStaffPage() {
   if (!can('users:read')) return;
   try {
     const uData = await api('/api/admin/users');
+    state.staffList = uData.users || [];
     state.usersById.clear();
-    for (const u of uData.users || []) state.usersById.set(Number(u.id), u);
-    const body = document.getElementById('usersTableBody');
-    if (body) {
-      body.innerHTML = (uData.users || [])
-        .map((u) => {
-          const locked = u.locked_until && new Date(u.locked_until) > new Date();
-          return `<tr>
-            <td class="fw-bold">${esc(u.full_name)}</td>
-            <td class="small">${esc(u.email)}</td>
-            <td>${fmtRoleBadge(u.role)}</td>
-            <td>
-              <span class="badge bg-${u.is_active ? 'success' : 'secondary'}">${u.is_active ? 'Active' : 'Disabled'}</span>
-              ${locked ? '<span class="badge bg-danger ms-1">Locked</span>' : ''}
-            </td>
-            <td class="small text-muted">${fmtDate(u.last_login_at)}</td>
-            <td>${can('users:write') ? `<button type="button" class="btn btn-sm btn-outline-primary edit-user-btn" data-id="${u.id}">Edit</button>` : '<span class="text-muted small">-</span>'}</td>
-          </tr>`;
-        })
-        .join('') || '<tr><td colspan="6" class="text-muted text-center py-3">No staff accounts found.</td></tr>';
-    }
+    for (const u of state.staffList) state.usersById.set(Number(u.id), u);
+    renderStaffTable();
   } catch {
     // Ignore if unauthorized
   }
+}
+
+function renderStaffTable() {
+  const searchVal = (document.getElementById('staffSearchInput')?.value || '').trim().toLowerCase();
+  const roleFilter = document.getElementById('staffRoleFilter')?.value || '';
+
+  const users = (state.staffList || []).filter((u) => {
+    if (roleFilter && u.role !== roleFilter) return false;
+    if (searchVal) {
+      const hay = [u.full_name, u.email, u.role].filter(Boolean).join(' ').toLowerCase();
+      if (!hay.includes(searchVal)) return false;
+    }
+    return true;
+  });
+
+  const body = document.getElementById('usersTableBody');
+  if (!body) return;
+
+  body.innerHTML =
+    users
+      .map((u) => {
+        const locked = u.locked_until && new Date(u.locked_until) > new Date();
+        return `<tr>
+          <td class="fw-bold">${esc(u.full_name)}</td>
+          <td class="small">${esc(u.email)}</td>
+          <td>${fmtRoleBadge(u.role)}</td>
+          <td>
+            <span class="badge bg-${u.is_active ? 'success' : 'secondary'}">${u.is_active ? 'Active' : 'Disabled'}</span>
+            ${locked ? '<span class="badge bg-danger ms-1">Locked</span>' : ''}
+          </td>
+          <td class="small text-muted">${fmtDate(u.last_login_at)}</td>
+          <td>${can('users:write') ? `<button type="button" class="btn btn-sm btn-outline-primary edit-user-btn" data-id="${u.id}">Edit</button>` : '<span class="text-muted small">-</span>'}</td>
+        </tr>`;
+      })
+      .join('') || '<tr><td colspan="6" class="text-muted text-center py-3">No matching staff accounts found.</td></tr>';
 }
 
 function formatAuditCell(col, val) {
@@ -2079,16 +2467,38 @@ async function loadAuditPage() {
     btn.classList.toggle('active', btn.dataset.audit === state.auditType);
   });
 
+  const clearBtn = document.getElementById('btnClearAuditLogs');
+  if (clearBtn) clearBtn.classList.toggle('d-none', !can('audit:clear'));
+
   const tableEl = document.getElementById('auditTable');
   if (tableEl) {
     tableEl.innerHTML = `<tbody><tr><td class="text-center py-4">${loadingBlockHtml('Loading audit records...')}</td></tr></tbody>`;
   }
 
   const data = await api(`/api/admin/audit-logs?type=${encodeURIComponent(state.auditType)}`);
-  const rows = data.logs || [];
+  state.auditLogsList = data.logs || [];
+  renderAuditTable();
+}
+
+function renderAuditTable() {
+  const tableEl = document.getElementById('auditTable');
   if (!tableEl) return;
+
+  const searchVal = (document.getElementById('auditSearchInput')?.value || '').trim().toLowerCase();
+  const allRows = state.auditLogsList || [];
+
+  const rows = searchVal
+    ? allRows.filter((r) => {
+      const hay = Object.values(r)
+        .map((v) => (typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v ?? '')))
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(searchVal);
+    })
+    : allRows;
+
   if (rows.length === 0) {
-    tableEl.innerHTML = '<tbody><tr><td class="text-muted text-center py-4">No log records found for this category.</td></tr></tbody>';
+    tableEl.innerHTML = `<tbody><tr><td class="text-muted text-center py-4">No log records found${searchVal ? ' matching search' : ' for this category'}.</td></tr></tbody>`;
     return;
   }
 
@@ -2147,6 +2557,30 @@ onEl('btnMobileMenuToggle', 'click', () => {
   btn.setAttribute('aria-expanded', String(opened));
 });
 
+// Auto-close mobile sidebar when clicking outside or pressing Escape
+document.addEventListener('click', (e) => {
+  const nav = document.getElementById('adSidebarNav');
+  const btn = document.getElementById('btnMobileMenuToggle');
+  const sidebar = document.getElementById('adSidebar') || document.querySelector('.ad-sidebar');
+  if (nav && nav.classList.contains('open')) {
+    if (!sidebar?.contains(e.target) && !btn?.contains(e.target)) {
+      nav.classList.remove('open');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const nav = document.getElementById('adSidebarNav');
+    const btn = document.getElementById('btnMobileMenuToggle');
+    if (nav && nav.classList.contains('open')) {
+      nav.classList.remove('open');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+  }
+});
+
 document.querySelectorAll('.ad-nav-btn').forEach((link) => {
   link.addEventListener('click', () => {
     const nav = document.getElementById('adSidebarNav');
@@ -2163,17 +2597,77 @@ onEl('btnLogout', 'click', logout);
 onEl('btnLogoutMobile', 'click', logout);
 onEl('btnRefreshTab', 'click', () => loadActivePage());
 
-onEl('btnQuickScan', 'click', () => {
-  const code = document.getElementById('quickBarcodeInput').value.trim();
-  const btn = document.getElementById('btnQuickScan');
-  if (code) withButtonLoading(btn, 'Finding...', () => openOrderInspector(code, true)).catch(() => { });
+onEl('btnRefreshOverview', () => {
+  const icon = document.getElementById('heroRefreshIcon');
+  if (icon) icon.classList.add('spin-animation');
+  setTopLoading(true);
+  loadOverview().catch((err) => notifyToast(err.message, 'danger')).finally(() => {
+    setTopLoading(false);
+    if (icon) icon.classList.remove('spin-animation');
+  });
 });
-onEl('quickBarcodeInput', 'keydown', (e) => {
+
+onEl('btnChartMetricRev', () => {
+  state.chartMetric = 'revenue';
+  document.getElementById('btnChartMetricRev')?.classList.add('active');
+  document.getElementById('btnChartMetricOrders')?.classList.remove('active');
+  renderOverviewRevenueChart();
+});
+
+onEl('btnChartMetricOrders', () => {
+  state.chartMetric = 'orders';
+  document.getElementById('btnChartMetricOrders')?.classList.add('active');
+  document.getElementById('btnChartMetricRev')?.classList.remove('active');
+  renderOverviewRevenueChart();
+});
+
+// Topbar Barcode Lookup
+onEl('btnQuickScan', async () => {
+  const code = (document.getElementById('quickBarcodeInput')?.value || '').trim();
+  const btn = document.getElementById('btnQuickScan');
+  if (!code) return;
+  try {
+    await withButtonLoading(btn, 'Finding...', () => openOrderInspector(code, true));
+  } catch (err) {
+    notifyToast(err.message || 'Lookup failed', 'danger');
+  }
+});
+onEl('quickBarcodeInput', 'keydown', async (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
     const code = e.target.value.trim();
     const btn = document.getElementById('btnQuickScan');
-    if (code) withButtonLoading(btn, 'Finding...', () => openOrderInspector(code, true)).catch(() => { });
+    if (!code) return;
+    try {
+      await withButtonLoading(btn, 'Finding...', () => openOrderInspector(code, true));
+    } catch (err) {
+      notifyToast(err.message || 'Lookup failed', 'danger');
+    }
+  }
+});
+
+// Counter Workstation Barcode Lookup (Overview Page)
+onEl('btnCounterScan', async () => {
+  const code = (document.getElementById('counterBarcodeInput')?.value || '').trim();
+  const btn = document.getElementById('btnCounterScan');
+  if (!code) return;
+  try {
+    await withButtonLoading(btn, 'Finding...', () => openOrderInspector(code, true));
+  } catch (err) {
+    notifyToast(err.message || 'Lookup failed', 'danger');
+  }
+});
+onEl('counterBarcodeInput', 'keydown', async (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    const code = e.target.value.trim();
+    const btn = document.getElementById('btnCounterScan');
+    if (!code) return;
+    try {
+      await withButtonLoading(btn, 'Finding...', () => openOrderInspector(code, true));
+    } catch (err) {
+      notifyToast(err.message || 'Lookup failed', 'danger');
+    }
   }
 });
 
@@ -2181,17 +2675,30 @@ onEl('quickBarcodeInput', 'keydown', (e) => {
 document.querySelectorAll('.order-quick-chip').forEach((chip) => {
   chip.addEventListener('click', () => {
     const mode = chip.dataset.chip;
-    document.getElementById('filterSearch').value = '';
-    document.getElementById('filterColorMode').value = '';
-    document.getElementById('filterFromDate').value = '';
-    document.getElementById('filterPaymentStatus').value = mode === 'pending_pay' ? 'pending' : '';
-    document.getElementById('filterOrderStatus').value =
-      mode === 'queued' || mode === 'completed' || mode === 'uncertain' ? mode : '';
+    const s = document.getElementById('filterSearch');
+    const cm = document.getElementById('filterColorMode');
+    const fd = document.getElementById('filterFromDate');
+    const td = document.getElementById('filterToDate');
+    const ps = document.getElementById('filterPaymentStatus');
+    const os = document.getElementById('filterOrderStatus');
+    if (s) s.value = '';
+    if (cm) cm.value = '';
+    if (fd) fd.value = '';
+    if (td) td.value = '';
+    if (ps) ps.value = mode === 'pending_pay' ? 'pending' : '';
+    if (os) os.value = mode === 'queued' || mode === 'completed' || mode === 'uncertain' ? mode : '';
     state.ordersPage = 1;
     setTopLoading(true);
     loadOrders().catch((err) => notifyToast(err.message, 'danger')).finally(() => setTopLoading(false));
   });
 });
+
+const debouncedOrderSearch = debounce(() => {
+  state.ordersPage = 1;
+  loadOrders({ silent: true }).catch(() => { });
+}, 300);
+
+onEl('filterSearch', 'input', debouncedOrderSearch);
 onEl('filterSearch', 'keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
@@ -2200,7 +2707,7 @@ onEl('filterSearch', 'keydown', (e) => {
     withButtonLoading(btn, 'Searching...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
   }
 });
-['filterPaymentStatus', 'filterOrderStatus', 'filterColorMode', 'filterFromDate'].forEach((id) => {
+['filterPaymentStatus', 'filterOrderStatus', 'filterColorMode', 'filterFromDate', 'filterToDate'].forEach((id) => {
   onEl(id, 'change', () => {
     state.ordersPage = 1;
     setTopLoading(true);
@@ -2213,11 +2720,18 @@ onEl('btnApplyOrderFilters', 'click', () => {
   withButtonLoading(btn, 'Applying...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
 });
 onEl('btnClearOrderFilters', 'click', () => {
-  document.getElementById('filterSearch').value = '';
-  document.getElementById('filterPaymentStatus').value = '';
-  document.getElementById('filterOrderStatus').value = '';
-  document.getElementById('filterColorMode').value = '';
-  document.getElementById('filterFromDate').value = '';
+  const s = document.getElementById('filterSearch');
+  const ps = document.getElementById('filterPaymentStatus');
+  const os = document.getElementById('filterOrderStatus');
+  const cm = document.getElementById('filterColorMode');
+  const fd = document.getElementById('filterFromDate');
+  const td = document.getElementById('filterToDate');
+  if (s) s.value = '';
+  if (ps) ps.value = '';
+  if (os) os.value = '';
+  if (cm) cm.value = '';
+  if (fd) fd.value = '';
+  if (td) td.value = '';
   state.ordersPage = 1;
   const btn = document.getElementById('btnClearOrderFilters');
   withButtonLoading(btn, 'Resetting...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
@@ -2549,6 +3063,20 @@ onEl('btnCopyScanUrl', 'click', async () => {
   }
 });
 
+// Barcodes Studio search & filter events
+onEl('barcodeSearchInput', 'input', debounce(() => renderBarcodesTable(), 250));
+onEl('filterBarcodeType', 'change', () => renderBarcodesTable());
+onEl('filterBarcodeStatus', 'change', () => renderBarcodesTable());
+onEl('btnClearBarcodeFilters', 'click', () => {
+  const s = document.getElementById('barcodeSearchInput');
+  const t = document.getElementById('filterBarcodeType');
+  const st = document.getElementById('filterBarcodeStatus');
+  if (s) s.value = '';
+  if (t) t.value = '';
+  if (st) st.value = '';
+  renderBarcodesTable();
+});
+
 // Pricing page events
 onEl('btnOpenAddPricing', 'click', () => {
   document.getElementById('pricingAddForm')?.reset();
@@ -2709,7 +3237,13 @@ onEl('filterPayTxStatus', 'change', () => {
   state.payChip = 'all';
   renderPaymentsTable();
 });
-onEl('paySearchInput', 'input', renderPaymentsTable);
+onEl('paySearchInput', 'input', debounce(renderPaymentsTable, 200));
+onEl('paySearchInput', 'keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    renderPaymentsTable();
+  }
+});
 document.querySelectorAll('.pay-quick-chip').forEach((btn) => {
   btn.addEventListener('click', () => {
     state.payChip = btn.dataset.chip;
@@ -2720,6 +3254,22 @@ document.querySelectorAll('.pay-quick-chip').forEach((btn) => {
 });
 
 // Reports page events
+onEl('repFromDate', 'change', () => {
+  document.querySelectorAll('.rep-preset-btn').forEach((x) => {
+    x.classList.remove('btn-primary', 'active');
+    x.classList.add('btn-outline-secondary');
+  });
+  setTopLoading(true);
+  loadReports().catch((err) => notifyToast(err.message, 'danger')).finally(() => setTopLoading(false));
+});
+onEl('repToDate', 'change', () => {
+  document.querySelectorAll('.rep-preset-btn').forEach((x) => {
+    x.classList.remove('btn-primary', 'active');
+    x.classList.add('btn-outline-secondary');
+  });
+  setTopLoading(true);
+  loadReports().catch((err) => notifyToast(err.message, 'danger')).finally(() => setTopLoading(false));
+});
 onEl('btnRunReport', 'click', () => {
   document.querySelectorAll('.rep-preset-btn').forEach((x) => {
     x.classList.remove('btn-primary', 'active');
@@ -2749,30 +3299,119 @@ document.querySelectorAll('.rep-preset-btn').forEach((btn) => {
   });
 });
 
-async function downloadReport(format, btn) {
-  const from = document.getElementById('repFromDate')?.value || '2020-01-01';
-  const to = document.getElementById('repToDate')?.value || '2099-12-31';
+async function downloadReport(type, format, btn) {
+  if (typeof format === 'object' && format && format instanceof HTMLElement) {
+    btn = format;
+    format = type;
+    type = state.reportType || 'summary';
+  }
+  type = type === 'details' ? 'details' : 'summary';
+  format = String(format || 'xlsx').trim().toLowerCase() === 'pdf' ? 'pdf' : 'xlsx';
+
+  const fromVal = document.getElementById('repFromDate')?.value || '';
+  const toVal = document.getElementById('repToDate')?.value || '';
+  const from = fromVal || '2000-01-01';
+  const to = toVal || '2099-12-31';
+  const token = state.token || sessionStorage.getItem('sp_admin_jwt') || '';
+
+  const label = `${type === 'details' ? 'Details' : 'Summary'} ${format.toUpperCase()}`;
+
   try {
-    await withButtonLoading(btn, format === 'xlsx' ? 'Exporting Excel...' : 'Exporting PDF...', async () => {
-      const resp = await fetch(`/api/admin/reports/export?format=${format}&fromDate=${from}&toDate=${to}`, {
-        headers: { Authorization: `Bearer ${state.token}` },
+    await withButtonLoading(btn, `Exporting ${label}...`, async () => {
+      const qs = new URLSearchParams({
+        format,
+        type,
+        fromDate: from,
+        toDate: to,
       });
-      if (!resp.ok) throw new Error('Report export failed');
+      const resp = await fetch(`/api/admin/reports/export?${qs.toString()}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      if (!resp.ok) {
+        let msg = `Report export failed (${resp.status})`;
+        try {
+          const errData = await resp.json();
+          if (errData?.message) msg = errData.message;
+        } catch { }
+        throw new Error(msg);
+      }
+
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
+      a.style.display = 'none';
       a.href = url;
-      a.download = `speed-print-report.${format}`;
+      a.download = `speed-print-${type}-report.${format}`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
     });
-    notifyToast(`${format.toUpperCase()} report downloaded.`, 'success');
+    notifyToast(`${label} report downloaded successfully.`, 'success');
   } catch (err) {
     notifyToast(err.message || 'Report export failed', 'danger');
   }
 }
-onEl('btnExportExcel', 'click', (e) => downloadReport('xlsx', e.currentTarget));
-onEl('btnExportPdf', 'click', (e) => downloadReport('pdf', e.currentTarget));
+
+// Summary Report Export Buttons
+onEl('btnExportSummaryExcel', 'click', (e) => downloadReport('summary', 'xlsx', e.currentTarget));
+onEl('btnExportSummaryPdf', 'click', (e) => downloadReport('summary', 'pdf', e.currentTarget));
+
+// Details Report Export Buttons (top bar and inline)
+onEl('btnExportDetailsExcel', 'click', (e) => downloadReport('details', 'xlsx', e.currentTarget));
+onEl('btnExportDetailsPdf', 'click', (e) => downloadReport('details', 'pdf', e.currentTarget));
+onEl('btnExportDetailsExcelInline', 'click', (e) => downloadReport('details', 'xlsx', e.currentTarget));
+onEl('btnExportDetailsPdfInline', 'click', (e) => downloadReport('details', 'pdf', e.currentTarget));
+
+// Fallback generic export buttons
+onEl('btnExportExcel', 'click', (e) => downloadReport(state.reportType || 'summary', 'xlsx', e.currentTarget));
+onEl('btnExportPdf', 'click', (e) => downloadReport(state.reportType || 'summary', 'pdf', e.currentTarget));
+
+// Report View Tabs (Summary vs Details)
+onEl('tabSummaryReport', 'click', () => setActiveReportType('summary'));
+onEl('tabDetailsReport', 'click', () => setActiveReportType('details'));
+document.querySelectorAll('.rep-type-tab').forEach((tab) => {
+  tab.addEventListener('click', (e) => {
+    setActiveReportType(e.currentTarget.dataset.reportType || 'summary');
+  });
+});
+
+// Details View Filters & Pagination
+onEl('detailsSearchInput', 'input', debounce(() => {
+  state.detailsPage = 1;
+  renderReportDetails();
+}, 200));
+onEl('detailsMethodFilter', 'change', () => {
+  state.detailsPage = 1;
+  renderReportDetails();
+});
+onEl('detailsColorFilter', 'change', () => {
+  state.detailsPage = 1;
+  renderReportDetails();
+});
+onEl('btnClearDetailsFilter', 'click', () => {
+  const s = document.getElementById('detailsSearchInput');
+  const m = document.getElementById('detailsMethodFilter');
+  const c = document.getElementById('detailsColorFilter');
+  if (s) s.value = '';
+  if (m) m.value = '';
+  if (c) c.value = '';
+  state.detailsPage = 1;
+  renderReportDetails();
+});
+onEl('btnDetailsPrev', 'click', () => {
+  if (state.detailsPage > 1) {
+    state.detailsPage--;
+    renderReportDetails();
+  }
+});
+onEl('btnDetailsNext', 'click', () => {
+  state.detailsPage++;
+  renderReportDetails();
+});
 
 // Staff page events
 onEl('changePasswordForm', 'submit', async (e) => {
@@ -2849,12 +3488,80 @@ onEl('userForm', 'submit', async (e) => {
   }
 });
 
+onEl('staffSearchInput', 'input', debounce(() => renderStaffTable(), 200));
+onEl('staffRoleFilter', 'change', () => renderStaffTable());
+
 // Audit page events
+onEl('auditSearchInput', 'input', debounce(() => renderAuditTable(), 200));
+onEl('btnRefreshAuditLogs', 'click', () => {
+  setTopLoading(true);
+  loadAuditPage().catch((err) => notifyToast(err.message, 'danger')).finally(() => setTopLoading(false));
+});
+
+const AUDIT_TAB_NAMES = {
+  admin: 'Admin Activity',
+  login: 'Login History',
+  reprint: 'Reprint History',
+  payment: 'Payment History',
+  print_failures: 'Print Failures',
+};
+
+onEl('btnClearAuditLogs', 'click', () => {
+  if (!can('audit:clear')) {
+    notifyToast('Permission denied. Admin role required to clear logs.', 'danger');
+    return;
+  }
+  const curName = AUDIT_TAB_NAMES[state.auditType] || state.auditType;
+  const curOpt = document.querySelector('#clearAuditTarget option[value="current"]');
+  if (curOpt) curOpt.textContent = `Current Tab (${curName})`;
+  const selTarget = document.getElementById('clearAuditTarget');
+  if (selTarget) selTarget.value = 'current';
+  const selTime = document.getElementById('clearAuditTimeframe');
+  if (selTime) selTime.value = 'all';
+  getModal('clearAuditModal')?.show();
+});
+
+onEl('clearAuditForm', 'submit', async (e) => {
+  e.preventDefault();
+  let target = document.getElementById('clearAuditTarget')?.value || 'current';
+  if (target === 'current') {
+    target = state.auditType || 'admin';
+  }
+  const timeframe = document.getElementById('clearAuditTimeframe')?.value || 'all';
+
+  const btnConfirm = document.getElementById('btnConfirmClearAudit');
+  const originalText = btnConfirm ? btnConfirm.innerHTML : 'Confirm &amp; Clear Log';
+  if (btnConfirm) {
+    btnConfirm.disabled = true;
+    btnConfirm.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Clearing...';
+  }
+
+  try {
+    const res = await api('/api/admin/audit-logs/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: target, timeframe }),
+    });
+    getModal('clearAuditModal')?.hide();
+    notifyToast(res.message || 'Audit logs cleared successfully.', 'success');
+    await loadAuditPage();
+  } catch (err) {
+    notifyToast(err.message || 'Failed to clear audit logs.', 'danger');
+  } finally {
+    if (btnConfirm) {
+      btnConfirm.disabled = false;
+      btnConfirm.innerHTML = originalText;
+    }
+  }
+});
+
 document.querySelectorAll('.audit-sub-btn').forEach((b) => {
   b.addEventListener('click', () => {
     document.querySelectorAll('.audit-sub-btn').forEach((x) => x.classList.remove('active'));
     b.classList.add('active');
     state.auditType = b.dataset.audit;
+    const searchEl = document.getElementById('auditSearchInput');
+    if (searchEl) searchEl.value = '';
     setTopLoading(true);
     loadAuditPage().catch((err) => notifyToast(err.message, 'danger')).finally(() => setTopLoading(false));
   });

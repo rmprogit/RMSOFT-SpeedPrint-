@@ -291,25 +291,35 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
         customUnitPrice: sourceBarcode ? sourceBarcode.custom_unit_price : null,
         fixedAmount: sourceBarcode ? sourceBarcode.fixed_amount : null,
       }).catch(() => null),
-      printerService.selectPrinterForJob({
-        colorMode: defaultColorMode,
-        paperSize: defaultPaperSize,
-        sides: defaultSides,
-      }).catch(() => null),
+      printerService
+        .selectPrinterForJob({
+          colorMode: defaultColorMode,
+          paperSize: defaultPaperSize,
+          sides: defaultSides,
+        })
+        .then((selected) => ({
+          available: true,
+          printer: {
+            id: selected.id,
+            displayName: selected.display_name,
+            status: selected.status,
+          },
+          message: null,
+        }))
+        .catch((printerErr) => ({
+          available: false,
+          code: printerErr.code || 'PRINTER_UNAVAILABLE',
+          printer: null,
+          message: printerErr.message,
+        })),
     ]);
 
-    const initialCalculation = breakdown ? {
-      breakdown,
-      printerCompatibility: {
-        available: selectedPrinterResult ? (!selectedPrinterResult.noPrintersConfigured && !selectedPrinterResult.allOffline) : true,
-        printer: selectedPrinterResult?.printer ? {
-          id: selectedPrinterResult.printer.id,
-          displayName: selectedPrinterResult.printer.displayName || selectedPrinterResult.printer.display_name,
-          status: selectedPrinterResult.printer.status,
-        } : null,
-        message: selectedPrinterResult?.offlineReason || null,
-      },
-    } : null;
+    const initialCalculation = breakdown
+      ? {
+          breakdown,
+          printerCompatibility: selectedPrinterResult,
+        }
+      : null;
 
     return res.status(201).json({
       orderUuid,

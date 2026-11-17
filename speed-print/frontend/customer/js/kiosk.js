@@ -1050,6 +1050,9 @@ async function pollOrderStatus() {
       <div class="sp-price-row"><span>Mode / Paper / Sides</span><strong>${order.colorMode.toUpperCase()} &bull; ${order.paperSize} &bull; ${order.sides}</strong></div>
       <div class="sp-price-row"><span>Pages &times; Copies</span><strong>${order.selectedPageCount} &times; ${order.copies} (${order.physicalSheets} sheets)</strong></div>
       <div class="sp-price-row"><span>Total Paid (incl. GST)</span><strong>₹${order.totalAmount}</strong></div>
+      <div class="mt-3 pt-2 border-top text-center text-muted" style="font-size: 0.78rem;">
+        Developed by: <strong class="text-dark">Rupam Mandal</strong>
+      </div>
     `;
 
     renderPrintProgress(order);

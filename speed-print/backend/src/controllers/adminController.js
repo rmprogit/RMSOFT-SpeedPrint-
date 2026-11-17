@@ -101,9 +101,9 @@ async function getDashboard(req, res, next) {
                 p.display_name AS printer_name
          FROM print_orders o
          LEFT JOIN printers p ON p.id = o.assigned_printer_id
-         WHERE o.order_status != 'draft'
+         WHERE o.order_status NOT IN ('draft', 'cancelled')
          ORDER BY o.id DESC
-         LIMIT 12`
+         LIMIT 5`
       ),
       db.query(
         `SELECT COUNT(*) AS cnt FROM print_payments WHERE method IN ('upi_counter', 'cash_counter') AND status = 'created'`
@@ -162,6 +162,17 @@ async function getDashboard(req, res, next) {
   }
 }
 
+function normalizeDateQuery(val) {
+  if (!val) return null;
+  const s = String(val).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(s)) {
+    const [d, m, y] = s.split('/');
+    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+  }
+  return s;
+}
+
 async function listOrders(req, res, next) {
   try {
     const page = Math.max(1, Number(req.query.page || 1));
@@ -171,18 +182,48 @@ async function listOrders(req, res, next) {
     const conditions = ["o.order_status != 'draft'"];
     const params = [];
 
+    // Hide abandoned ₹0 upload-only drafts that expired into 'cancelled' unless admin explicitly filters for cancelled
+    if (!req.query.orderStatus || String(req.query.orderStatus).trim().toLowerCase() !== 'cancelled') {
+      conditions.push(
+        "NOT (o.order_status = 'cancelled' AND o.payment_status = 'pending' AND o.total_amount = 0 AND NOT EXISTS (SELECT 1 FROM print_payments pp WHERE pp.order_id = o.id))"
+      );
+    }
+
     if (req.query.search) {
-      const q = `%${String(req.query.search).trim()}%`;
-      conditions.push('(o.order_number LIKE ? OR o.order_uuid LIKE ? OR c.phone LIKE ? OR c.name LIKE ?)');
-      params.push(q, q, q, q);
+      const rawSearch = String(req.query.search).trim();
+      const cleanSearch = rawSearch.replace(/^[#]/, '').trim();
+      const q = `%${cleanSearch || rawSearch}%`;
+      conditions.push(
+        `(o.order_number LIKE ? OR o.order_uuid LIKE ? OR c.phone LIKE ? OR c.name LIKE ? OR c.email LIKE ? OR
+          EXISTS (SELECT 1 FROM barcode_records br WHERE br.order_id = o.id AND br.barcode_value LIKE ?) OR
+          EXISTS (SELECT 1 FROM print_barcodes pb2 WHERE pb2.id = o.source_barcode_id AND (pb2.barcode_code LIKE ? OR pb2.title LIKE ?)) OR
+          EXISTS (SELECT 1 FROM print_order_items poi WHERE poi.order_id = o.id AND poi.original_filename LIKE ?) OR
+          EXISTS (SELECT 1 FROM print_payments pay WHERE pay.order_id = o.id AND (pay.razorpay_payment_id LIKE ? OR pay.razorpay_order_id LIKE ? OR pay.raw_payload_json LIKE ?)))`
+      );
+      params.push(q, q, q, q, q, q, q, q, q, q, q, q);
     }
     if (req.query.paymentStatus) {
       conditions.push('o.payment_status = ?');
       params.push(req.query.paymentStatus);
     }
     if (req.query.orderStatus) {
-      conditions.push('o.order_status = ?');
-      params.push(req.query.orderStatus);
+      const os = String(req.query.orderStatus).trim().toLowerCase();
+      if (os === 'uncertain') {
+        conditions.push(
+          "(o.order_status = 'uncertain' OR EXISTS (SELECT 1 FROM print_jobs pj WHERE pj.order_id = o.id AND (pj.status = 'uncertain' OR pj.requires_manual_recovery = 1)))"
+        );
+      } else if (os === 'queued') {
+        conditions.push(
+          "(o.order_status = 'queued' OR EXISTS (SELECT 1 FROM print_jobs pj WHERE pj.order_id = o.id AND pj.status IN ('pending', 'claimed', 'downloading', 'spooling', 'queued')))"
+        );
+      } else if (os === 'awaiting_payment') {
+        conditions.push("(o.order_status IN ('awaiting_payment', 'draft') OR o.payment_status = 'pending')");
+      } else if (os === 'completed') {
+        conditions.push("o.order_status = 'completed'");
+      } else {
+        conditions.push('o.order_status = ?');
+        params.push(req.query.orderStatus);
+      }
     }
     if (req.query.colorMode) {
       conditions.push('o.color_mode = ?');
@@ -190,11 +231,11 @@ async function listOrders(req, res, next) {
     }
     if (req.query.fromDate) {
       conditions.push('DATE(o.created_at) >= ?');
-      params.push(req.query.fromDate);
+      params.push(normalizeDateQuery(req.query.fromDate));
     }
     if (req.query.toDate) {
       conditions.push('DATE(o.created_at) <= ?');
-      params.push(req.query.toDate);
+      params.push(normalizeDateQuery(req.query.toDate));
     }
 
     const whereClause = `WHERE ${conditions.join(' AND ')}`;
@@ -203,7 +244,7 @@ async function listOrders(req, res, next) {
       db.query(
         `SELECT COUNT(*) AS total
          FROM print_orders o
-         JOIN customers c ON c.id = o.customer_id
+         LEFT JOIN customers c ON c.id = o.customer_id
          ${whereClause}`,
         params
       ),
@@ -215,7 +256,7 @@ async function listOrders(req, res, next) {
                 (SELECT j.status FROM print_jobs j WHERE j.order_id = o.id ORDER BY j.id DESC LIMIT 1) AS latest_job_status,
                 (SELECT j.requires_manual_recovery FROM print_jobs j WHERE j.order_id = o.id ORDER BY j.id DESC LIMIT 1) AS requires_manual_recovery
          FROM print_orders o
-         JOIN customers c ON c.id = o.customer_id
+         LEFT JOIN customers c ON c.id = o.customer_id
          LEFT JOIN printers p ON p.id = o.assigned_printer_id
          LEFT JOIN barcode_records b ON b.order_id = o.id
          LEFT JOIN print_barcodes pb ON pb.id = o.source_barcode_id
@@ -1975,6 +2016,106 @@ async function getAuditLogs(req, res, next) {
   }
 }
 
+const clearAuditSchema = z.object({
+  type: z.enum(['all', 'admin', 'login', 'reprint', 'payment', 'print_failures']).optional().default('all'),
+  timeframe: z.enum(['all', 'older_7_days', 'older_30_days', 'older_90_days']).optional().default('all'),
+  onlyFailedPayments: z.boolean().optional().default(true),
+});
+
+async function clearAuditLogs(req, res, next) {
+  try {
+    const payload = clearAuditSchema.parse({
+      ...(req.query || {}),
+      ...(req.body || {}),
+    });
+    const { type, timeframe, onlyFailedPayments } = payload;
+
+    let timeClause = '';
+    if (timeframe === 'older_7_days') {
+      timeClause = ' AND created_at < TIMESTAMPADD(DAY, -7, NOW())';
+    } else if (timeframe === 'older_30_days') {
+      timeClause = ' AND created_at < TIMESTAMPADD(DAY, -30, NOW())';
+    } else if (timeframe === 'older_90_days') {
+      timeClause = ' AND created_at < TIMESTAMPADD(DAY, -90, NOW())';
+    }
+
+    const deletedCounts = {
+      adminActivity: 0,
+      loginHistory: 0,
+      reprints: 0,
+      printFailures: 0,
+      payments: 0,
+    };
+
+    if (type === 'admin') {
+      const resDel = await db.query(
+        `DELETE FROM admin_activity_logs
+         WHERE action NOT IN ('AUTH_LOGIN', 'AUTH_LOGOUT', 'AUTH_PASSWORD_CHANGED')${timeClause}`
+      );
+      deletedCounts.adminActivity = resDel.affectedRows || 0;
+    } else if (type === 'login') {
+      const resDel = await db.query(
+        `DELETE FROM admin_activity_logs
+         WHERE action IN ('AUTH_LOGIN', 'AUTH_LOGOUT', 'AUTH_PASSWORD_CHANGED')${timeClause}`
+      );
+      deletedCounts.loginHistory = resDel.affectedRows || 0;
+    } else if (type === 'reprint') {
+      const resDel = await db.query(
+        `DELETE FROM reprint_logs WHERE 1=1${timeClause}`
+      );
+      deletedCounts.reprints = resDel.affectedRows || 0;
+    } else if (type === 'print_failures') {
+      const resDel = await db.query(
+        `DELETE FROM print_logs WHERE level IN ('warn', 'error')${timeClause}`
+      );
+      deletedCounts.printFailures = resDel.affectedRows || 0;
+    } else if (type === 'payment') {
+      const payClause = onlyFailedPayments ? " AND status IN ('failed', 'created')" : '';
+      const resDel = await db.query(
+        `DELETE FROM print_payments WHERE 1=1${payClause}${timeClause}`
+      );
+      deletedCounts.payments = resDel.affectedRows || 0;
+    } else if (type === 'all') {
+      const rAdmin = await db.query(`DELETE FROM admin_activity_logs WHERE 1=1${timeClause}`);
+      deletedCounts.adminActivity = rAdmin.affectedRows || 0;
+
+      const rReprint = await db.query(`DELETE FROM reprint_logs WHERE 1=1${timeClause}`);
+      deletedCounts.reprints = rReprint.affectedRows || 0;
+
+      const rPrint = await db.query(`DELETE FROM print_logs WHERE 1=1${timeClause}`);
+      deletedCounts.printFailures = rPrint.affectedRows || 0;
+    }
+
+    const totalDeleted = Object.values(deletedCounts).reduce((a, b) => a + b, 0);
+
+    await logAdminActivity({
+      userId: req.user?.id || null,
+      action: 'AUDIT_LOGS_CLEARED',
+      entityType: 'audit_logs',
+      entityId: type,
+      ipAddress: req.ip,
+      userAgent: req.headers ? req.headers['user-agent'] : null,
+      details: {
+        type,
+        timeframe,
+        deletedCounts,
+        totalDeleted,
+      },
+    });
+
+    return res.json({
+      ok: true,
+      type,
+      timeframe,
+      deletedCounts,
+      totalDeleted,
+      message: `Successfully cleared ${totalDeleted} log record(s).`,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   getDashboard,
   listOrders,
@@ -2014,4 +2155,5 @@ module.exports = {
   createUser,
   updateUser,
   getAuditLogs,
+  clearAuditLogs,
 };

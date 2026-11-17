@@ -29,7 +29,7 @@ class JobProcessor {
     this.paused = false;
     this.cachedPrinters = [];
     this.cachedPrintersAt = 0;
-    this.printerCacheTtlMs = 15 * 60 * 1000; // 15 minutes cache
+    this.printerCacheTtlMs = 45 * 1000; // 45 seconds cache (refreshed in background heartbeat)
   }
 
   setCachedPrinters(printers) {
@@ -40,21 +40,18 @@ class JobProcessor {
   }
 
   async resolvePrintersForValidation(claimedJob) {
-    // 1. Fast match against memory-cached printers (0ms latency)
-    if (this.cachedPrinters.length > 0) {
+    const cacheFresh =
+      this.cachedPrinters.length > 0 && Date.now() - this.cachedPrintersAt <= this.printerCacheTtlMs;
+
+    // 1. Fast match against fresh memory-cached printers (0ms latency)
+    if (cacheFresh) {
       const quickCheck = validatePrinterAndCapabilities(claimedJob, this.cachedPrinters);
       if (quickCheck.ok) {
         return this.cachedPrinters;
       }
     }
 
-    const cacheFresh =
-      this.cachedPrinters.length > 0 && Date.now() - this.cachedPrintersAt <= this.printerCacheTtlMs;
-    if (cacheFresh) {
-      return this.cachedPrinters;
-    }
-
-    // 2. Query target printer specifically if helper available
+    // 2. Query target printer live if cache is stale or previously reported unhealthy/missing
     if (this.inspectSinglePrinter && claimedJob?.windowsPrinterName) {
       try {
         const single = await this.inspectSinglePrinter(claimedJob.windowsPrinterName);
@@ -64,7 +61,7 @@ class JobProcessor {
       } catch { }
     }
 
-    // 3. Fallback: discover printers non-fatally
+    // 3. Fallback: discover all printers non-fatally
     if (this.inspectPrinters) {
       try {
         const discovered = await this.inspectPrinters();
@@ -73,6 +70,10 @@ class JobProcessor {
           return discovered;
         }
       } catch { }
+    }
+
+    if (cacheFresh) {
+      return this.cachedPrinters;
     }
 
     if (claimedJob?.windowsPrinterName) {
@@ -179,10 +180,14 @@ class JobProcessor {
     this.stateStore.setJobPhase(jobId, 'claimed', { jobNumber: claimedJob.jobNumber });
     const localPdfPath = path.join(config.workDir, `${claimedJob.jobNumber}.pdf`);
 
+    let finalized = false;
     let statusChain = Promise.resolve();
     const queueStatusReport = (payload) => {
       statusChain = statusChain
-        .then(() => this.apiClient.updateJobStatus(jobId, payload))
+        .then(() => {
+          if (finalized) return null;
+          return this.apiClient.updateJobStatus(jobId, payload);
+        })
         .catch((statusErr) => {
           logger.warn('Non-fatal job status update failed', {
             jobId,
@@ -205,6 +210,7 @@ class JobProcessor {
       // 2. Validate Windows printer & driver capabilities right before spooling
       const validation = validatePrinterAndCapabilities(claimedJob, discoveredPrinters);
       if (!validation.ok) {
+        finalized = true;
         await statusChain;
         await this.apiClient.updateJobStatus(jobId, {
           status: 'failed',
@@ -239,14 +245,16 @@ class JobProcessor {
       });
 
       this.stateStore.setJobPhase(jobId, 'spooled', { targetPrinterName });
-      queueStatusReport({ status: 'printing' });
 
-      // 5. SumatraPDF exit code 0 guarantees the job is in the Windows Print Spooler!
-      // Immediately notify backend so customer UI displays COMPLETED and next job can start
+      // 5. Stop any queued intermediate status updates and flush in-flight one BEFORE
+      // sending terminal 'completed' so 'spooling'/'printing' can never overwrite 'completed'.
+      finalized = true;
+      await statusChain;
       await this.apiClient.updateJobStatus(jobId, {
         status: 'completed',
       });
     } catch (err) {
+      finalized = true;
       await statusChain;
       logger.error('Print job execution failed', {
         jobId,

@@ -28,9 +28,9 @@
 
       <div class="row g-2 align-items-end">
         <div class="col-12 col-md-6 col-lg-3">
-          <label class="form-label small fw-bold" for="filterSearch">Search Order #, Name or Phone</label>
-          <input id="filterSearch" type="text" class="form-control"
-            placeholder="e.g. SP2026... or 98765... (Press Enter)" />
+          <label class="form-label small fw-bold" for="filterSearch">Search Order #, Name, Phone, Barcode</label>
+          <input id="filterSearch" type="search" class="form-control"
+            placeholder="e.g. SP2026..., phone, file, barcode..." />
         </div>
         <div class="col-6 col-md-3 col-lg-2">
           <label class="form-label small fw-bold" for="filterPaymentStatus">Payment Status</label>
@@ -48,26 +48,31 @@
           <select id="filterOrderStatus" class="form-select">
             <option value="">All Print States</option>
             <option value="awaiting_payment">Awaiting Payment</option>
+            <option value="paid">Paid</option>
             <option value="queued">Queued</option>
             <option value="printing">Printing</option>
             <option value="completed">Completed</option>
             <option value="failed">Failed</option>
-            <option value="uncertain">Uncertain</option>
+            <option value="uncertain">Needs Recovery</option>
           </select>
         </div>
-        <div class="col-6 col-md-4 col-lg-2">
-          <label class="form-label small fw-bold" for="filterColorMode">Color Mode</label>
+        <div class="col-6 col-md-3 col-lg-1">
+          <label class="form-label small fw-bold" for="filterColorMode">Color</label>
           <select id="filterColorMode" class="form-select">
-            <option value="">All Modes</option>
-            <option value="bw">Black &amp; White</option>
-            <option value="color">Full Color</option>
+            <option value="">All</option>
+            <option value="bw">B&amp;W</option>
+            <option value="color">Color</option>
           </select>
         </div>
-        <div class="col-6 col-md-4 col-lg-1">
+        <div class="col-6 col-md-3 col-lg-1">
           <label class="form-label small fw-bold" for="filterFromDate">From</label>
           <input id="filterFromDate" type="date" class="form-control" />
         </div>
-        <div class="col-12 col-md-4 col-lg-2 d-flex gap-2">
+        <div class="col-6 col-md-3 col-lg-1">
+          <label class="form-label small fw-bold" for="filterToDate">To</label>
+          <input id="filterToDate" type="date" class="form-control" />
+        </div>
+        <div class="col-12 col-md-6 col-lg-2 d-flex gap-2">
           <button id="btnApplyOrderFilters" type="button" class="btn btn-primary flex-fill fw-semibold">Apply</button>
           <button id="btnClearOrderFilters" type="button" class="btn btn-outline-secondary fw-semibold">Reset</button>
         </div>

@@ -137,6 +137,11 @@
               <a href="/scan.html" target="_blank" class="btn btn-outline-info btn-sm">Open Customer Scan UI</a>
               <button id="btnLogout" type="button" class="btn btn-outline-light btn-sm">Sign Out</button>
             </div>
+            <div class="ad-sidebar-dev-box">
+              <div class="ad-sidebar-dev-credit">
+                <span>Developed by: <strong>Rupam Mandal</strong></span>
+              </div>
+            </div>
           </div>
         </div>
       </aside>
@@ -147,6 +152,10 @@
             <div class="d-flex align-items-center gap-2 flex-wrap">
               <h4 class="fw-bold mb-0" id="pageTitle">${meta.title}</h4>
               <span id="lastSyncText" class="badge bg-light text-secondary border fw-normal d-none d-md-inline-block"></span>
+              <span class="ad-topbar-badge dev-badge d-none d-lg-inline-flex">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M16 18l6-6-6-6"/><path d="M8 6l-6 6 6 6"/></svg>
+                <span>Developed by: <strong>Rupam Mandal</strong></span>
+              </span>
             </div>
             <div id="pageSubtitle" class="ad-page-subtitle">${meta.subtitle}</div>
           </div>

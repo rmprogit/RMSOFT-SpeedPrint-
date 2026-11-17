@@ -38,7 +38,7 @@ async function main() {
   let lastHeartbeat = null;
   let lastPrinters = [];
   let lastPrinterInspectionAt = 0;
-  const PRINTER_INSPECTION_INTERVAL_MS = 15 * 60 * 1000; // Cache Windows printers for 15 minutes
+  const PRINTER_INSPECTION_INTERVAL_MS = 30 * 1000; // Refresh Windows printer health every 30s in background
 
   async function sendHeartbeat() {
     try {
@@ -142,6 +142,8 @@ startxref
         handleWsRpc(msg, async () => {
           const printers = await inspectLocalWindowsPrinters();
           lastPrinters = printers;
+          lastPrinterInspectionAt = Date.now();
+          processor.setCachedPrinters(printers);
           return { hostname: os.hostname(), platform: process.platform, printers };
         });
       } else if (msg.type === 'command:get_spooler') {

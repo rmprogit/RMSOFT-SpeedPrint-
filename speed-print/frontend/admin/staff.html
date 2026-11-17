@@ -64,6 +64,21 @@
             <button id="btnOpenAddUser" type="button" class="btn btn-primary btn-sm fw-semibold perm-write"
               data-req-perm="users:write">+ Add Staff User</button>
           </div>
+          <div class="row g-2 mb-3">
+            <div class="col-8">
+              <input id="staffSearchInput" type="search" class="form-control form-control-sm"
+                placeholder="Search staff by name, email, or role..." />
+            </div>
+            <div class="col-4">
+              <select id="staffRoleFilter" class="form-select form-select-sm">
+                <option value="">All Roles</option>
+                <option value="operator">Operator</option>
+                <option value="admin">Admin</option>
+                <option value="auditor">Auditor</option>
+                <option value="super_admin">Super Admin</option>
+              </select>
+            </div>
+          </div>
           <div class="table-responsive">
             <table class="table table-sm table-hover align-middle mb-0">
               <thead>

@@ -106,14 +106,7 @@ async function finalizeLocalJobStatus(job, status, extra = {}) {
     });
   });
 
-  if (status === 'completed' && job.order_id) {
-    retentionService.purgeOrderDocuments(job.order_id).catch((err) => {
-      logger.warn('Failed to purge order documents after local print completion', {
-        orderId: job.order_id,
-        error: err.message,
-      });
-    });
-  }
+  // Retain completed order PDFs until paid_retention_hours cleanup so reprints/recovery work.
 }
 
 async function processLocalQueueTick() {

@@ -66,5 +66,7 @@ router.get('/users', requirePermission('users:read'), adminController.listUsers)
 router.post('/users', requirePermission('users:write'), adminController.createUser);
 router.put('/users/:id', requirePermission('users:write'), adminController.updateUser);
 router.get('/audit-logs', requirePermission('audit:read'), adminController.getAuditLogs);
+router.post('/audit-logs/clear', requirePermission('audit:clear'), adminController.clearAuditLogs);
+router.delete('/audit-logs', requirePermission('audit:clear'), adminController.clearAuditLogs);
 
 module.exports = router;

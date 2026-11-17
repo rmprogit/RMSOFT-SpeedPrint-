@@ -468,19 +468,20 @@ async function resolvePublicScannedCode(code) {
     };
   }
 
-  // 2. Fallback: Check paid order barcode (SPYYYYMMDDXXXX)
+  // 2. Fallback: Check paid order barcode or order number (SPYYYYMMDDXXXX)
   const orderRows = await db.query(
     `SELECT b.barcode_value, b.tracking_token, o.order_uuid, o.order_number
-     FROM barcode_records b
-     JOIN print_orders o ON o.id = b.order_id
-     WHERE UPPER(b.barcode_value) = UPPER(?)
+     FROM print_orders o
+     LEFT JOIN barcode_records b ON b.order_id = o.id
+     WHERE UPPER(b.barcode_value) = UPPER(?) OR UPPER(o.order_number) = UPPER(?) OR UPPER(o.order_uuid) = UPPER(?)
+     ORDER BY o.id DESC
      LIMIT 1`,
-    [cleanCode]
+    [cleanCode, cleanCode, cleanCode]
   );
   if (orderRows.length > 0) {
     return {
       kind: 'order_receipt',
-      barcodeCode: orderRows[0].barcode_value,
+      barcodeCode: orderRows[0].barcode_value || orderRows[0].order_number,
       orderNumber: orderRows[0].order_number,
       orderUuid: orderRows[0].order_uuid,
       trackingToken: orderRows[0].tracking_token,

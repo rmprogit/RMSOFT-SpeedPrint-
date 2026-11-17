@@ -1,5 +1,21 @@
 const PDFDocument = require('pdfkit');
 
+function formatDateTimeDDMMYYYY(val) {
+  if (!val) return '-';
+  const d = val instanceof Date ? val : new Date(val);
+  if (Number.isNaN(d.getTime())) return String(val);
+  const pad = (n) => String(n).padStart(2, '0');
+  const day = pad(d.getDate());
+  const month = pad(d.getMonth() + 1);
+  const year = d.getFullYear();
+  let hours = d.getHours();
+  const minutes = pad(d.getMinutes());
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12;
+  const hoursStr = pad(hours ? hours : 12);
+  return `${day}/${month}/${year}, ${hoursStr}:${minutes} ${ampm}`;
+}
+
 function generateOrderInvoicePdfBuffer({ order, items, payment, settings }) {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margin: 42 });
@@ -26,7 +42,7 @@ function generateOrderInvoicePdfBuffer({ order, items, payment, settings }) {
     doc.moveDown(0.4);
     doc.fontSize(10).fillColor('#1e293b');
     doc.text(`Order / Barcode ID: ${order.order_number || order.order_uuid}`);
-    doc.text(`Order Date: ${new Date(order.paid_at || order.created_at).toLocaleString('en-IN')}`);
+    doc.text(`Order Date: ${formatDateTimeDDMMYYYY(order.paid_at || order.created_at)}`);
     doc.text(`Payment Status: ${String(order.payment_status).toUpperCase()}`);
     if (payment?.method === 'cash_counter') {
       doc.text('Payment Method: Cash at Counter');
@@ -108,6 +124,11 @@ function generateOrderInvoicePdfBuffer({ order, items, payment, settings }) {
     doc.moveDown(1.5);
     doc.fontSize(8.5).fillColor('#64748b').text(
       'Thank you for printing with RMSoftSpeed. Retain your Order Barcode for counter support or authorized reprint checks.',
+      { align: 'center' }
+    );
+    doc.moveDown(0.4);
+    doc.fontSize(8.5).fillColor('#1d4ed8').text(
+      'Developed by: Rupam Mandal',
       { align: 'center' }
     );
 

@@ -38,7 +38,7 @@ async function runCleanupPass() {
   const { unpaidMinutes, paidHours } = await getRetentionSettings();
   let deletedCount = 0;
 
-  // 1. Unpaid / abandoned orders past retention window
+  // 1. Unpaid / abandoned orders past retention window (respect expires_at when set)
   const expiredUnpaid = await db.query(
     `SELECT o.id AS order_id, o.order_uuid, i.id AS item_id, i.document_token,
             i.original_pdf_path, i.processed_pdf_path
@@ -46,7 +46,7 @@ async function runCleanupPass() {
      JOIN print_order_items i ON i.order_id = o.id
      WHERE o.payment_status IN ('pending', 'failed', 'cancelled')
        AND o.document_purged_at IS NULL
-       AND o.created_at < TIMESTAMPADD(MINUTE, -?, NOW())
+       AND COALESCE(o.expires_at, TIMESTAMPADD(MINUTE, ?, o.created_at)) < NOW()
      LIMIT 100`,
     [unpaidMinutes]
   );
@@ -77,7 +77,7 @@ async function runCleanupPass() {
     );
   }
 
-  // 2. Completed orders (immediately purge document bytes after printing, keep line items & metadata)
+  // 2. Completed orders past paidHours retention window (preserves reprint capability until expiry)
   const expiredPaid = await db.query(
     `SELECT o.id AS order_id, o.order_uuid, i.id AS item_id, i.document_token,
             i.original_pdf_path, i.processed_pdf_path
@@ -85,7 +85,9 @@ async function runCleanupPass() {
      JOIN print_order_items i ON i.order_id = o.id
      WHERE o.order_status = 'completed'
        AND o.document_purged_at IS NULL
-     LIMIT 100`
+       AND COALESCE(o.completed_at, o.paid_at, o.created_at) < TIMESTAMPADD(HOUR, -?, NOW())
+     LIMIT 100`,
+    [paidHours]
   );
 
   for (const row of expiredPaid) {

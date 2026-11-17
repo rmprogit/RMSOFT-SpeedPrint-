@@ -425,3 +425,23 @@ body::after {
   .login-badge { font-size: 0.65rem; padding: 0.25rem 0.75rem; }
 }
 
+/* ── Login Developer Footer ── */
+.login-dev-box {
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 1px dashed var(--login-border);
+  text-align: center;
+}
+
+.login-dev-credit {
+  font-size: 0.82rem;
+  color: var(--login-ink);
+  font-weight: 500;
+}
+
+.login-dev-credit strong {
+  color: var(--login-primary);
+  font-weight: 700;
+}
+
+

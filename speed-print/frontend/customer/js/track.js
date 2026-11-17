@@ -7,6 +7,22 @@
       .replace(/"/g, '&quot;');
   }
 
+  function fmtDate(val) {
+    if (!val) return '-';
+    const d = val instanceof Date ? val : new Date(val);
+    if (Number.isNaN(d.getTime())) return String(val);
+    const pad = (n) => String(n).padStart(2, '0');
+    const day = pad(d.getDate());
+    const month = pad(d.getMonth() + 1);
+    const year = d.getFullYear();
+    let hours = d.getHours();
+    const minutes = pad(d.getMinutes());
+    const ampm = hours >= 12 ? 'PM' : 'AM';
+    hours = hours % 12;
+    const hoursStr = pad(hours ? hours : 12);
+    return `${day}/${month}/${year}, ${hoursStr}:${minutes} ${ampm}`;
+  }
+
   async function initTracker() {
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code');
@@ -33,8 +49,9 @@
         content.classList.remove('d-none');
         document.getElementById('tOrderNum').textContent = data.orderNumber || data.orderUuid;
         document.getElementById('tPaidAt').textContent = data.paidAt
-          ? new Date(data.paidAt).toLocaleString()
+          ? fmtDate(data.paidAt)
           : '-';
+
         document.getElementById('tStatusBadge').textContent = String(
           data.orderStatus || ''
         ).toUpperCase();
@@ -54,6 +71,9 @@
           <div class="sp-price-row"><span>Total Paid</span><strong>&#8377;${esc(
           data.totalAmount
         )}</strong></div>
+          <div class="mt-3 pt-2 border-top text-center text-muted" style="font-size: 0.78rem;">
+            Developed by: <strong class="text-dark">Rupam Mandal</strong>
+          </div>
         `;
         if (data.orderStatus === 'completed' || data.orderStatus === 'failed') {
           return true;
