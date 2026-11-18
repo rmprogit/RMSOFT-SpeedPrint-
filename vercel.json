@@ -1,6 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "regions": ["bom1"],
+  "regions": [
+    "bom1"
+  ],
   "framework": null,
   "installCommand": "npm --prefix speed-print/backend install --omit=dev --no-audit --no-fund",
   "buildCommand": "node scripts/prepare-vercel.js",
@@ -74,29 +76,79 @@
       "headers": [
         {
           "key": "Cache-Control",
-          "value": "public, max-age=86400"
+          "value": "public, max-age=0, must-revalidate"
         }
       ]
     }
   ],
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index.js?__path=$1" },
-    { "source": "/scan", "destination": "/scan.html" },
-    { "source": "/track", "destination": "/track.html" },
-    { "source": "/admin", "destination": "/admin/index.html" },
-    { "source": "/admin/", "destination": "/admin/index.html" },
-    { "source": "/admin/login", "destination": "/admin/login.html" },
-    { "source": "/admin/audit", "destination": "/admin/audit.html" },
-    { "source": "/admin/barcodes", "destination": "/admin/barcodes.html" },
-    { "source": "/admin/gateway", "destination": "/admin/gateway.html" },
-    { "source": "/admin/orders", "destination": "/admin/orders.html" },
-    { "source": "/admin/payments", "destination": "/admin/payments.html" },
-    { "source": "/admin/pricing", "destination": "/admin/pricing.html" },
-    { "source": "/admin/print-setup", "destination": "/admin/print-setup.html" },
-    { "source": "/admin/printers", "destination": "/admin/printers.html" },
-    { "source": "/admin/reports", "destination": "/admin/reports.html" },
-    { "source": "/admin/settings", "destination": "/admin/settings.html" },
-    { "source": "/admin/staff", "destination": "/admin/staff.html" }
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.js?__path=$1"
+    },
+    {
+      "source": "/scan",
+      "destination": "/scan.html"
+    },
+    {
+      "source": "/track",
+      "destination": "/track.html"
+    },
+    {
+      "source": "/admin",
+      "destination": "/admin/index.html"
+    },
+    {
+      "source": "/admin/",
+      "destination": "/admin/index.html"
+    },
+    {
+      "source": "/admin/login",
+      "destination": "/admin/login.html"
+    },
+    {
+      "source": "/admin/audit",
+      "destination": "/admin/audit.html"
+    },
+    {
+      "source": "/admin/barcodes",
+      "destination": "/admin/barcodes.html"
+    },
+    {
+      "source": "/admin/gateway",
+      "destination": "/admin/gateway.html"
+    },
+    {
+      "source": "/admin/orders",
+      "destination": "/admin/orders.html"
+    },
+    {
+      "source": "/admin/payments",
+      "destination": "/admin/payments.html"
+    },
+    {
+      "source": "/admin/pricing",
+      "destination": "/admin/pricing.html"
+    },
+    {
+      "source": "/admin/print-setup",
+      "destination": "/admin/print-setup.html"
+    },
+    {
+      "source": "/admin/printers",
+      "destination": "/admin/printers.html"
+    },
+    {
+      "source": "/admin/reports",
+      "destination": "/admin/reports.html"
+    },
+    {
+      "source": "/admin/settings",
+      "destination": "/admin/settings.html"
+    },
+    {
+      "source": "/admin/staff",
+      "destination": "/admin/staff.html"
+    }
   ]
 }
-

@@ -507,8 +507,10 @@ function renderUploadedFilesUi() {
               <span class="sp-file-index">${idx + 1}</span>
               <span class="sp-file-name" title="${escapeHtml(item.originalFilename)}">${escapeHtml(item.originalFilename)}</span>
             </div>
-            <span class="sp-file-pages">${item.totalPages}p</span>
-            <button type="button" class="sp-file-remove" data-action="remove-file" data-token="${escapeHtml(item.documentToken)}" aria-label="Remove ${escapeHtml(item.originalFilename)}" title="Remove file">&times;</button>
+            <div class="sp-file-meta">
+              <span class="sp-file-pages">${item.totalPages}p</span>
+              <button type="button" class="sp-file-remove" data-action="remove-file" data-token="${escapeHtml(item.documentToken)}" aria-label="Remove ${escapeHtml(item.originalFilename)}" title="Remove file">&times;</button>
+            </div>
           </div>
         `;
       })

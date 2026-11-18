@@ -891,8 +891,10 @@ function renderScanUploadedFilesUi() {
               <span class="sp-file-index">${idx + 1}</span>
               <span class="sp-file-name" title="${esc(item.originalFilename)}">${esc(item.originalFilename)}</span>
             </div>
-            <span class="sp-file-pages">${item.totalPages}p</span>
-            <button type="button" class="sp-file-remove" data-action="remove-file" data-token="${esc(item.documentToken)}" aria-label="Remove ${esc(item.originalFilename)}" title="Remove file">&times;</button>
+            <div class="sp-file-meta">
+              <span class="sp-file-pages">${item.totalPages}p</span>
+              <button type="button" class="sp-file-remove" data-action="remove-file" data-token="${esc(item.documentToken)}" aria-label="Remove ${esc(item.originalFilename)}" title="Remove file">&times;</button>
+            </div>
           </div>
         `;
       })
