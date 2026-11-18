@@ -132,3 +132,59 @@ test('printerService falls back to online Color printer for B&W job when B&W pri
     db.setPool(null);
   }
 });
+
+test('Vercel @vercel/node pre-defined req.cookies getter does not break signed cookies or /api/customer/session', async () => {
+  const { EventEmitter } = require('events');
+  const app = require('../../src/app');
+
+  db.setPool({
+    execute: async (sql) => {
+      const q = String(sql);
+      if (q.includes('FROM system_settings')) return [[]];
+      if (q.includes('FROM print_pricing')) return [[]];
+      if (q.includes('FROM printers')) return [[]];
+      return [[]];
+    },
+    query: async () => [[]],
+  });
+
+  try {
+    const result = await new Promise((resolve, reject) => {
+      const req = new EventEmitter();
+      req.method = 'GET';
+      req.url = '/api/customer/session';
+      req.headers = { host: 'rmsoftkisokprint.vercel.app', 'x-forwarded-proto': 'https' };
+      req.connection = {};
+      req.socket = { remoteAddress: '127.0.0.1' };
+      // Simulate Vercel @vercel/node pre-defining req.cookies as a lazy getter
+      Object.defineProperty(req, 'cookies', {
+        get: () => ({}),
+        configurable: true,
+        enumerable: true,
+      });
+
+      const res = new EventEmitter();
+      res.statusCode = 200;
+      res._headers = {};
+      res.setHeader = (k, v) => { res._headers[k.toLowerCase()] = v; };
+      res.getHeader = (k) => res._headers[k.toLowerCase()];
+      res.removeHeader = (k) => { delete res._headers[k.toLowerCase()]; };
+      res.writeHead = (s) => { res.statusCode = s; };
+      res.write = () => {};
+      res.end = (body) => resolve({ status: res.statusCode, headers: res._headers, body: String(body || '') });
+
+      app(req, res, reject);
+    });
+
+    assert.equal(result.status, 200, `Expected 200 but got ${result.status}: ${result.body}`);
+    const setCookies = Array.isArray(result.headers['set-cookie'])
+      ? result.headers['set-cookie']
+      : [result.headers['set-cookie']].filter(Boolean);
+    assert.ok(
+      setCookies.some((c) => String(c).startsWith('sp_kiosk_session=s%3A')),
+      `Expected signed sp_kiosk_session cookie, got: ${JSON.stringify(setCookies)}`
+    );
+  } finally {
+    db.setPool(null);
+  }
+});

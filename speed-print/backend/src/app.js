@@ -107,7 +107,37 @@ app.post(
 
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
+// Vercel's @vercel/node runtime pre-defines a lazy `req.cookies` getter before Express runs.
+// `cookie-parser` exits early when `req.cookies` is truthy without setting `req.secret` or
+// populating `req.signedCookies`, which causes `res.cookie(..., { signed: true })` to throw 500.
+app.use((req, _res, next) => {
+  if (req.cookies && !req.signedCookies) {
+    try {
+      Object.defineProperty(req, 'cookies', {
+        value: undefined,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } catch {
+      // Handled by fallback middleware immediately after cookieParser
+    }
+  }
+  next();
+});
 app.use(cookieParser(env.auth.cookieSecret));
+app.use((req, _res, next) => {
+  if (!req.secret) {
+    req.secret = env.auth.cookieSecret;
+  }
+  if (!req.signedCookies) {
+    const rawCookies = req.cookies && typeof req.cookies === 'object' ? { ...req.cookies } : {};
+    req.signedCookies = cookieParser.JSONCookies(
+      cookieParser.signedCookies(rawCookies, env.auth.cookieSecret)
+    );
+  }
+  next();
+});
 app.use('/api', generalLimiter);
 
 // Health check (sanitized: never leaks env or raw internal DB errors to unauthenticated callers)
