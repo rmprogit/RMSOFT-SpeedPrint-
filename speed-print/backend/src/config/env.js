@@ -104,6 +104,7 @@ const env = {
     tempDir: path.join(storageRoot, 'temp'),
     maxPdfSizeMb: Number(process.env.MAX_PDF_SIZE_MB || 50),
     maxPdfPages: Number(process.env.MAX_PDF_PAGES || 1000),
+    maxFilesPerOrder: Number(process.env.MAX_FILES_PER_ORDER || 10),
   },
 
   bins: {

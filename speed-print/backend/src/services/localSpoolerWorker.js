@@ -81,14 +81,8 @@ async function finalizeLocalJobStatus(job, status, extra = {}) {
               ? 'uncertain'
               : 'claimed';
 
-    const orderStatus = queueStatus === 'claimed' ? 'printing' : queueStatus;
     await conn.execute('UPDATE print_queue SET status = ? WHERE id = ?', [queueStatus, job.queue_id]);
-    await conn.execute(
-      `UPDATE print_orders
-       SET order_status = ?, completed_at = IF(? = 'completed', NOW(), completed_at)
-       WHERE id = ?`,
-      [orderStatus, orderStatus, job.order_id]
-    );
+    await queueService.syncOrderStatusFromJobsInTx(conn, job.order_id);
 
     if (status === 'completed' || status === 'failed') {
       await conn.execute(`UPDATE reprint_logs SET status = ? WHERE new_job_id = ?`, [status, job.id]);
@@ -147,20 +141,38 @@ async function processLocalQueueTick() {
       try {
         let localFilePath = job.file_path;
         if (!localFilePath || !fs.existsSync(localFilePath)) {
-          const orderRows = await db.query(
-            `SELECT o.order_uuid, i.document_token
-             FROM print_orders o
-             LEFT JOIN print_order_items i ON i.order_id = o.id
-             WHERE o.id = ?
-             ORDER BY i.id ASC LIMIT 1`,
-            [job.order_id]
-          );
-          const meta = orderRows[0] || {};
+          const itemRows = await db.query(
+              `SELECT o.order_uuid, i.document_token, i.original_pdf_path, i.processed_pdf_path
+             FROM print_jobs j
+             JOIN print_orders o ON o.id = j.order_id
+             LEFT JOIN print_queue q ON q.id = j.queue_id
+             LEFT JOIN print_order_items i ON i.id = q.order_item_id
+             WHERE j.id = ?
+             LIMIT 1`,
+              [job.id]
+            );
+          const meta = itemRows[0] || {};
+          const isExtractedProcessed =
+            Boolean(meta.processed_pdf_path) && meta.processed_pdf_path !== meta.original_pdf_path;
           localFilePath = await documentStorageService.ensureLocalDocument({
             filePath: job.file_path,
-            docKey: meta.order_uuid ? `processed:${meta.order_uuid}` : null,
-            fallbackDocKey: meta.document_token ? `upload:${meta.document_token}` : null,
-            kind: 'processed',
+            docKey: isExtractedProcessed
+              ? meta.document_token
+                ? `processed:${meta.document_token}`
+                : meta.order_uuid
+                  ? `processed:${meta.order_uuid}`
+                  : null
+              : meta.document_token
+                ? `upload:${meta.document_token}`
+                : meta.order_uuid
+                  ? `processed:${meta.order_uuid}`
+                  : null,
+            fallbackDocKeys: [
+              meta.document_token ? `processed:${meta.document_token}` : null,
+              meta.order_uuid ? `processed:${meta.order_uuid}` : null,
+              meta.document_token ? `upload:${meta.document_token}` : null,
+            ].filter(Boolean),
+            kind: isExtractedProcessed ? 'processed' : 'upload',
           });
         }
         if (!localFilePath || !fs.existsSync(localFilePath)) {

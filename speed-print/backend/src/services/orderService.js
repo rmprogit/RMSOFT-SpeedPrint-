@@ -43,18 +43,22 @@ async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null
 
   const [jobs, items] = await Promise.all([
     db.query(
-      `SELECT id, job_number, status, spooler_job_id, error_code, error_message, requires_manual_recovery,
-              claimed_at, spooled_at, completed_at, created_at
-       FROM print_jobs
-       WHERE order_id = ?
-       ORDER BY id DESC`,
+      `SELECT j.id, j.job_number, j.status, j.spooler_job_id, j.error_code, j.error_message, j.requires_manual_recovery,
+              j.claimed_at, j.spooled_at, j.completed_at, j.created_at,
+              q.order_item_id, i.original_filename
+       FROM print_jobs j
+       LEFT JOIN print_queue q ON q.id = j.queue_id
+       LEFT JOIN print_order_items i ON i.id = q.order_item_id
+       WHERE j.order_id = ?
+       ORDER BY j.id DESC`,
       [order.id]
     ),
     db.query(
-      `SELECT original_filename, total_pages, page_range_spec, selected_page_count,
-              color_mode, paper_size, sides, copies, printable_pages, physical_sheets
+      `SELECT id, document_token, original_filename, total_pages, page_range_spec, selected_page_count,
+      color_mode, paper_size, sides, copies, printable_pages, physical_sheets
        FROM print_order_items
-       WHERE order_id = ?`,
+       WHERE order_id = ?
+       ORDER BY id ASC`,
       [order.id]
     ),
   ]);
@@ -229,7 +233,7 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
     throw err;
   }
 
-  let jobToBroadcast = null;
+  const jobsToBroadcast = [];
   const result = await db.withTransaction(async (conn) => {
     const [orderRows] = await conn.execute(
       `SELECT * FROM print_orders WHERE id = ? OR order_number = ? OR order_uuid = ? FOR UPDATE`,
@@ -273,203 +277,235 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
     }
 
     const [items] = await conn.execute(
-      'SELECT * FROM print_order_items WHERE order_id = ? ORDER BY id ASC LIMIT 1',
+      'SELECT * FROM print_order_items WHERE order_id = ? ORDER BY id ASC',
       [order.id]
     );
-    const item = items[0];
-    const pdfPath = item?.processed_pdf_path || item?.original_pdf_path;
-    const isProcessed = Boolean(item?.processed_pdf_path);
-    const resolvedPdfPath = pdfPath
-      ? await documentStorageService.ensureLocalDocument({
-        filePath: pdfPath,
-        docKey: isProcessed
-          ? `processed:${order.order_uuid}`
-          : item?.document_token
-            ? `upload:${item.document_token}`
-            : null,
-        fallbackDocKey: isProcessed && item?.document_token ? `upload:${item.document_token}` : null,
-        kind: isProcessed ? 'processed' : 'upload',
-      })
-      : null;
-    if (!resolvedPdfPath || !fs.existsSync(resolvedPdfPath)) {
-      const err = new Error('Reprint unavailable: PDF file has already been purged under retention policy');
-      err.statusCode = 410;
-      err.code = 'DOCUMENT_PURGED';
-      throw err;
-    }
+      if (items.length === 0) {
+        const err = new Error('Reprint unavailable: no order items found');
+        err.statusCode = 410;
+        err.code = 'DOCUMENT_PURGED';
+        throw err;
+      }
 
-    const [origJobs] = await conn.execute(
-      'SELECT id FROM print_jobs WHERE order_id = ? ORDER BY id ASC LIMIT 1',
-      [order.id]
-    );
+      for (const item of items) {
+        const pdfPath = item?.processed_pdf_path || item?.original_pdf_path;
+        const isExtractedProcessed =
+          Boolean(item?.processed_pdf_path) && item.processed_pdf_path !== item.original_pdf_path;
+        const resolvedPdfPath = pdfPath
+          ? await documentStorageService.ensureLocalDocument({
+            filePath: pdfPath,
+            docKey: isExtractedProcessed
+              ? item?.document_token
+                ? `processed:${item.document_token}`
+                : `processed:${order.order_uuid}`
+              : item?.document_token
+                ? `upload:${item.document_token}`
+                : `processed:${order.order_uuid}`,
+            fallbackDocKeys: [
+              item?.document_token ? `processed:${item.document_token}` : null,
+              `processed:${order.order_uuid}`,
+              item?.document_token ? `upload:${item.document_token}` : null,
+            ].filter(Boolean),
+            kind: isExtractedProcessed ? 'processed' : 'upload',
+          })
+          : null;
+        if (!resolvedPdfPath || !fs.existsSync(resolvedPdfPath)) {
+          const err = new Error('Reprint unavailable: PDF file has already been purged under retention policy');
+          err.statusCode = 410;
+          err.code = 'DOCUMENT_PURGED';
+          throw err;
+        }
+      }
 
-    const printer = await printerService.selectPrinterForJob({
-      colorMode: item.color_mode,
-      paperSize: item.paper_size,
-      sides: item.sides,
-    });
+      const [origJobs] = await conn.execute(
+        'SELECT id FROM print_jobs WHERE order_id = ? ORDER BY id ASC LIMIT 1',
+        [order.id]
+      );
 
-    const [reprintRes] = await conn.execute(
-      `INSERT INTO reprint_logs
+      const firstItem = items[0];
+      const printer = await printerService.selectPrinterForJob({
+        colorMode: firstItem.color_mode,
+        paperSize: firstItem.paper_size,
+        sides: firstItem.sides,
+      });
+
+      const [reprintRes] = await conn.execute(
+        `INSERT INTO reprint_logs
         (order_id, original_job_id, requested_by, approved_by, reason, payment_verified, status)
        VALUES (?, ?, ?, ?, ?, 1, 'authorized')`,
-      [order.id, origJobs[0]?.id || null, adminUserId, adminUserId, String(reason).trim().slice(0, 255)]
-    );
-    const reprintLogId = reprintRes.insertId;
+        [order.id, origJobs[0]?.id || null, adminUserId, adminUserId, String(reason).trim().slice(0, 255)]
+      );
+      const reprintLogId = reprintRes.insertId;
 
-    const enqueued = await queueService.enqueuePrintJobInTx(conn, {
-      order,
-      orderItem: item,
-      printer,
-      isReprint: true,
-      reprintLogId,
+      const enqueuedJobs = [];
+      for (let idx = 0; idx < items.length; idx += 1) {
+        const enqueued = await queueService.enqueuePrintJobInTx(conn, {
+          order,
+          orderItem: items[idx],
+          printer,
+          isReprint: true,
+          reprintLogId,
+          jobIndex: idx + 1,
+          totalJobsInOrder: items.length,
+        });
+        if (enqueued.job) {
+          enqueuedJobs.push(enqueued.job);
+          jobsToBroadcast.push(enqueued.job);
+        }
+      }
+
+      await conn.execute(`UPDATE print_orders SET order_status = 'queued' WHERE id = ?`, [order.id]);
+
+      await logAdminActivity({
+        userId: adminUserId,
+        action: 'ORDER_REPRINT',
+        entityType: 'print_order',
+        entityId: order.order_number || order.id,
+        ipAddress,
+        userAgent,
+        status: 'success',
+        details: {
+          reprintLogId,
+          newJobNumber: enqueuedJobs[0]?.job_number || null,
+          jobNumbers: enqueuedJobs.map((j) => j.job_number),
+          fileCount: items.length,
+          reason,
+        },
+        conn,
+      });
+
+      return {
+        reprintLogId,
+        job: enqueuedJobs[0] || null,
+        jobs: enqueuedJobs,
+        orderNumber: order.order_number,
+      };
     });
 
-    await conn.execute(`UPDATE print_orders SET order_status = 'queued' WHERE id = ?`, [order.id]);
+    for (const job of jobsToBroadcast) {
+      queueService.notifyAgentsJobAvailable(job);
+    }
 
-    await logAdminActivity({
-      userId: adminUserId,
-      action: 'ORDER_REPRINT',
-      entityType: 'print_order',
-      entityId: order.order_number || order.id,
-      ipAddress,
-      userAgent,
-      status: 'success',
-      details: { reprintLogId, newJobNumber: enqueued.job.job_number, reason },
-      conn,
-    });
-
-    jobToBroadcast = enqueued.job;
-    return { reprintLogId, job: enqueued.job, orderNumber: order.order_number };
-  });
-
-  if (jobToBroadcast) {
-    queueService.notifyAgentsJobAvailable(jobToBroadcast);
+    return result;
   }
 
-  return result;
-}
+  /**
+   * Manual recovery for uncertain / stalled spooler jobs.
+   * Actions: 'confirm_printed' | 'retry_print' | 'mark_failed'
+   */
+  async function recoverUncertainJob({ jobId, action, note, adminUserId, ipAddress, userAgent }) {
+    let jobToBroadcast = null;
 
-/**
- * Manual recovery for uncertain / stalled spooler jobs.
- * Actions: 'confirm_printed' | 'retry_print' | 'mark_failed'
- */
-async function recoverUncertainJob({ jobId, action, note, adminUserId, ipAddress, userAgent }) {
-  let jobToBroadcast = null;
+    const result = await db.withTransaction(async (conn) => {
+      const [jobs] = await conn.execute('SELECT * FROM print_jobs WHERE id = ? FOR UPDATE', [jobId]);
+      if (jobs.length === 0) {
+        const err = new Error('Print job not found');
+        err.statusCode = 404;
+        throw err;
+      }
+      const job = jobs[0];
 
-  const result = await db.withTransaction(async (conn) => {
-    const [jobs] = await conn.execute('SELECT * FROM print_jobs WHERE id = ? FOR UPDATE', [jobId]);
-    if (jobs.length === 0) {
-      const err = new Error('Print job not found');
-      err.statusCode = 404;
-      throw err;
-    }
-    const job = jobs[0];
+      if (!['uncertain', 'failed', 'printing', 'spooling'].includes(job.status)) {
+        const err = new Error(`Job status "${job.status}" cannot be manually recovered`);
+        err.statusCode = 409;
+        throw err;
+      }
 
-    if (!['uncertain', 'failed', 'printing', 'spooling'].includes(job.status)) {
-      const err = new Error(`Job status "${job.status}" cannot be manually recovered`);
-      err.statusCode = 409;
-      throw err;
-    }
-
-    if (action === 'confirm_printed') {
-      await conn.execute(
-        `UPDATE print_jobs
+      if (action === 'confirm_printed') {
+        await conn.execute(
+          `UPDATE print_jobs
          SET status = 'completed', requires_manual_recovery = 0, recovered_by = ?, recovery_note = ?, completed_at = NOW()
          WHERE id = ?`,
-        [adminUserId, note || 'Admin confirmed physical output', job.id]
-      );
-      await conn.execute(`UPDATE print_queue SET status = 'completed' WHERE id = ?`, [job.queue_id]);
-      await conn.execute(
-        `UPDATE print_orders SET order_status = 'completed', completed_at = NOW() WHERE id = ?`,
-        [job.order_id]
-      );
-      await logPrintEvent({
-        printJobId: job.id,
-        orderId: job.order_id,
-        printerId: job.printer_id,
-        eventType: 'MANUAL_RECOVERY_CONFIRMED',
-        level: 'info',
-        message: `Admin confirmed job ${job.job_number} printed physically`,
-        details: { note, adminUserId },
-        conn,
-      });
-    } else if (action === 'mark_failed') {
-      await conn.execute(
-        `UPDATE print_jobs
+          [adminUserId, note || 'Admin confirmed physical output', job.id]
+        );
+        await conn.execute(`UPDATE print_queue SET status = 'completed' WHERE id = ?`, [job.queue_id]);
+        await queueService.syncOrderStatusFromJobsInTx(conn, job.order_id);
+        await logPrintEvent({
+          printJobId: job.id,
+          orderId: job.order_id,
+          printerId: job.printer_id,
+          eventType: 'MANUAL_RECOVERY_CONFIRMED',
+          level: 'info',
+          message: `Admin confirmed job ${job.job_number} printed physically`,
+          details: { note, adminUserId },
+          conn,
+        });
+      } else if (action === 'mark_failed') {
+        await conn.execute(
+          `UPDATE print_jobs
          SET status = 'failed', requires_manual_recovery = 0, recovered_by = ?, recovery_note = ?
          WHERE id = ?`,
-        [adminUserId, note || 'Admin marked job failed', job.id]
-      );
-      await conn.execute(`UPDATE print_queue SET status = 'failed' WHERE id = ?`, [job.queue_id]);
-      await conn.execute(`UPDATE print_orders SET order_status = 'failed' WHERE id = ?`, [job.order_id]);
-      await logPrintEvent({
-        printJobId: job.id,
-        orderId: job.order_id,
-        printerId: job.printer_id,
-        eventType: 'MANUAL_RECOVERY_FAILED',
-        level: 'error',
-        message: `Admin marked job ${job.job_number} as failed: ${note || 'N/A'}`,
-        details: { note, adminUserId },
-        conn,
-      });
-    } else if (action === 'retry_print') {
-      // Re-queue same job safely only upon explicit admin instruction
-      await conn.execute(
-        `UPDATE print_jobs
+          [adminUserId, note || 'Admin marked job failed', job.id]
+        );
+        await conn.execute(`UPDATE print_queue SET status = 'failed' WHERE id = ?`, [job.queue_id]);
+        await queueService.syncOrderStatusFromJobsInTx(conn, job.order_id);
+        await logPrintEvent({
+          printJobId: job.id,
+          orderId: job.order_id,
+          printerId: job.printer_id,
+          eventType: 'MANUAL_RECOVERY_FAILED',
+          level: 'error',
+          message: `Admin marked job ${job.job_number} as failed: ${note || 'N/A'}`,
+          details: { note, adminUserId },
+          conn,
+        });
+      } else if (action === 'retry_print') {
+        // Re-queue same job safely only upon explicit admin instruction
+        await conn.execute(
+          `UPDATE print_jobs
          SET status = 'pending', agent_id = NULL, spooler_job_id = NULL,
              error_code = NULL, error_message = NULL,
              requires_manual_recovery = 0, recovered_by = ?, recovery_note = ?
          WHERE id = ?`,
-        [adminUserId, note || 'Admin authorized retry', job.id]
-      );
-      await conn.execute(
-        `UPDATE print_queue SET status = 'queued', attempts = attempts + 1 WHERE id = ?`,
-        [job.queue_id]
-      );
-      await conn.execute(`UPDATE print_orders SET order_status = 'queued' WHERE id = ?`, [job.order_id]);
-      const [refreshed] = await conn.execute('SELECT * FROM print_jobs WHERE id = ? LIMIT 1', [job.id]);
-      jobToBroadcast = refreshed[0];
-      await logPrintEvent({
-        printJobId: job.id,
-        orderId: job.order_id,
-        printerId: job.printer_id,
-        eventType: 'MANUAL_RECOVERY_RETRY',
-        level: 'warn',
-        message: `Admin re-queued job ${job.job_number} for printing`,
-        details: { note, adminUserId },
+          [adminUserId, note || 'Admin authorized retry', job.id]
+        );
+        await conn.execute(
+          `UPDATE print_queue SET status = 'queued', attempts = attempts + 1 WHERE id = ?`,
+          [job.queue_id]
+        );
+        await queueService.syncOrderStatusFromJobsInTx(conn, job.order_id);
+        const [refreshed] = await conn.execute('SELECT * FROM print_jobs WHERE id = ? LIMIT 1', [job.id]);
+        jobToBroadcast = refreshed[0];
+        await logPrintEvent({
+          printJobId: job.id,
+          orderId: job.order_id,
+          printerId: job.printer_id,
+          eventType: 'MANUAL_RECOVERY_RETRY',
+          level: 'warn',
+          message: `Admin re-queued job ${job.job_number} for printing`,
+          details: { note, adminUserId },
+          conn,
+        });
+      } else {
+        const err = new Error('Invalid recovery action');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      await logAdminActivity({
+        userId: adminUserId,
+        action: `JOB_RECOVERY_${action.toUpperCase()}`,
+        entityType: 'print_job',
+        entityId: job.job_number,
+        ipAddress,
+        userAgent,
+        details: { jobId: job.id, note },
         conn,
       });
-    } else {
-      const err = new Error('Invalid recovery action');
-      err.statusCode = 400;
-      throw err;
-    }
 
-    await logAdminActivity({
-      userId: adminUserId,
-      action: `JOB_RECOVERY_${action.toUpperCase()}`,
-      entityType: 'print_job',
-      entityId: job.job_number,
-      ipAddress,
-      userAgent,
-      details: { jobId: job.id, note },
-      conn,
+      return { jobId: job.id, action, orderId: job.order_id };
     });
 
-    return { jobId: job.id, action, orderId: job.order_id };
-  });
-
-  if (jobToBroadcast) {
-    queueService.notifyAgentsJobAvailable(jobToBroadcast);
+    if (jobToBroadcast) {
+      queueService.notifyAgentsJobAvailable(jobToBroadcast);
+    }
+    return result;
   }
-  return result;
-}
 
-module.exports = {
-  getCustomerOrderStatus,
-  scanBarcodeForAdmin,
-  authorizeReprint,
-  recoverUncertainJob,
-};
+  module.exports = {
+    getCustomerOrderStatus,
+    scanBarcodeForAdmin,
+    authorizeReprint,
+    recoverUncertainJob,
+  };
 

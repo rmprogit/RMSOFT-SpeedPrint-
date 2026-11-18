@@ -265,11 +265,303 @@ async function calculatePriceFromDb({
   });
 }
 
+/**
+ * Computes exact deterministic price breakdown across 1..N files (order items) sharing print config.
+ * For double-sided printing, each file prints as its own job so physical sheets are ceil(itemPages / 2)
+ * per file (preventing file N+1 page 1 from printing on the back of file N's last odd page).
+ */
+function computeMultiItemPriceBreakdown({
+  items,
+  pageRangeSpec = 'all',
+  colorMode,
+  paperSize,
+  sides,
+  copies,
+  pricingRule,
+  taxSettings,
+  customUnitPrice = null,
+  fixedAmount = null,
+}) {
+  if (!Array.isArray(items) || items.length === 0) {
+    const err = new Error('At least one document is required to calculate price');
+    err.statusCode = 400;
+    err.code = 'ORDER_ITEM_MISSING';
+    throw err;
+  }
+
+  // Single-item fast path: delegate directly to computePriceBreakdown for 100% identical behavior
+  if (items.length === 1) {
+    const item = items[0];
+    const single = computePriceBreakdown({
+      totalPdfPages: Number(item.total_pages ?? item.totalPages ?? 1),
+      pageRangeSpec,
+      colorMode,
+      paperSize,
+      sides,
+      copies,
+      pricingRule,
+      taxSettings,
+      customUnitPrice,
+      fixedAmount,
+    });
+    return {
+      ...single,
+      fileCount: 1,
+      itemBreakdowns: [
+        {
+          id: item.id ?? null,
+          documentToken: item.document_token ?? item.documentToken ?? null,
+          originalFilename: item.original_filename ?? item.originalFilename ?? 'document.pdf',
+          totalPages: Number(item.total_pages ?? item.totalPages ?? 1),
+          pageRangeSpec: single.pageRangeSpec,
+          selectedPages: single.selectedPages,
+          selectedPageCount: single.selectedPageCount,
+          printablePages: single.totalPrintablePages,
+          physicalSheets: single.totalPhysicalSheets,
+          billableUnits: single.billableUnits,
+          unitPrice: single.unitPrice,
+          lineSubtotalPaise: single.subtotalPaise,
+          lineSubtotal: single.subtotalAmount,
+        },
+      ],
+    };
+  }
+
+  const normalizedRangeInput = String(pageRangeSpec || 'all').trim().toLowerCase();
+  if (normalizedRangeInput && normalizedRangeInput !== 'all') {
+    const err = new Error(
+      'Custom page range is only supported when printing a single file. Select "All Pages" for multi-file orders.'
+    );
+    err.statusCode = 400;
+    err.code = 'CUSTOM_RANGE_MULTI_FILE_UNSUPPORTED';
+    throw err;
+  }
+
+  if (!pricingRule || !pricingRule.is_active) {
+    const err = new Error(`No active pricing rule configured for ${paperSize} / ${colorMode} / ${sides}`);
+    err.statusCode = 400;
+    err.code = 'PRICING_RULE_NOT_FOUND';
+    throw err;
+  }
+
+  const maxCopies = Number(taxSettings?.maxCopies || 200);
+  if (!Number.isInteger(copies) || copies < 1 || copies > maxCopies) {
+    const err = new Error(`Copies must be an integer between 1 and ${maxCopies}`);
+    err.statusCode = 400;
+    err.code = 'INVALID_COPIES';
+    throw err;
+  }
+
+  const pricingUnit = pricingRule.pricing_unit; // 'per_page' | 'per_sheet'
+  const hasCustomUnit =
+    customUnitPrice !== null && customUnitPrice !== undefined && customUnitPrice !== '';
+  const effectiveUnitPrice = hasCustomUnit ? customUnitPrice : pricingRule.unit_price;
+  const unitPricePaise = parseDecimalToPaise(effectiveUnitPrice);
+  const unitPriceStr = paiseToDecimalString(unitPricePaise);
+
+  let totalPdfPages = 0;
+  let selectedPageCount = 0;
+  let printablePagesPerCopy = 0;
+  let physicalSheetsPerCopy = 0;
+  let fullDuplexSheetsPerCopy = 0;
+  let trailingSingleSheetsPerCopy = 0;
+  let totalPrintablePages = 0;
+  let totalPhysicalSheets = 0;
+  let totalBillableUnits = 0;
+  let subtotalPaise = 0;
+
+  const itemBreakdowns = items.map((item) => {
+    const pages = Number(item.total_pages ?? item.totalPages ?? 1);
+    const rangeInfo = parsePageRange('all', pages);
+    const itemSheetsPerCopy = sides === 'double' ? Math.ceil(pages / 2) : pages;
+    const itemFullDuplex = sides === 'double' ? Math.floor(pages / 2) : 0;
+    const itemTrailingSingle = sides === 'double' ? pages % 2 : pages;
+    const itemPrintable = pages * copies;
+    const itemSheets = itemSheetsPerCopy * copies;
+    const itemUnits = pricingUnit === 'per_sheet' ? itemSheets : itemPrintable;
+    const itemSubtotalPaise = multiplyPaise(unitPricePaise, itemUnits);
+
+    totalPdfPages += pages;
+    selectedPageCount += pages;
+    printablePagesPerCopy += pages;
+    physicalSheetsPerCopy += itemSheetsPerCopy;
+    fullDuplexSheetsPerCopy += itemFullDuplex;
+    trailingSingleSheetsPerCopy += itemTrailingSingle;
+    totalPrintablePages += itemPrintable;
+    totalPhysicalSheets += itemSheets;
+    totalBillableUnits += itemUnits;
+    subtotalPaise += itemSubtotalPaise;
+
+    return {
+      id: item.id ?? null,
+      documentToken: item.document_token ?? item.documentToken ?? null,
+      originalFilename: item.original_filename ?? item.originalFilename ?? 'document.pdf',
+      totalPages: pages,
+      pageRangeSpec: rangeInfo.normalizedSpec,
+      selectedPages: rangeInfo.pages,
+      selectedPageCount: pages,
+      printablePages: itemPrintable,
+      physicalSheets: itemSheets,
+      billableUnits: itemUnits,
+      unitPrice: unitPriceStr,
+      lineSubtotalPaise: itemSubtotalPaise,
+      lineSubtotal: paiseToDecimalString(itemSubtotalPaise),
+    };
+  });
+
+  const gstEnabled = Boolean(taxSettings?.gstEnabled);
+  const gstRatePercent = gstEnabled ? String(taxSettings?.gstRatePercent ?? '0.00') : '0.00';
+
+  if (fixedAmount !== null && fixedAmount !== undefined && fixedAmount !== '' && Number(fixedAmount) > 0) {
+    const totalPaise = parseDecimalToPaise(fixedAmount);
+    const gstBps = gstEnabled ? Math.round(Number(gstRatePercent) * 100) : 0;
+    const taxablePaise = gstBps > 0 ? Math.round((totalPaise * 10000) / (10000 + gstBps)) : totalPaise;
+    const gstPaise = totalPaise - taxablePaise;
+
+    return {
+      fileCount: items.length,
+      itemBreakdowns,
+      totalPdfPages,
+      pageRangeSpec: 'all',
+      selectedPages: [],
+      selectedPageCount,
+      colorMode,
+      paperSize,
+      sides,
+      copies,
+      printablePagesPerCopy,
+      physicalSheetsPerCopy,
+      fullDuplexSheetsPerCopy,
+      trailingSingleSheetsPerCopy,
+      totalPrintablePages,
+      totalPhysicalSheets,
+      pricingUnit,
+      billableUnits: totalBillableUnits,
+      unitPricePaise,
+      subtotalPaise: taxablePaise,
+      effectiveDiscountPercent: '0.00',
+      discountPaise: 0,
+      minOrderAmountPaise: 0,
+      minOrderAdjustmentPaise: 0,
+      taxablePaise,
+      gstEnabled,
+      gstRatePercent: Number(gstRatePercent).toFixed(2),
+      gstPaise,
+      totalPaise,
+      isFixedPrice: true,
+      pricingOverride: 'fixed_barcode_amount',
+      unitPrice: unitPriceStr,
+      subtotalAmount: paiseToDecimalString(taxablePaise),
+      discountAmount: '0.00',
+      minOrderAdjustment: '0.00',
+      taxableAmount: paiseToDecimalString(taxablePaise),
+      gstAmount: paiseToDecimalString(gstPaise),
+      totalAmount: paiseToDecimalString(totalPaise),
+      currency: 'INR',
+    };
+  }
+
+  const ruleDiscountNum = Number(pricingRule.discount_percent || 0);
+  const globalDiscountNum = Number(taxSettings?.globalDiscountPercent || 0);
+  const effectiveDiscountPercent = Math.min(100, Math.max(0, ruleDiscountNum + globalDiscountNum)).toFixed(2);
+  const discountPaise = applyPercentagePaise(subtotalPaise, effectiveDiscountPercent);
+  const afterDiscountPaise = subtotalPaise - discountPaise;
+
+  const ruleMinPaise = parseDecimalToPaise(pricingRule.min_order_amount || '0.00');
+  const globalMinPaise = parseDecimalToPaise(taxSettings?.globalMinOrderAmount || '0.00');
+  const effectiveMinOrderPaise = Math.max(ruleMinPaise, globalMinPaise);
+  const minOrderAdjustmentPaise =
+    afterDiscountPaise < effectiveMinOrderPaise ? effectiveMinOrderPaise - afterDiscountPaise : 0;
+
+  const taxablePaise = afterDiscountPaise + minOrderAdjustmentPaise;
+  const gstPaise = gstEnabled ? applyPercentagePaise(taxablePaise, gstRatePercent) : 0;
+  const totalPaise = taxablePaise + gstPaise;
+
+  return {
+    fileCount: items.length,
+    itemBreakdowns,
+    totalPdfPages,
+    pageRangeSpec: 'all',
+    selectedPages: [],
+    selectedPageCount,
+    colorMode,
+    paperSize,
+    sides,
+    copies,
+    printablePagesPerCopy,
+    physicalSheetsPerCopy,
+    fullDuplexSheetsPerCopy,
+    trailingSingleSheetsPerCopy,
+    totalPrintablePages,
+    totalPhysicalSheets,
+    pricingUnit,
+    billableUnits: totalBillableUnits,
+    unitPricePaise,
+    subtotalPaise,
+    effectiveDiscountPercent,
+    discountPaise,
+    minOrderAmountPaise: effectiveMinOrderPaise,
+    minOrderAdjustmentPaise,
+    taxablePaise,
+    gstEnabled,
+    gstRatePercent: Number(gstRatePercent).toFixed(2),
+    gstPaise,
+    totalPaise,
+    isFixedPrice: false,
+    pricingOverride: hasCustomUnit ? 'custom_unit_price' : null,
+    unitPrice: unitPriceStr,
+    subtotalAmount: paiseToDecimalString(subtotalPaise),
+    discountAmount: paiseToDecimalString(discountPaise),
+    minOrderAdjustment: paiseToDecimalString(minOrderAdjustmentPaise),
+    taxableAmount: paiseToDecimalString(taxablePaise),
+    gstAmount: paiseToDecimalString(gstPaise),
+    totalAmount: paiseToDecimalString(totalPaise),
+    currency: 'INR',
+  };
+}
+
+async function calculateOrderPriceFromDb({
+  items,
+  pageRangeSpec,
+  colorMode,
+  paperSize,
+  sides,
+  copies,
+  customUnitPrice = null,
+  fixedAmount = null,
+}) {
+  const [rules, taxSettings] = await Promise.all([
+    db.query(
+      `SELECT id, color_mode, sides, paper_size, pricing_unit, unit_price, min_order_amount, discount_percent, is_active
+       FROM print_pricing
+       WHERE color_mode = ? AND sides = ? AND paper_size = ? AND is_active = 1
+       LIMIT 1`,
+      [colorMode, sides, paperSize]
+    ),
+    getTaxAndOrderSettings(),
+  ]);
+
+  return computeMultiItemPriceBreakdown({
+    items,
+    pageRangeSpec,
+    colorMode,
+    paperSize,
+    sides,
+    copies,
+    pricingRule: rules[0],
+    taxSettings,
+    customUnitPrice,
+    fixedAmount,
+  });
+}
+
 module.exports = {
   invalidatePricingCache,
   onPricingInvalidated,
   getActivePricingMatrix,
   getTaxAndOrderSettings,
   computePriceBreakdown,
+  computeMultiItemPriceBreakdown,
   calculatePriceFromDb,
+  calculateOrderPriceFromDb,
 };

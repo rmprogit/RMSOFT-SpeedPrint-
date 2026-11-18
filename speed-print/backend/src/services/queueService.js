@@ -14,6 +14,8 @@ async function enqueuePrintJobInTx(conn, {
   isReprint = false,
   reprintLogId = null,
   extraPrintOptions = null,
+  jobIndex = 1,
+  totalJobsInOrder = 1,
 }) {
   const idempotencyKey = isReprint
     ? `reprint:${reprintLogId}:${orderItem.id}`
@@ -47,7 +49,12 @@ async function enqueuePrintJobInTx(conn, {
   );
   const queueId = queueRes.insertId;
 
-  const jobNumber = `${order.order_number}-${isReprint ? `R${reprintLogId}` : 'J1'}`;
+  const suffix = isReprint
+    ? totalJobsInOrder > 1 || jobIndex > 1
+      ? `R${reprintLogId}-${jobIndex}`
+      : `R${reprintLogId}`
+    : `J${jobIndex}`;
+  const jobNumber = `${order.order_number}-${suffix}`;
   const filePath = orderItem.processed_pdf_path || orderItem.original_pdf_path;
   const fileChecksum = orderItem.processed_checksum || orderItem.original_checksum;
 
@@ -61,12 +68,17 @@ async function enqueuePrintJobInTx(conn, {
       typeof extraPrintOptions?.collate === 'boolean'
         ? extraPrintOptions.collate
         : typeof printerProfile.collate === 'boolean'
-        ? printerProfile.collate
-        : true,
+          ? printerProfile.collate
+          : true,
   };
 
   const instructions = {
     orderNumber: order.order_number,
+    orderItemId: orderItem.id,
+    documentToken: orderItem.document_token || null,
+    originalFilename: orderItem.original_filename || null,
+    itemIndex: jobIndex,
+    totalItemsInOrder: totalJobsInOrder,
     printerId: printer.id,
     printerCode: printer.printer_code,
     windowsPrinterName: printer.windows_printer_name,
@@ -108,7 +120,10 @@ async function enqueuePrintJobInTx(conn, {
       [printer.id, order.id]
     );
   } else if (reprintLogId) {
-    await conn.execute('UPDATE reprint_logs SET new_job_id = ? WHERE id = ?', [jobId, reprintLogId]);
+    await conn.execute(
+      'UPDATE reprint_logs SET new_job_id = COALESCE(new_job_id, ?) WHERE id = ?',
+      [jobId, reprintLogId]
+    );
   }
 
   await logPrintEvent({
@@ -117,13 +132,72 @@ async function enqueuePrintJobInTx(conn, {
     printerId: printer.id,
     eventType: isReprint ? 'REPRINT_JOB_QUEUED' : 'JOB_QUEUED',
     level: 'info',
-    message: `Queued ${jobNumber} on ${printer.display_name} (${printer.windows_printer_name})`,
+    message: `Queued ${jobNumber} (${orderItem.original_filename || 'document'}) on ${printer.display_name} (${printer.windows_printer_name})`,
     details: instructions,
     conn,
   });
 
   const [createdJob] = await conn.execute('SELECT * FROM print_jobs WHERE id = ? LIMIT 1', [jobId]);
   return { created: true, queueId, job: createdJob[0] };
+}
+
+/**
+ * Computes aggregate print_orders.order_status from the latest job per order item.
+ * Prevents marking a multi-file order 'completed' when only 1 of N files has finished printing.
+ */
+async function syncOrderStatusFromJobsInTx(conn, orderId) {
+  const [rows] = await conn.execute(
+    `SELECT q.order_item_id, j.id, j.status
+     FROM print_jobs j
+     JOIN print_queue q ON q.id = j.queue_id
+     WHERE j.order_id = ? AND j.status != 'cancelled'
+     ORDER BY j.id DESC`,
+    [orderId]
+  );
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  // Keep only the latest job status per order_item_id
+  const latestByItem = new Map();
+  for (const row of rows) {
+    const key = row.order_item_id || row.id;
+    if (!latestByItem.has(key)) {
+      latestByItem.set(key, String(row.status));
+    }
+  }
+
+  const statuses = Array.from(latestByItem.values());
+  const allCompleted = statuses.every((s) => s === 'completed');
+  const anyActive = statuses.some((s) => ['claimed', 'downloading', 'spooling', 'printing'].includes(s));
+  const anyPending = statuses.some((s) => s === 'pending');
+  const anyCompleted = statuses.some((s) => s === 'completed');
+  const anyUncertain = statuses.some((s) => s === 'uncertain');
+  const anyFailed = statuses.some((s) => s === 'failed');
+
+  let orderStatus = 'queued';
+  if (allCompleted) {
+    orderStatus = 'completed';
+  } else if (anyActive || (anyPending && anyCompleted)) {
+    orderStatus = 'printing';
+  } else if (anyPending) {
+    orderStatus = 'queued';
+  } else if (anyUncertain) {
+    orderStatus = 'uncertain';
+  } else if (anyFailed) {
+    orderStatus = 'failed';
+  }
+
+  await conn.execute(
+    `UPDATE print_orders
+     SET order_status = ?,
+         completed_at = IF(? = 'completed', COALESCE(completed_at, NOW()), completed_at)
+     WHERE id = ?`,
+    [orderStatus, orderStatus, orderId]
+  );
+
+  return orderStatus;
 }
 
 function notifyAgentsJobAvailable(job) {
@@ -133,5 +207,6 @@ function notifyAgentsJobAvailable(job) {
 module.exports = {
   queueEvents,
   enqueuePrintJobInTx,
+  syncOrderStatusFromJobsInTx,
   notifyAgentsJobAvailable,
 };

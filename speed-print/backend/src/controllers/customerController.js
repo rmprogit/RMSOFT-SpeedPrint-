@@ -71,6 +71,9 @@ async function getKioskSession(req, res, next) {
         else if (row.value_type === 'number') settings[row.setting_key] = Number(row.setting_value);
         else settings[row.setting_key] = row.setting_value;
       }
+      if (!settings.max_files_per_order) {
+        settings.max_files_per_order = env.storage.maxFilesPerOrder;
+      }
 
       const creds = razorpayConfig.getEffectiveCredentials();
 
@@ -188,7 +191,18 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
 
     // 4. Move to private uploads storage using generated UUID filename
     const documentToken = generateUuid();
-    const orderUuid = generateUuid();
+    const requestedOrderUuid = req.body?.orderUuid ? String(req.body.orderUuid).trim() : null;
+    if (
+      requestedOrderUuid &&
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedOrderUuid)
+    ) {
+      const err = new Error('Invalid orderUuid format');
+      err.statusCode = 400;
+      err.code = 'INVALID_ORDER_UUID';
+      throw err;
+    }
+
+    const maxFilesPerOrder = env.storage.maxFilesPerOrder || 10;
     const safeFilename = path.basename(req.file.originalname || 'document.pdf').slice(0, 255);
     storedPdfPath = path.join(env.storage.uploadsDir, `${documentToken}.pdf`);
     await documentStorageService.moveFileSafe(tempPath, storedPdfPath);
@@ -203,69 +217,235 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
     const defaultCopies = sourceBarcode ? Number(sourceBarcode.copies || 1) : 1;
     const assignedPrinterId = sourceBarcode?.assigned_printer_id || null;
 
-    // Run MySQL order insert AND stored_documents upload in parallel (passing pre-read PDF buffer to avoid second disk read)
+    let orderUuid = requestedOrderUuid || generateUuid();
+    let effectiveColorMode = defaultColorMode;
+    let effectivePaperSize = defaultPaperSize;
+    let effectiveSides = defaultSides;
+    let effectiveCopies = defaultCopies;
+    let orderItemsSnapshot = [];
+
+    // Run MySQL order/item insert AND stored_documents upload in parallel (passing pre-read PDF buffer to avoid second disk read)
     const txPromise = db.withTransaction(async (conn) => {
-      await conn.execute(
-        `INSERT INTO customers (kiosk_session_id) VALUES (?)
-         ON DUPLICATE KEY UPDATE updated_at = CURRENT_TIMESTAMP`,
-        [kioskSessionId]
-      );
-      const [custRows] = await conn.execute(
-        'SELECT id FROM customers WHERE kiosk_session_id = ? LIMIT 1',
-        [kioskSessionId]
-      );
-      const customerId = custRows[0].id;
+      if (requestedOrderUuid) {
+        const [existingOrderRows] = await conn.execute(
+          `SELECT * FROM print_orders
+           WHERE order_uuid = ? AND session_token_hash = ?
+           FOR UPDATE`,
+          [requestedOrderUuid, sessionTokenHash]
+        );
+        if (existingOrderRows.length === 0) {
+          const err = new Error('Draft order not found or session expired. Please upload again.');
+          err.statusCode = 404;
+          err.code = 'ORDER_NOT_FOUND';
+          throw err;
+        }
+        const existingOrder = existingOrderRows[0];
+        if (
+          existingOrder.payment_status !== 'pending' ||
+          !['draft', 'awaiting_payment'].includes(existingOrder.order_status)
+        ) {
+          const err = new Error('Cannot add files to an order that is already paid or closed');
+          err.statusCode = 409;
+          err.code = 'ORDER_LOCKED';
+          throw err;
+        }
+        if (sourceBarcode && existingOrder.source_barcode_id && Number(existingOrder.source_barcode_id) !== Number(sourceBarcode.id)) {
+          const err = new Error('Order does not match the active print barcode');
+          err.statusCode = 400;
+          err.code = 'BARCODE_MISMATCH';
+          throw err;
+        }
 
-      const [orderRes] = await conn.execute(
-        `INSERT INTO print_orders
-          (order_uuid, customer_id, session_token_hash, assigned_printer_id, source_barcode_id,
-           color_mode, paper_size, sides, copies,
-           page_range_spec, total_pdf_pages, selected_page_count, printable_pages, physical_sheets,
-           payment_status, order_status, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, 'pending', 'draft', DATE_ADD(NOW(), INTERVAL 30 MINUTE))`,
-        [
-          orderUuid,
-          customerId,
-          sessionTokenHash,
-          assignedPrinterId,
-          sourceBarcode ? sourceBarcode.id : null,
-          defaultColorMode,
-          defaultPaperSize,
-          defaultSides,
-          defaultCopies,
-          pdfMeta.pageCount,
-          pdfMeta.pageCount,
-          pdfMeta.pageCount * defaultCopies,
-          (defaultSides === 'double' ? Math.ceil(pdfMeta.pageCount / 2) : pdfMeta.pageCount) * defaultCopies,
-        ]
-      );
+        const [existingItems] = await conn.execute(
+          `SELECT id, document_token, original_filename, file_size_bytes, total_pages, pdf_metadata_json
+           FROM print_order_items
+           WHERE order_id = ?
+           ORDER BY id ASC`,
+          [existingOrder.id]
+        );
+        if (existingItems.length >= maxFilesPerOrder) {
+          const err = new Error(`Maximum ${maxFilesPerOrder} files allowed per order`);
+          err.statusCode = 400;
+          err.code = 'MAX_FILES_EXCEEDED';
+          throw err;
+        }
 
-      await conn.execute(
-        `INSERT INTO print_order_items
-          (order_id, document_token, original_filename, original_pdf_path, file_size_bytes, original_checksum,
-           total_pages, page_range_spec, selected_pages_json, selected_page_count,
-           color_mode, paper_size, sides, copies, printable_pages, physical_sheets, malware_scan_status, pdf_metadata_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          orderRes.insertId,
-          documentToken,
-          safeFilename,
-          storedPdfPath,
-          pdfMeta.fileSizeBytes,
-          pdfMeta.checksum,
-          pdfMeta.pageCount,
-          JSON.stringify(allPages),
-          pdfMeta.pageCount,
-          defaultColorMode,
-          defaultPaperSize,
-          defaultSides,
-          defaultCopies,
-          pdfMeta.pageCount * defaultCopies,
-          (defaultSides === 'double' ? Math.ceil(pdfMeta.pageCount / 2) : pdfMeta.pageCount) * defaultCopies,
-          scanResult.status,
-          JSON.stringify(pdfMeta),
-        ]
-      );
+        const existingTotalPages = existingItems.reduce((sum, it) => sum + Number(it.total_pages || 0), 0);
+        if (existingTotalPages + pdfMeta.pageCount > env.storage.maxPdfPages) {
+          const err = new Error(
+            `Combined page count exceeds maximum allowed limit (${env.storage.maxPdfPages} pages per order)`
+          );
+          err.statusCode = 422;
+          err.code = 'PDF_TOO_MANY_PAGES';
+          throw err;
+        }
+
+        effectiveColorMode = existingOrder.color_mode || defaultColorMode;
+        effectivePaperSize = existingOrder.paper_size || defaultPaperSize;
+        effectiveSides = existingOrder.sides || defaultSides;
+        effectiveCopies = Number(existingOrder.copies || defaultCopies || 1);
+
+        const itemPrintablePages = pdfMeta.pageCount * effectiveCopies;
+        const itemPhysicalSheets =
+          (effectiveSides === 'double' ? Math.ceil(pdfMeta.pageCount / 2) : pdfMeta.pageCount) * effectiveCopies;
+
+        const [itemRes] = await conn.execute(
+          `INSERT INTO print_order_items
+            (order_id, document_token, original_filename, original_pdf_path, file_size_bytes, original_checksum,
+             total_pages, page_range_spec, selected_pages_json, selected_page_count,
+             color_mode, paper_size, sides, copies, printable_pages, physical_sheets, malware_scan_status, pdf_metadata_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            existingOrder.id,
+            documentToken,
+            safeFilename,
+            storedPdfPath,
+            pdfMeta.fileSizeBytes,
+            pdfMeta.checksum,
+            pdfMeta.pageCount,
+            JSON.stringify(allPages),
+            pdfMeta.pageCount,
+            effectiveColorMode,
+            effectivePaperSize,
+            effectiveSides,
+            effectiveCopies,
+            itemPrintablePages,
+            itemPhysicalSheets,
+            scanResult.status,
+            JSON.stringify(pdfMeta),
+          ]
+        );
+
+        const combinedItems = [
+          ...existingItems.map((it) => {
+            let metaObj = {};
+            try {
+              metaObj = typeof it.pdf_metadata_json === 'string' ? JSON.parse(it.pdf_metadata_json) : it.pdf_metadata_json || {};
+            } catch {
+              metaObj = {};
+            }
+            return {
+              id: it.id,
+              documentToken: it.document_token,
+              originalFilename: it.original_filename,
+              fileSizeBytes: Number(it.file_size_bytes || 0),
+              totalPages: Number(it.total_pages || 1),
+              detectedPaperSize: metaObj.detectedPaperSize || 'A4',
+              previewUrl: `/api/customer/documents/${it.document_token}/preview`,
+            };
+          }),
+          {
+            id: itemRes.insertId,
+            documentToken,
+            originalFilename: safeFilename,
+            fileSizeBytes: pdfMeta.fileSizeBytes,
+            totalPages: pdfMeta.pageCount,
+            detectedPaperSize: pdfMeta.detectedPaperSize,
+            previewUrl: `/api/customer/documents/${documentToken}/preview`,
+          },
+        ];
+
+        const newTotalPdfPages = combinedItems.reduce((sum, it) => sum + it.totalPages, 0);
+        const newPhysicalSheetsPerCopy = combinedItems.reduce(
+          (sum, it) => sum + (effectiveSides === 'double' ? Math.ceil(it.totalPages / 2) : it.totalPages),
+          0
+        );
+
+        await conn.execute(
+          `UPDATE print_orders
+           SET page_range_spec = 'all',
+               total_pdf_pages = ?,
+               selected_page_count = ?,
+               printable_pages = ?,
+               physical_sheets = ?,
+               expires_at = DATE_ADD(NOW(), INTERVAL 30 MINUTE)
+           WHERE id = ?`,
+          [
+            newTotalPdfPages,
+            newTotalPdfPages,
+            newTotalPdfPages * effectiveCopies,
+            newPhysicalSheetsPerCopy * effectiveCopies,
+            existingOrder.id,
+          ]
+        );
+
+        orderUuid = existingOrder.order_uuid;
+        orderItemsSnapshot = combinedItems;
+      } else {
+        await conn.execute(
+          `INSERT INTO customers (kiosk_session_id) VALUES (?)
+           ON DUPLICATE KEY UPDATE updated_at = CURRENT_TIMESTAMP`,
+          [kioskSessionId]
+        );
+        const [custRows] = await conn.execute(
+          'SELECT id FROM customers WHERE kiosk_session_id = ? LIMIT 1',
+          [kioskSessionId]
+        );
+        const customerId = custRows[0].id;
+
+        const [orderRes] = await conn.execute(
+          `INSERT INTO print_orders
+            (order_uuid, customer_id, session_token_hash, assigned_printer_id, source_barcode_id,
+             color_mode, paper_size, sides, copies,
+             page_range_spec, total_pdf_pages, selected_page_count, printable_pages, physical_sheets,
+             payment_status, order_status, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, 'pending', 'draft', DATE_ADD(NOW(), INTERVAL 30 MINUTE))`,
+          [
+            orderUuid,
+            customerId,
+            sessionTokenHash,
+            assignedPrinterId,
+            sourceBarcode ? sourceBarcode.id : null,
+            defaultColorMode,
+            defaultPaperSize,
+            defaultSides,
+            defaultCopies,
+            pdfMeta.pageCount,
+            pdfMeta.pageCount,
+            pdfMeta.pageCount * defaultCopies,
+            (defaultSides === 'double' ? Math.ceil(pdfMeta.pageCount / 2) : pdfMeta.pageCount) * defaultCopies,
+          ]
+        );
+
+        const [itemRes] = await conn.execute(
+          `INSERT INTO print_order_items
+            (order_id, document_token, original_filename, original_pdf_path, file_size_bytes, original_checksum,
+             total_pages, page_range_spec, selected_pages_json, selected_page_count,
+             color_mode, paper_size, sides, copies, printable_pages, physical_sheets, malware_scan_status, pdf_metadata_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            orderRes.insertId,
+            documentToken,
+            safeFilename,
+            storedPdfPath,
+            pdfMeta.fileSizeBytes,
+            pdfMeta.checksum,
+            pdfMeta.pageCount,
+            JSON.stringify(allPages),
+            pdfMeta.pageCount,
+            defaultColorMode,
+            defaultPaperSize,
+            defaultSides,
+            defaultCopies,
+            pdfMeta.pageCount * defaultCopies,
+            (defaultSides === 'double' ? Math.ceil(pdfMeta.pageCount / 2) : pdfMeta.pageCount) * defaultCopies,
+            scanResult.status,
+            JSON.stringify(pdfMeta),
+          ]
+        );
+
+        orderItemsSnapshot = [
+          {
+            id: itemRes.insertId,
+            documentToken,
+            originalFilename: safeFilename,
+            fileSizeBytes: pdfMeta.fileSizeBytes,
+            totalPages: pdfMeta.pageCount,
+            detectedPaperSize: pdfMeta.detectedPaperSize,
+            previewUrl: `/api/customer/documents/${documentToken}/preview`,
+          },
+        ];
+      }
     });
 
     const blobPromise = documentStorageService.saveStoredDocument({
@@ -279,46 +459,53 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
     await Promise.all([txPromise, blobPromise]);
     persisted = true;
 
-    // Calculate initial pricing & printer compatibility directly to avoid extra client round-trip
+    const orderTotalPages = orderItemsSnapshot.reduce((sum, it) => sum + Number(it.totalPages || 0), 0);
+
+    // Calculate initial pricing & printer compatibility directly across all order items
     const [breakdown, selectedPrinterResult] = await Promise.all([
-      pricingService.calculatePriceFromDb({
-        totalPdfPages: pdfMeta.pageCount,
-        pageRangeSpec: 'all',
-        colorMode: defaultColorMode,
-        paperSize: defaultPaperSize,
-        sides: defaultSides,
-        copies: defaultCopies,
-        customUnitPrice: sourceBarcode ? sourceBarcode.custom_unit_price : null,
-        fixedAmount: sourceBarcode ? sourceBarcode.fixed_amount : null,
-      }).catch(() => null),
-      printerService
+        pricingService.calculateOrderPriceFromDb({
+          items: orderItemsSnapshot.map((it) => ({
+            id: it.id,
+            document_token: it.documentToken,
+            original_filename: it.originalFilename,
+            total_pages: it.totalPages,
+          })),
+          pageRangeSpec: 'all',
+          colorMode: effectiveColorMode,
+          paperSize: effectivePaperSize,
+          sides: effectiveSides,
+          copies: effectiveCopies,
+          customUnitPrice: sourceBarcode ? sourceBarcode.custom_unit_price : null,
+          fixedAmount: sourceBarcode ? sourceBarcode.fixed_amount : null,
+        }).catch(() => null),
+        printerService
         .selectPrinterForJob({
-          colorMode: defaultColorMode,
-          paperSize: defaultPaperSize,
-          sides: defaultSides,
+          colorMode: effectiveColorMode,
+          paperSize: effectivePaperSize,
+          sides: effectiveSides,
         })
-        .then((selected) => ({
-          available: true,
-          printer: {
-            id: selected.id,
-            displayName: selected.display_name,
-            status: selected.status,
-          },
-          message: null,
-        }))
-        .catch((printerErr) => ({
-          available: false,
-          code: printerErr.code || 'PRINTER_UNAVAILABLE',
-          printer: null,
-          message: printerErr.message,
-        })),
+          .then((selected) => ({
+            available: true,
+            printer: {
+              id: selected.id,
+              displayName: selected.display_name,
+              status: selected.status,
+            },
+            message: null,
+          }))
+          .catch((printerErr) => ({
+            available: false,
+            code: printerErr.code || 'PRINTER_UNAVAILABLE',
+            printer: null,
+            message: printerErr.message,
+          })),
     ]);
 
     const initialCalculation = breakdown
       ? {
-          breakdown,
-          printerCompatibility: selectedPrinterResult,
-        }
+        breakdown,
+        printerCompatibility: selectedPrinterResult,
+      }
       : null;
 
     return res.status(201).json({
@@ -328,9 +515,14 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
       barcodeCode: sourceBarcode ? sourceBarcode.barcode_code : null,
       originalFilename: safeFilename,
       fileSizeBytes: pdfMeta.fileSizeBytes,
-      totalPages: pdfMeta.pageCount,
+      itemPages: pdfMeta.pageCount,
+      totalPages: orderTotalPages,
+      orderTotalPages,
+      fileCount: orderItemsSnapshot.length,
+      maxFilesPerOrder,
+      items: orderItemsSnapshot,
       detectedPaperSize: pdfMeta.detectedPaperSize,
-      recommendedPaperSize: defaultPaperSize,
+      recommendedPaperSize: effectivePaperSize,
       checksum: pdfMeta.checksum,
       malwareScanStatus: scanResult.status,
       previewUrl: `/api/customer/documents/${documentToken}/preview`,
@@ -343,6 +535,148 @@ async function handlePdfUploadWithOptionalBarcode(req, res, next, barcodeCodeOve
     if (!persisted && storedPdfPath && fs.existsSync(storedPdfPath)) {
       await fsp.unlink(storedPdfPath).catch(() => { });
     }
+    return next(err);
+  }
+}
+
+async function removeOrderItem(req, res, next) {
+  try {
+    const { orderUuid, documentToken } = req.params;
+    const kioskSessionId = req.headers['x-kiosk-session'] || req.cookies?.[KIOSK_COOKIE];
+    if (!kioskSessionId) {
+      return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Kiosk session required' });
+    }
+    const sessionTokenHash = sha256Hex(kioskSessionId);
+    let pathsToCleanup = [];
+    let removedToken = null;
+
+    const result = await db.withTransaction(async (conn) => {
+      const [orderRows] = await conn.execute(
+        `SELECT * FROM print_orders
+         WHERE order_uuid = ? AND session_token_hash = ?
+         FOR UPDATE`,
+        [orderUuid, sessionTokenHash]
+      );
+      if (orderRows.length === 0) {
+        const err = new Error('Order not found or session expired');
+        err.statusCode = 404;
+        err.code = 'ORDER_NOT_FOUND';
+        throw err;
+      }
+      const order = orderRows[0];
+      if (order.payment_status !== 'pending' || !['draft', 'awaiting_payment'].includes(order.order_status)) {
+        const err = new Error('Cannot remove files from an order that is already paid or closed');
+        err.statusCode = 409;
+        err.code = 'ORDER_LOCKED';
+        throw err;
+      }
+
+      const [targetRows] = await conn.execute(
+        `SELECT * FROM print_order_items WHERE order_id = ? AND document_token = ? LIMIT 1`,
+        [order.id, documentToken]
+      );
+      if (targetRows.length === 0) {
+        const err = new Error('Document item not found in this order');
+        err.statusCode = 404;
+        err.code = 'DOCUMENT_NOT_FOUND';
+        throw err;
+      }
+      const target = targetRows[0];
+      removedToken = target.document_token;
+      pathsToCleanup = [target.original_pdf_path, target.processed_pdf_path].filter(Boolean);
+
+      await conn.execute(`DELETE FROM print_order_items WHERE id = ?`, [target.id]);
+
+      const [remainingRows] = await conn.execute(
+        `SELECT id, document_token, original_filename, file_size_bytes, total_pages, pdf_metadata_json
+         FROM print_order_items
+         WHERE order_id = ?
+         ORDER BY id ASC`,
+        [order.id]
+      );
+
+      if (remainingRows.length === 0) {
+        await conn.execute(
+          `UPDATE print_orders
+           SET order_status = 'cancelled',
+               total_pdf_pages = 0,
+               selected_page_count = 0,
+               printable_pages = 0,
+               physical_sheets = 0,
+               document_purged_at = NOW()
+           WHERE id = ?`,
+          [order.id]
+        );
+        return {
+          removed: true,
+          orderUuid: order.order_uuid,
+          fileCount: 0,
+          maxFilesPerOrder: env.storage.maxFilesPerOrder || 10,
+          totalPages: 0,
+          items: [],
+        };
+      }
+
+      const remainingItems = remainingRows.map((it) => {
+        let metaObj = {};
+        try {
+          metaObj = typeof it.pdf_metadata_json === 'string' ? JSON.parse(it.pdf_metadata_json) : it.pdf_metadata_json || {};
+        } catch {
+          metaObj = {};
+        }
+        return {
+          id: it.id,
+          documentToken: it.document_token,
+          originalFilename: it.original_filename,
+          fileSizeBytes: Number(it.file_size_bytes || 0),
+          totalPages: Number(it.total_pages || 1),
+          detectedPaperSize: metaObj.detectedPaperSize || 'A4',
+          previewUrl: `/api/customer/documents/${it.document_token}/preview`,
+        };
+      });
+
+      const copies = Number(order.copies || 1);
+      const sides = order.sides || 'single';
+      const totalPages = remainingItems.reduce((sum, it) => sum + it.totalPages, 0);
+      const sheetsPerCopy = remainingItems.reduce(
+        (sum, it) => sum + (sides === 'double' ? Math.ceil(it.totalPages / 2) : it.totalPages),
+        0
+      );
+
+      await conn.execute(
+        `UPDATE print_orders
+         SET page_range_spec = 'all',
+             total_pdf_pages = ?,
+             selected_page_count = ?,
+             printable_pages = ?,
+             physical_sheets = ?
+         WHERE id = ?`,
+        [totalPages, totalPages, totalPages * copies, sheetsPerCopy * copies, order.id]
+      );
+
+      return {
+        removed: true,
+        orderUuid: order.order_uuid,
+        fileCount: remainingItems.length,
+        maxFilesPerOrder: env.storage.maxFilesPerOrder || 10,
+        totalPages,
+        items: remainingItems,
+      };
+    });
+
+    // Clean up deleted item files/blobs outside transaction
+    for (const p of pathsToCleanup) {
+      await fsp.unlink(p).catch(() => { });
+    }
+    if (removedToken) {
+      await Promise.all([
+        documentStorageService.deleteStoredDocument(`upload:${removedToken}`),
+        documentStorageService.deleteStoredDocument(`processed:${removedToken}`),
+      ]).catch(() => { });
+    }
+
+    return res.json(result);
+  } catch (err) {
     return next(err);
   }
 }
@@ -462,6 +796,7 @@ module.exports = {
   invalidatePublicSessionCache,
   resetSession,
   uploadPdf,
+  removeOrderItem,
   streamDocumentPreview,
   resolveBarcode,
   uploadPdfForBarcode,

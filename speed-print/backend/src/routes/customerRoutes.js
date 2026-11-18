@@ -30,6 +30,11 @@ router.post(
   pdfUpload.single('pdf'),
   customerController.uploadPdfForBarcode
 );
+router.delete(
+  '/orders/:orderUuid/items/:documentToken',
+  requireCsrfIfCookieAuth,
+  customerController.removeOrderItem
+);
 router.get('/barcodes/:code/preview', customerController.streamBarcodePreloadedPreview);
 router.get('/documents/:documentToken/preview', customerController.streamDocumentPreview);
 

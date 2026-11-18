@@ -3,6 +3,7 @@ const { z } = require('zod');
 const db = require('../config/database');
 const logger = require('../config/logger');
 const documentStorageService = require('../services/documentStorageService');
+const queueService = require('../services/queueService');
 const retentionService = require('../services/retentionService');
 const { logPrintEvent } = require('../services/auditService');
 
@@ -277,13 +278,11 @@ async function downloadJobFile(req, res, next) {
     const jobId = Number(req.params.jobId);
     const rows = await db.query(
       `SELECT j.*, o.payment_status, o.order_uuid,
-              (SELECT i.document_token
-               FROM print_order_items i
-               WHERE i.order_id = j.order_id
-               ORDER BY i.id ASC
-               LIMIT 1) AS document_token
+              i.document_token, i.original_pdf_path, i.processed_pdf_path
        FROM print_jobs j
        JOIN print_orders o ON o.id = j.order_id
+       LEFT JOIN print_queue q ON q.id = j.queue_id
+       LEFT JOIN print_order_items i ON i.id = q.order_item_id
        WHERE j.id = ? LIMIT 1`,
       [jobId]
     );
@@ -298,12 +297,31 @@ async function downloadJobFile(req, res, next) {
       return res.status(403).json({ error: 'JOB_NOT_CLAIMED_BY_AGENT', message: 'Job is not claimed by this agent' });
     }
 
+    const isExtractedProcessed =
+      Boolean(job.processed_pdf_path) && job.processed_pdf_path !== job.original_pdf_path;
+    const primaryDocKey = isExtractedProcessed
+      ? job.document_token
+        ? `processed:${job.document_token}`
+        : job.order_uuid
+          ? `processed:${job.order_uuid}`
+          : null
+      : job.document_token
+        ? `upload:${job.document_token}`
+        : job.order_uuid
+          ? `processed:${job.order_uuid}`
+          : null;
+    const fallbackDocKeys = [
+      job.document_token ? `processed:${job.document_token}` : null,
+      job.order_uuid ? `processed:${job.order_uuid}` : null,
+      job.document_token ? `upload:${job.document_token}` : null,
+    ].filter(Boolean);
+
     const resolvedPath = job.file_path
       ? await documentStorageService.ensureLocalDocument({
         filePath: job.file_path,
-        docKey: job.order_uuid ? `processed:${job.order_uuid}` : null,
-        fallbackDocKey: job.document_token ? `upload:${job.document_token}` : null,
-        kind: 'processed',
+        docKey: primaryDocKey,
+        fallbackDocKeys,
+        kind: isExtractedProcessed ? 'processed' : 'upload',
       })
       : null;
     if (!resolvedPath || !fs.existsSync(resolvedPath)) {
@@ -415,13 +433,7 @@ async function updateJobStatus(req, res, next) {
       }
 
       await conn.execute('UPDATE print_queue SET status = ? WHERE id = ?', [queueStatus, job.queue_id]);
-      await conn.execute(
-        `UPDATE print_orders
-         SET order_status = ?,
-             completed_at = IF(? = 'completed', NOW(), completed_at)
-         WHERE id = ?`,
-        [orderStatus, orderStatus, job.order_id]
-      );
+      await queueService.syncOrderStatusFromJobsInTx(conn, job.order_id);
 
       // Update reprint_logs if applicable
       await conn.execute(

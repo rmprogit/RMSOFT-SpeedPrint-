@@ -23,7 +23,7 @@ const authLimiter = rateLimit({
 
 const uploadLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: Number(process.env.RATE_LIMIT_UPLOAD_MAX || 60),
+  max: Number(process.env.RATE_LIMIT_UPLOAD_MAX || 180),
   standardHeaders: true,
   legacyHeaders: false,
   skip: skipInTest,

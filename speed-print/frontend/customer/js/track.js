@@ -61,8 +61,16 @@
         if (data.barcode?.value && window.JsBarcode) {
           window.JsBarcode('#tBarcode', data.barcode.value, { format: 'CODE128', height: 56 });
         }
+        const fileCount = Array.isArray(data.items) && data.items.length > 0 ? data.items.length : 1;
+        const filesRow =
+          fileCount > 1
+            ? `<div class="sp-price-row"><span>Documents</span><strong>${fileCount} files (${Number(
+                data.selectedPageCount || data.totalPdfPages || 0
+              )} pages)</strong></div>`
+            : '';
         document.getElementById('tSummary').innerHTML = `
           <div class="sp-price-row"><span>Printer</span><strong>${esc(data.printerName || '-')}</strong></div>
+          ${filesRow}
           <div class="sp-price-row"><span>Configuration</span><strong>${esc(
           String(data.colorMode || '').toUpperCase()
         )} &bull; ${esc(data.paperSize)} &bull; ${esc(data.sides)} &bull; ${Number(

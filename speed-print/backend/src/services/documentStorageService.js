@@ -67,62 +67,70 @@ function resolveTargetLocalPath({ filePath, docKey, kind }) {
   return path.join(baseDir, fileName || fallbackName);
 }
 
-async function ensureLocalDocument({ filePath, docKey, fallbackDocKey = null, kind = 'upload' }) {
-  if (filePath && fs.existsSync(filePath)) {
-    return filePath;
-  }
-  if (!dbStorageEnabled()) {
+  async function ensureLocalDocument({
+    filePath,
+    docKey,
+    fallbackDocKey = null,
+    fallbackDocKeys = [],
+    kind = 'upload',
+  }) {
+    if (filePath && fs.existsSync(filePath)) {
+      return filePath;
+    }
+    if (!dbStorageEnabled()) {
+      return null;
+    }
+
+    const keysToTry = Array.from(
+      new Set([docKey, fallbackDocKey, ...(Array.isArray(fallbackDocKeys) ? fallbackDocKeys : [])].filter(Boolean))
+    );
+    for (const key of keysToTry) {
+      try {
+        const rows = await db.query(
+          `SELECT content FROM stored_documents WHERE doc_key = ? LIMIT 1`,
+          [key]
+        );
+        if (rows.length === 0 || !rows[0].content) {
+          continue;
+        }
+
+        const buf = Buffer.isBuffer(rows[0].content)
+          ? rows[0].content
+          : Buffer.from(rows[0].content);
+
+        const targetPath = resolveTargetLocalPath({ filePath, docKey: key, kind });
+        await fsp.mkdir(path.dirname(targetPath), { recursive: true });
+        const tmpWritePath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+        await fsp.writeFile(tmpWritePath, buf);
+        await moveFileSafe(tmpWritePath, targetPath);
+        return targetPath;
+      } catch (err) {
+        logger.warn('Failed to materialize PDF from stored_documents', {
+          docKey: key,
+          error: err.message,
+        });
+      }
+    }
+
     return null;
   }
 
-  const keysToTry = [docKey, fallbackDocKey].filter(Boolean);
-  for (const key of keysToTry) {
+  async function deleteStoredDocument(docKey) {
+    if (!docKey || !dbStorageEnabled()) {
+      return false;
+    }
     try {
-      const rows = await db.query(
-        `SELECT content FROM stored_documents WHERE doc_key = ? LIMIT 1`,
-        [key]
-      );
-      if (rows.length === 0 || !rows[0].content) {
-        continue;
-      }
-
-      const buf = Buffer.isBuffer(rows[0].content)
-        ? rows[0].content
-        : Buffer.from(rows[0].content);
-
-      const targetPath = resolveTargetLocalPath({ filePath, docKey: key, kind });
-      await fsp.mkdir(path.dirname(targetPath), { recursive: true });
-      const tmpWritePath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-      await fsp.writeFile(tmpWritePath, buf);
-      await moveFileSafe(tmpWritePath, targetPath);
-      return targetPath;
+      const res = await db.query(`DELETE FROM stored_documents WHERE doc_key = ?`, [docKey]);
+      return Number(res?.affectedRows || 0) > 0;
     } catch (err) {
-      logger.warn('Failed to materialize PDF from stored_documents', {
-        docKey: key,
-        error: err.message,
-      });
+      logger.warn('Failed to delete stored_documents row', { docKey, error: err.message });
+      return false;
     }
   }
 
-  return null;
-}
-
-async function deleteStoredDocument(docKey) {
-  if (!docKey || !dbStorageEnabled()) {
-    return false;
-  }
-  try {
-    const res = await db.query(`DELETE FROM stored_documents WHERE doc_key = ?`, [docKey]);
-    return Number(res?.affectedRows || 0) > 0;
-  } catch (err) {
-    logger.warn('Failed to delete stored_documents row', { docKey, error: err.message });
-    return false;
-  }
-}
-
-module.exports = {
-  moveFileSafe,
-  saveStoredDocument,
-  ensureLocalDocument,
-  deleteStoredDocument,
-};
+  module.exports = {
+    moveFileSafe,
+    saveStoredDocument,
+    ensureLocalDocument,
+    deleteStoredDocument,
+  };

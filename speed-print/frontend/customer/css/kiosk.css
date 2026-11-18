@@ -88,6 +88,113 @@ body {
   overflow-wrap: anywhere;
 }
 
+.sp-file-strip {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 0.6rem 0.75rem;
+  margin-bottom: 0.85rem;
+}
+
+.sp-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-height: 185px;
+  overflow-y: auto;
+  padding-right: 0.15rem;
+}
+
+.sp-file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: 9px;
+  border: 1.5px solid #e2e8f0;
+  background: #fff;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+  min-width: 0;
+}
+
+.sp-file-item:hover {
+  border-color: #93c5fd;
+  background: #f8fafc;
+}
+
+.sp-file-item.active {
+  border-color: var(--sp-primary);
+  background: var(--sp-primary-soft);
+}
+
+.sp-file-item-info {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sp-file-index {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: #e2e8f0;
+  color: #334155;
+  font-size: 0.72rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sp-file-item.active .sp-file-index {
+  background: var(--sp-primary);
+  color: #fff;
+}
+
+.sp-file-name {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--sp-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-file-pages {
+  font-size: 0.74rem;
+  color: var(--sp-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sp-file-remove {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0.15rem 0.35rem;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.sp-file-remove:hover:not(:disabled) {
+  color: var(--sp-danger);
+  background: var(--sp-danger-soft);
+}
+
+.sp-file-remove:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .sp-stepper {
   display: flex;
   gap: 0.5rem;
