@@ -34,9 +34,7 @@ async function calculatePrice(req, res, next) {
       }
       let rows = await db.query(
         `SELECT id, total_pdf_pages, source_barcode_id, assigned_printer_id, page_range_spec, copies
-         FROM print_orders
-         WHERE order_uuid = ? AND session_token_hash = ?
-         LIMIT 1`,
+         FROM print_orders WHERE order_uuid = ? AND session_token_hash = ? LIMIT 1`,
         [input.orderUuid, sha256Hex(kioskSessionId)]
       );
       if (rows.length === 0 && input.barcodeCode) {

@@ -1185,6 +1185,7 @@ module.exports = {
   getSalesReport,
   generateExcelReportBuffer,
   generatePdfReportBuffer,
+  normalizeDateInput,
   normalizeReportType,
   formatPaymentMethodLabel,
 };

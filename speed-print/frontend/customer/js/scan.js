@@ -54,6 +54,7 @@ const state = {
   maxFilesPerOrder: 10,
   totalPages: 0,
   pdfDocProxy: null,
+  previewRenderTask: null,
   currentPreviewPage: 1,
   previewReqSeq: 0,
   config: {
@@ -70,6 +71,7 @@ const state = {
   upiOrder: null,
   upiPollTimer: null,
   pollTimer: null,
+  pendingCapturePollTimer: null,
   completedOrderId: null,
   isPolling: false,
   isCashPolling: false,
@@ -175,7 +177,7 @@ function setActiveStep(stepNum) {
 async function apiFetch(url, opts = {}) {
   const method = String(opts.method || 'GET').toUpperCase();
   if (method !== 'GET' && !getCsrfToken() && sessionInitPromise && url !== '/api/customer/session') {
-    await sessionInitPromise.catch(() => {});
+    await sessionInitPromise.catch(() => { });
   }
   const headers = new Headers(opts.headers || {});
   const csrf = getCsrfToken();
@@ -505,8 +507,13 @@ function applyBarcodeConfigLocks() {
   const isMultiFile = state.uploadedItems.length > 1;
   const lockCopiesAndRange = isPreloaded && !allowEdit;
   const lockCustomRange = lockCopiesAndRange || isMultiFile;
-  document.getElementById('scanCopiesInput').value = String(state.config.copies);
-  document.getElementById('scanCopiesInput').disabled = lockCopiesAndRange;
+  const maxCopies = Math.max(1, Number(state.settings.max_copies || 200));
+  const copiesInput = document.getElementById('scanCopiesInput');
+  if (copiesInput) {
+    copiesInput.max = String(maxCopies);
+    copiesInput.value = String(state.config.copies);
+    copiesInput.disabled = lockCopiesAndRange;
+  }
   document.getElementById('btnScanCopiesMinus').disabled = lockCopiesAndRange;
   document.getElementById('btnScanCopiesPlus').disabled = lockCopiesAndRange;
   document.getElementById('btnScanRangeAll').disabled = lockCopiesAndRange;
@@ -519,6 +526,13 @@ function applyBarcodeConfigLocks() {
     document.getElementById('btnScanRangeAll').className = 'btn btn-sm btn-primary fw-semibold flex-fill py-2';
     document.getElementById('btnScanRangeCustom').className =
       'btn btn-sm btn-outline-secondary fw-semibold flex-fill py-2';
+  } else {
+    document.getElementById('btnScanRangeAll').className = state.config.isCustomRange
+      ? 'btn btn-sm btn-outline-primary fw-semibold flex-fill py-2'
+      : 'btn btn-sm btn-primary fw-semibold flex-fill py-2';
+    document.getElementById('btnScanRangeCustom').className = state.config.isCustomRange
+      ? 'btn btn-sm btn-primary fw-semibold flex-fill py-2'
+      : 'btn btn-sm btn-outline-primary fw-semibold flex-fill py-2';
   }
 }
 
@@ -690,7 +704,7 @@ async function lookupBarcode(rawCode) {
 
 async function uploadPdfWithProgress(file, onProgress, orderUuid = null) {
   if (!getCsrfToken() && sessionInitPromise) {
-    await sessionInitPromise.catch(() => {});
+    await sessionInitPromise.catch(() => { });
   }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -918,7 +932,21 @@ async function removeScanUploadedItem(documentToken) {
       { method: 'DELETE' }
     );
 
+    stopCashPolling();
+    stopUpiPolling();
+    state.cashOrder = null;
+    state.upiOrder = null;
+    document.getElementById('scanCashBox')?.classList.add('d-none');
+    document.getElementById('scanUpiBox')?.classList.add('d-none');
+    document.getElementById('scanUpiStatusBox')?.classList.add('d-none');
+
     if (!res.items || res.items.length === 0) {
+      if (state.previewRenderTask) {
+        try {
+          state.previewRenderTask.cancel();
+        } catch { }
+        state.previewRenderTask = null;
+      }
       if (state.pdfDocProxy) {
         try {
           state.pdfDocProxy.destroy();
@@ -1071,15 +1099,15 @@ async function handleFilesSelected(fileList, { append = false } = {}) {
         Array.isArray(lastUploaded.items) && lastUploaded.items.length > 0
           ? lastUploaded.items
           : [
-              {
-                documentToken: lastUploaded.documentToken,
-                originalFilename: lastUploaded.originalFilename,
-                fileSizeBytes: lastUploaded.fileSizeBytes,
-                totalPages: lastUploaded.itemPages || lastUploaded.totalPages,
-                detectedPaperSize: lastUploaded.detectedPaperSize,
-                previewUrl: lastUploaded.previewUrl,
-              },
-            ];
+            {
+              documentToken: lastUploaded.documentToken,
+              originalFilename: lastUploaded.originalFilename,
+              fileSizeBytes: lastUploaded.fileSizeBytes,
+              totalPages: lastUploaded.itemPages || lastUploaded.totalPages,
+              detectedPaperSize: lastUploaded.detectedPaperSize,
+              previewUrl: lastUploaded.previewUrl,
+            },
+          ];
 
       state.uploadedItems = serverItems.map((it) => ({
         ...it,
@@ -1140,6 +1168,12 @@ function setPreviewLoading(isLoading) {
 
 async function loadPdfPreview(previewUrl, localFile = null) {
   const reqSeq = ++state.previewReqSeq;
+  if (state.previewRenderTask) {
+    try {
+      state.previewRenderTask.cancel();
+    } catch { }
+    state.previewRenderTask = null;
+  }
   if (state.pdfDocProxy) {
     try {
       state.pdfDocProxy.destroy();
@@ -1183,11 +1217,18 @@ async function loadPdfPreview(previewUrl, localFile = null) {
 
 async function renderPreviewPage(pageNum) {
   if (!state.pdfDocProxy) return;
+  if (state.previewRenderTask) {
+    try {
+      state.previewRenderTask.cancel();
+    } catch { }
+    state.previewRenderTask = null;
+  }
   const clamped = Math.max(1, Math.min(pageNum, state.pdfDocProxy.numPages));
   state.currentPreviewPage = clamped;
   document.getElementById('scanPreviewPageNum').textContent = String(clamped);
   setPreviewLoading(true);
 
+  let renderTask = null;
   try {
     const page = await state.pdfDocProxy.getPage(clamped);
     const viewport = page.getViewport({ scale: 1.25 });
@@ -1195,10 +1236,25 @@ async function renderPreviewPage(pageNum) {
     const ctx = canvas.getContext('2d');
     canvas.width = viewport.width;
     canvas.height = viewport.height;
-    await page.render({ canvasContext: ctx, viewport }).promise;
+    renderTask = page.render({ canvasContext: ctx, viewport });
+    state.previewRenderTask = renderTask;
+    await renderTask.promise;
+  } catch (err) {
+    if (err?.name !== 'RenderingCancelledException') {
+      throw err;
+    }
   } finally {
-    setPreviewLoading(false);
+    if (state.previewRenderTask === renderTask) {
+      state.previewRenderTask = null;
+      setPreviewLoading(false);
+    }
   }
+}
+
+let scanRefreshPriceTimer = null;
+function debouncedRefreshPrice(delay = 250) {
+  clearTimeout(scanRefreshPriceTimer);
+  scanRefreshPriceTimer = setTimeout(() => refreshPrice(), delay);
 }
 
 function setScanPriceCalcStatus(isCalculating) {
@@ -1385,6 +1441,56 @@ async function startRazorpayPayment() {
     setBtnLoading(rzpBtn, true, 'Opening Checkout...');
     await loadRazorpayScript();
 
+    const targetOrderUuid = orderData.orderUuid || state.orderUuid;
+    let paymentFailed = false;
+
+    const pollPendingCapture = (orderId) => {
+      if (state.pendingCapturePollTimer) {
+        clearInterval(state.pendingCapturePollTimer);
+        state.pendingCapturePollTimer = null;
+      }
+      let attempts = 0;
+      const maxAttempts = 24;
+      setBtnLoading(rzpBtn, true, 'Waiting for Bank Capture...');
+      showAlert(
+        'Payment authorized by your bank — waiting for final capture confirmation. Please do not pay again.',
+        'info'
+      );
+      state.pendingCapturePollTimer = setInterval(async () => {
+        attempts += 1;
+        try {
+          const data = await apiFetch(`/api/orders/${encodeURIComponent(orderId)}`);
+          if (data?.order?.paymentStatus === 'paid') {
+            clearInterval(state.pendingCapturePollTimer);
+            state.pendingCapturePollTimer = null;
+            hideAlert();
+            await showCompletedOrder(orderId);
+            return;
+          }
+          if (data?.order?.paymentStatus === 'failed' || data?.order?.orderStatus === 'cancelled') {
+            clearInterval(state.pendingCapturePollTimer);
+            state.pendingCapturePollTimer = null;
+            showAlert('Bank declined or cancelled the authorized payment. Please try again.', 'danger');
+            setActiveStep(2);
+            restorePayBtns();
+            return;
+          }
+        } catch {
+          // Ignore transient poll errors
+        }
+        if (attempts >= maxAttempts) {
+          clearInterval(state.pendingCapturePollTimer);
+          state.pendingCapturePollTimer = null;
+          showAlert(
+            'Payment is still awaiting bank confirmation. Please check with the shop counter before paying again.',
+            'warning'
+          );
+          setActiveStep(2);
+          restorePayBtns();
+        }
+      }, 2500);
+    };
+
     const rzp = new window.Razorpay({
       key: orderData.keyId,
       amount: orderData.amountPaise,
@@ -1395,16 +1501,18 @@ async function startRazorpayPayment() {
       theme: { color: '#1d4ed8' },
       modal: {
         ondismiss: async () => {
-          await apiFetch('/api/payment/failed', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              razorpay_order_id: orderData.razorpayOrderId,
-              error_code: 'CHECKOUT_DISMISSED',
-              error_description: 'Customer closed checkout window',
-            }),
-          }).catch(() => { });
-          showAlert('Payment cancelled. You can retry whenever ready.', 'warning');
+          if (!paymentFailed) {
+            await apiFetch('/api/payment/failed', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                razorpay_order_id: orderData.razorpayOrderId,
+                error_code: 'CHECKOUT_DISMISSED',
+                error_description: 'Customer closed checkout window',
+              }),
+            }).catch(() => { });
+            showAlert('Payment cancelled. You can retry whenever ready.', 'warning');
+          }
           setActiveStep(2);
           restorePayBtns();
         },
@@ -1413,7 +1521,7 @@ async function startRazorpayPayment() {
         setBtnLoading(rzpBtn, true, 'Verifying Payment & Starting Print...');
         showAlert('Payment received! Verifying and sending your PDF to the printer...', 'info');
         try {
-          await apiFetch('/api/payment/verify', {
+          const verifyRes = await apiFetch('/api/payment/verify', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1422,8 +1530,12 @@ async function startRazorpayPayment() {
               razorpay_signature: response.razorpay_signature,
             }),
           });
+          if (verifyRes?.status === 'authorized' || verifyRes?.error === 'PAYMENT_PENDING_CAPTURE') {
+            pollPendingCapture(targetOrderUuid);
+            return;
+          }
           hideAlert();
-          await showCompletedOrder(state.orderUuid);
+          await showCompletedOrder(targetOrderUuid);
         } catch (verifyErr) {
           showAlert(`Payment verification notice: ${verifyErr.message}`, 'warning');
           setActiveStep(2);
@@ -1433,6 +1545,7 @@ async function startRazorpayPayment() {
     });
 
     rzp.on('payment.failed', async (resp) => {
+      paymentFailed = true;
       await apiFetch('/api/payment/failed', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1444,8 +1557,6 @@ async function startRazorpayPayment() {
         }),
       }).catch(() => { });
       showAlert(`Payment failed: ${resp?.error?.description || 'Transaction declined'}.`, 'danger');
-      setActiveStep(2);
-      restorePayBtns();
     });
 
     setBtnLoading(rzpBtn, true, 'Waiting for Razorpay Payment...');
@@ -1770,9 +1881,13 @@ function renderPrintProgress(order) {
     spooling: 4,
     printing: 4,
     completed: 5,
+    failed: 4,
+    uncertain: 4,
+    cancelled: 2,
   };
   const rank = rankMap[aggregateStatus] || 1;
   const isErr = aggregateStatus === 'failed' || aggregateStatus === 'uncertain';
+  const isCancelled = aggregateStatus === 'cancelled';
 
   document.getElementById('scanProgressSteps').innerHTML = steps
     .map((s, idx) => {
@@ -1782,10 +1897,13 @@ function renderPrintProgress(order) {
       if (isErr && stepRank === 4) {
         cls = 'failed';
         iconHtml = '<span class="fw-bold flex-shrink-0">&#10005;</span>';
+      } else if (isCancelled && stepRank === 2) {
+        cls = 'failed';
+        iconHtml = '<span class="fw-bold flex-shrink-0">&#10005;</span>';
       } else if (stepRank < rank || (aggregateStatus === 'completed' && stepRank === 5)) {
         cls = 'done';
         iconHtml = '<span class="fw-bold flex-shrink-0">&#10003;</span>';
-      } else if (stepRank === rank) {
+      } else if (stepRank === rank && !isErr && !isCancelled) {
         cls = 'active';
         iconHtml = '<span class="spinner-border spinner-border-sm text-primary flex-shrink-0" role="status" aria-hidden="true"></span>';
       }
@@ -1799,6 +1917,10 @@ function renderPrintProgress(order) {
       failedJob?.error_message ||
       'Printer reported an issue. Please show your Order Barcode at the counter.';
     errBox.classList.remove('d-none');
+  } else if (isCancelled) {
+    errBox.textContent =
+      'This print order was cancelled or refunded. Please check with the shop counter if you need assistance.';
+    errBox.classList.remove('d-none');
   } else {
     errBox.classList.add('d-none');
   }
@@ -1808,6 +1930,10 @@ async function resetToScanEntry() {
   stopCameraScanner();
   stopCashPolling();
   stopUpiPolling();
+  if (state.pendingCapturePollTimer) {
+    clearInterval(state.pendingCapturePollTimer);
+    state.pendingCapturePollTimer = null;
+  }
   if (state.pollTimer) {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
@@ -1822,9 +1948,32 @@ async function resetToScanEntry() {
   state.uploadedItems = [];
   state.activeItemIndex = 0;
   state.totalPages = 0;
+  state.config = {
+    colorMode: 'bw',
+    paperSize: 'A4',
+    sides: 'single',
+    copies: 1,
+    pageRangeSpec: 'all',
+    isCustomRange: false,
+  };
+  const scanRangeInp = document.getElementById('scanPageRangeInput');
+  if (scanRangeInp) {
+    scanRangeInp.value = '';
+    scanRangeInp.classList.add('d-none');
+  }
+  const btnScanRangeAll = document.getElementById('btnScanRangeAll');
+  const btnScanRangeCustom = document.getElementById('btnScanRangeCustom');
+  if (btnScanRangeAll) btnScanRangeAll.className = 'btn btn-sm btn-primary fw-semibold flex-fill py-2';
+  if (btnScanRangeCustom) btnScanRangeCustom.className = 'btn btn-sm btn-outline-primary fw-semibold flex-fill py-2';
   state.latestCalculation = null;
   state.lastRenderedBarcodeVal = null;
   state.lastRenderedQrPayload = null;
+  if (state.previewRenderTask) {
+    try {
+      state.previewRenderTask.cancel();
+    } catch { }
+    state.previewRenderTask = null;
+  }
   if (state.pdfDocProxy) {
     try {
       state.pdfDocProxy.destroy();
@@ -1908,7 +2057,7 @@ function resetIdleTimer() {
   if (badge) badge.classList.add('d-none');
   if (state.idleTimer) clearInterval(state.idleTimer);
   state.idleTimer = setInterval(() => {
-    if (state.isUploading) return;
+    if (state.isUploading || state.isPaymentBusy) return;
     if (!state.barcode && !state.orderUuid && !state.completedOrderId) return;
     state.idleSecondsLeft -= 1;
     if (state.idleSecondsLeft <= 20) {
@@ -1997,13 +2146,44 @@ function bindEvents() {
   document.getElementById('btnScanChangePdf').addEventListener('click', () => {
     stopCashPolling();
     stopUpiPolling();
+    if (state.pendingCapturePollTimer) {
+      clearInterval(state.pendingCapturePollTimer);
+      state.pendingCapturePollTimer = null;
+    }
     state.cashOrder = null;
     state.upiOrder = null;
+    state.orderUuid = null;
+    state.uploadedItems = [];
+    state.activeItemIndex = 0;
+    state.totalPages = 0;
+    state.latestCalculation = null;
+    state.latestCanPay = false;
+    if (state.previewRenderTask) {
+      try {
+        state.previewRenderTask.cancel();
+      } catch { }
+      state.previewRenderTask = null;
+    }
+    if (state.pdfDocProxy) {
+      try {
+        state.pdfDocProxy.destroy();
+      } catch { }
+      state.pdfDocProxy = null;
+    }
+    const stripEl = document.getElementById('scanUploadedFilesStrip');
+    if (stripEl) stripEl.classList.add('d-none');
+    const listEl = document.getElementById('scanUploadedFilesList');
+    if (listEl) listEl.innerHTML = '';
     document.getElementById('scanCashBox').classList.add('d-none');
     document.getElementById('scanUpiBox').classList.add('d-none');
     document.getElementById('scanUpiStatusBox').classList.add('d-none');
+    document.getElementById('scanPriceBreakdown').innerHTML =
+      '<div class="text-muted">Upload your PDF document on the left to calculate exact total &amp; pay.</div>';
+    document.getElementById('scanPrinterWarning').classList.add('d-none');
     document.getElementById('scanUploadCard').classList.remove('d-none');
     document.getElementById('scanPreviewCard').classList.add('d-none');
+    updatePaymentButtonsState(false);
+    applyBarcodeConfigLocks();
   });
 
   document.getElementById('btnScanPrevPage').addEventListener('click', () =>
@@ -2028,13 +2208,20 @@ function bindEvents() {
     refreshPrice();
   });
   document.getElementById('btnScanCopiesPlus').addEventListener('click', () => {
-    state.config.copies = Math.min(200, state.config.copies + 1);
+    const maxCopies = Math.max(1, Number(state.settings.max_copies || 200));
+    state.config.copies = Math.min(maxCopies, state.config.copies + 1);
     document.getElementById('scanCopiesInput').value = String(state.config.copies);
     refreshPrice();
   });
   document.getElementById('scanCopiesInput').addEventListener('input', (e) => {
-    state.config.copies = Math.max(1, Math.min(200, Number(e.target.value || 1)));
-    refreshPrice();
+    const maxCopies = Math.max(1, Number(state.settings.max_copies || 200));
+    const parsed = Math.trunc(Number(e.target.value || 1));
+    const val = Math.max(1, Math.min(maxCopies, Number.isFinite(parsed) ? parsed : 1));
+    state.config.copies = val;
+    if (e.target.value !== '' && String(val) !== e.target.value) {
+      e.target.value = String(val);
+    }
+    debouncedRefreshPrice(250);
   });
 
   document.getElementById('btnScanRangeAll').addEventListener('click', () => {
@@ -2057,7 +2244,7 @@ function bindEvents() {
       'btn btn-sm btn-outline-primary fw-semibold flex-fill py-2';
   });
 
-  document.getElementById('scanPageRangeInput').addEventListener('input', () => refreshPrice());
+  document.getElementById('scanPageRangeInput').addEventListener('input', () => debouncedRefreshPrice(300));
   document.getElementById('btnScanPayRazorpay').addEventListener('click', startRazorpayPayment);
   const btnScanPayCash = document.getElementById('btnScanPayCash');
   if (btnScanPayCash) btnScanPayCash.addEventListener('click', openScanCashConfirmModal);
@@ -2069,7 +2256,7 @@ function bindEvents() {
         try {
           const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
           modal.hide();
-        } catch {}
+        } catch { }
       }
       startCashCounterPayment();
     });

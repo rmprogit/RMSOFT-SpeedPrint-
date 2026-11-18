@@ -50,6 +50,7 @@ const state = {
   maxFilesPerOrder: 10,
   totalPages: 0,
   pdfDocProxy: null,
+  previewRenderTask: null,
   currentPreviewPage: 1,
   previewReqSeq: 0,
   config: {
@@ -67,6 +68,7 @@ const state = {
   upiPollTimer: null,
   completedOrderId: null,
   pollTimer: null,
+  pendingCapturePollTimer: null,
   isPolling: false,
   isCashPolling: false,
   isUpiPolling: false,
@@ -238,6 +240,8 @@ async function initSession() {
   document.getElementById('shopTagline').textContent =
     state.settings.shop_tagline || 'Automated Self-Service PDF Printing';
   document.getElementById('maxSizeLabel').textContent = state.settings.max_pdf_size_mb || 50;
+  const maxCopies = Math.max(1, Number(state.settings.max_copies || 200));
+  if (els.copiesInput) els.copiesInput.max = String(maxCopies);
   state.maxFilesPerOrder = Number(state.settings.max_files_per_order || 10);
   const maxFilesLabel = document.getElementById('maxFilesLabel');
   const maxFilesDescLabel = document.getElementById('maxFilesDescLabel');
@@ -545,7 +549,21 @@ async function removeUploadedItem(documentToken) {
       { method: 'DELETE' }
     );
 
+    stopKioskCashPolling();
+    stopKioskUpiPolling();
+    state.cashOrder = null;
+    state.upiOrder = null;
+    document.getElementById('kioskCashBox')?.classList.add('d-none');
+    document.getElementById('kioskUpiBox')?.classList.add('d-none');
+    document.getElementById('kioskUpiStatusBox')?.classList.add('d-none');
+
     if (!res.items || res.items.length === 0) {
+      if (state.previewRenderTask) {
+        try {
+          state.previewRenderTask.cancel();
+        } catch { }
+        state.previewRenderTask = null;
+      }
       if (state.pdfDocProxy) {
         try {
           state.pdfDocProxy.destroy();
@@ -717,6 +735,8 @@ async function handleFilesSelected(fileList, { append = false } = {}) {
       document.getElementById('kioskUpiStatusBox').classList.add('d-none');
 
       if (!append) {
+        state.config.colorMode = 'bw';
+        state.config.sides = 'single';
         state.config.paperSize = lastUploaded.recommendedPaperSize || 'A4';
         state.config.pageRangeSpec = 'all';
         state.config.isCustomRange = false;
@@ -724,6 +744,10 @@ async function handleFilesSelected(fileList, { append = false } = {}) {
         els.copiesInput.value = '1';
         els.pageRangeInput.classList.add('d-none');
         els.pageRangeInput.value = '';
+        const btnRangeAll = document.getElementById('btnRangeAll');
+        const btnRangeCustom = document.getElementById('btnRangeCustom');
+        if (btnRangeAll) btnRangeAll.className = 'btn btn-sm btn-primary fw-semibold flex-fill py-2';
+        if (btnRangeCustom) btnRangeCustom.className = 'btn btn-sm btn-outline-primary fw-semibold flex-fill py-2';
       }
 
       syncOptionButtons();
@@ -779,6 +803,12 @@ function setPreviewLoading(isLoading) {
 
 async function loadPdfPreview(previewUrl, localFile = null) {
   const reqSeq = ++state.previewReqSeq;
+  if (state.previewRenderTask) {
+    try {
+      state.previewRenderTask.cancel();
+    } catch { }
+    state.previewRenderTask = null;
+  }
   if (state.pdfDocProxy) {
     try {
       state.pdfDocProxy.destroy();
@@ -822,11 +852,18 @@ async function loadPdfPreview(previewUrl, localFile = null) {
 
 async function renderPreviewPage(pageNum) {
   if (!state.pdfDocProxy) return;
+  if (state.previewRenderTask) {
+    try {
+      state.previewRenderTask.cancel();
+    } catch { }
+    state.previewRenderTask = null;
+  }
   const clamped = Math.max(1, Math.min(pageNum, state.pdfDocProxy.numPages));
   state.currentPreviewPage = clamped;
   els.previewPageNum.textContent = String(clamped);
   setPreviewLoading(true);
 
+  let renderTask = null;
   try {
     const page = await state.pdfDocProxy.getPage(clamped);
     const viewport = page.getViewport({ scale: 1.25 });
@@ -834,9 +871,18 @@ async function renderPreviewPage(pageNum) {
     const ctx = canvas.getContext('2d');
     canvas.width = viewport.width;
     canvas.height = viewport.height;
-    await page.render({ canvasContext: ctx, viewport }).promise;
+    renderTask = page.render({ canvasContext: ctx, viewport });
+    state.previewRenderTask = renderTask;
+    await renderTask.promise;
+  } catch (err) {
+    if (err?.name !== 'RenderingCancelledException') {
+      throw err;
+    }
   } finally {
-    setPreviewLoading(false);
+    if (state.previewRenderTask === renderTask) {
+      state.previewRenderTask = null;
+      setPreviewLoading(false);
+    }
   }
 }
 
@@ -1115,6 +1161,56 @@ async function startPaymentFlow() {
     setBtnLoading(els.btnProceedToPay, true, 'Opening Checkout...');
     await loadRazorpayScript();
 
+    const targetOrderUuid = orderData.orderUuid || state.orderUuid;
+    let paymentFailed = false;
+
+    const pollPendingCapture = (orderId) => {
+      if (state.pendingCapturePollTimer) {
+        clearInterval(state.pendingCapturePollTimer);
+        state.pendingCapturePollTimer = null;
+      }
+      let attempts = 0;
+      const maxAttempts = 24;
+      setBtnLoading(els.btnProceedToPay, true, 'Waiting for Bank Capture...');
+      showAlert(
+        'Payment authorized by your bank — waiting for final capture confirmation. Please do not pay again.',
+        'info'
+      );
+      state.pendingCapturePollTimer = setInterval(async () => {
+        attempts += 1;
+        try {
+          const data = await apiFetch(`/api/orders/${encodeURIComponent(orderId)}`);
+          if (data?.order?.paymentStatus === 'paid') {
+            clearInterval(state.pendingCapturePollTimer);
+            state.pendingCapturePollTimer = null;
+            hideAlert();
+            await showCompletedOrder(orderId);
+            return;
+          }
+          if (data?.order?.paymentStatus === 'failed' || data?.order?.orderStatus === 'cancelled') {
+            clearInterval(state.pendingCapturePollTimer);
+            state.pendingCapturePollTimer = null;
+            showAlert('Bank declined or cancelled the authorized payment. Please try again.', 'danger');
+            setActiveStep(2);
+            restorePayButtons();
+            return;
+          }
+        } catch {
+          // Ignore transient poll errors
+        }
+        if (attempts >= maxAttempts) {
+          clearInterval(state.pendingCapturePollTimer);
+          state.pendingCapturePollTimer = null;
+          showAlert(
+            'Payment is still awaiting bank confirmation. Please check with the shop counter before paying again.',
+            'warning'
+          );
+          setActiveStep(2);
+          restorePayButtons();
+        }
+      }, 2500);
+    };
+
     const rzp = new window.Razorpay({
       key: orderData.keyId,
       amount: orderData.amountPaise,
@@ -1125,16 +1221,18 @@ async function startPaymentFlow() {
       theme: { color: '#1d4ed8' },
       modal: {
         ondismiss: async () => {
-          await apiFetch('/api/payment/failed', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              razorpay_order_id: orderData.razorpayOrderId,
-              error_code: 'CHECKOUT_DISMISSED',
-              error_description: 'Customer closed Razorpay checkout window',
-            }),
-          }).catch(() => { });
-          showAlert('Payment was cancelled. You can review your print options and retry payment.', 'warning');
+          if (!paymentFailed) {
+            await apiFetch('/api/payment/failed', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                razorpay_order_id: orderData.razorpayOrderId,
+                error_code: 'CHECKOUT_DISMISSED',
+                error_description: 'Customer closed Razorpay checkout window',
+              }),
+            }).catch(() => { });
+            showAlert('Payment was cancelled. You can review your print options and retry payment.', 'warning');
+          }
           setActiveStep(2);
           restorePayButtons();
         },
@@ -1143,7 +1241,7 @@ async function startPaymentFlow() {
         setBtnLoading(els.btnProceedToPay, true, 'Verifying Payment & Starting Print...');
         showAlert('Payment received! Verifying and sending your PDF to the printer...', 'info');
         try {
-          await apiFetch('/api/payment/verify', {
+          const verifyRes = await apiFetch('/api/payment/verify', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1152,8 +1250,12 @@ async function startPaymentFlow() {
               razorpay_signature: response.razorpay_signature,
             }),
           });
+          if (verifyRes?.status === 'authorized' || verifyRes?.error === 'PAYMENT_PENDING_CAPTURE') {
+            pollPendingCapture(targetOrderUuid);
+            return;
+          }
           hideAlert();
-          await showCompletedOrder(state.orderUuid);
+          await showCompletedOrder(targetOrderUuid);
         } catch (verifyErr) {
           showAlert(`Payment verification notice: ${verifyErr.message}`, 'warning');
           setActiveStep(2);
@@ -1163,6 +1265,7 @@ async function startPaymentFlow() {
     });
 
     rzp.on('payment.failed', async (resp) => {
+      paymentFailed = true;
       await apiFetch('/api/payment/failed', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1174,8 +1277,6 @@ async function startPaymentFlow() {
         }),
       }).catch(() => { });
       showAlert(`Payment failed: ${resp?.error?.description || 'Transaction declined'}. Please try again.`, 'danger');
-      setActiveStep(2);
-      restorePayButtons();
     });
 
     setBtnLoading(els.btnProceedToPay, true, 'Waiting for Razorpay Payment...');
@@ -1507,9 +1608,13 @@ function renderPrintProgress(order) {
     spooling: 4,
     printing: 4,
     completed: 5,
+    failed: 4,
+    uncertain: 4,
+    cancelled: 2,
   };
   const rank = rankMap[aggregateStatus] || 1;
   const isErr = aggregateStatus === 'failed' || aggregateStatus === 'uncertain';
+  const isCancelled = aggregateStatus === 'cancelled';
 
   const ul = document.getElementById('printProgressSteps');
   ul.innerHTML = steps
@@ -1520,10 +1625,13 @@ function renderPrintProgress(order) {
       if (isErr && stepRank === 4) {
         cls = 'failed';
         iconHtml = '<span class="fw-bold flex-shrink-0">&#10005;</span>';
+      } else if (isCancelled && stepRank === 2) {
+        cls = 'failed';
+        iconHtml = '<span class="fw-bold flex-shrink-0">&#10005;</span>';
       } else if (stepRank < rank || (aggregateStatus === 'completed' && stepRank === 5)) {
         cls = 'done';
         iconHtml = '<span class="fw-bold flex-shrink-0">&#10003;</span>';
-      } else if (stepRank === rank) {
+      } else if (stepRank === rank && !isErr && !isCancelled) {
         cls = 'active';
         iconHtml = '<span class="spinner-border spinner-border-sm text-primary flex-shrink-0" role="status" aria-hidden="true"></span>';
       }
@@ -1536,6 +1644,10 @@ function renderPrintProgress(order) {
     errBox.textContent =
       failedJob?.error_message ||
       'Printer reported an issue or uncertain status. Please show your Order Barcode at the counter for immediate assistance.';
+    errBox.classList.remove('d-none');
+  } else if (isCancelled) {
+    errBox.textContent =
+      'This print order was cancelled or refunded. Please check with the shop counter if you need assistance.';
     errBox.classList.remove('d-none');
   } else {
     errBox.classList.add('d-none');
@@ -1552,6 +1664,10 @@ async function resetKioskForNextCustomer(triggerOrEvent) {
   if (triggerBtn) setBtnLoading(triggerBtn, true, 'Clearing...');
   stopKioskCashPolling();
   stopKioskUpiPolling();
+  if (state.pendingCapturePollTimer) {
+    clearInterval(state.pendingCapturePollTimer);
+    state.pendingCapturePollTimer = null;
+  }
   if (state.pollTimer) {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
@@ -1563,6 +1679,30 @@ async function resetKioskForNextCustomer(triggerOrEvent) {
   state.uploadedItems = [];
   state.activeItemIndex = 0;
   state.totalPages = 0;
+  state.config = {
+    colorMode: 'bw',
+    paperSize: 'A4',
+    sides: 'single',
+    copies: 1,
+    pageRangeSpec: 'all',
+    isCustomRange: false,
+  };
+  if (els.copiesInput) els.copiesInput.value = '1';
+  if (els.pageRangeInput) {
+    els.pageRangeInput.value = '';
+    els.pageRangeInput.classList.add('d-none');
+  }
+  const btnRangeAll = document.getElementById('btnRangeAll');
+  const btnRangeCustom = document.getElementById('btnRangeCustom');
+  if (btnRangeAll) btnRangeAll.className = 'btn btn-sm btn-primary fw-semibold flex-fill py-2';
+  if (btnRangeCustom) btnRangeCustom.className = 'btn btn-sm btn-outline-primary fw-semibold flex-fill py-2';
+  syncOptionButtons();
+  if (state.previewRenderTask) {
+    try {
+      state.previewRenderTask.cancel();
+    } catch { }
+    state.previewRenderTask = null;
+  }
   if (state.pdfDocProxy) {
     try {
       state.pdfDocProxy.destroy();
@@ -1645,8 +1785,8 @@ function resetIdleTimer() {
   els.idleCountdownBadge.classList.add('d-none');
   if (state.idleTimer) clearInterval(state.idleTimer);
   state.idleTimer = setInterval(() => {
-    // Only count down when customer has active state or completed receipt, and never while actively uploading
-    if (state.isUploading) return;
+    // Only count down when customer has active state or completed receipt, and never while uploading or paying
+    if (state.isUploading || state.isPaymentBusy) return;
     if (!state.orderUuid && !state.completedOrderId) return;
     state.idleSecondsLeft -= 1;
     if (state.idleSecondsLeft <= 20) {
@@ -1753,13 +1893,19 @@ function bindEvents() {
     refreshPrice();
   });
   document.getElementById('btnCopiesPlus').addEventListener('click', () => {
-    state.config.copies = Math.min(200, state.config.copies + 1);
+    const maxCopies = Math.max(1, Number(state.settings.max_copies || 200));
+    state.config.copies = Math.min(maxCopies, state.config.copies + 1);
     els.copiesInput.value = String(state.config.copies);
     refreshPrice();
   });
   els.copiesInput.addEventListener('input', () => {
-    const val = Math.max(1, Math.min(200, Number(els.copiesInput.value || 1)));
+    const maxCopies = Math.max(1, Number(state.settings.max_copies || 200));
+    const parsed = Math.trunc(Number(els.copiesInput.value || 1));
+    const val = Math.max(1, Math.min(maxCopies, Number.isFinite(parsed) ? parsed : 1));
     state.config.copies = val;
+    if (els.copiesInput.value !== '' && String(val) !== els.copiesInput.value) {
+      els.copiesInput.value = String(val);
+    }
     debouncedRefreshPrice(250);
   });
 

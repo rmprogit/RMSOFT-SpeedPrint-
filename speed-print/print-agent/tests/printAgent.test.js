@@ -817,3 +817,43 @@ test('Windows false WorkOffline handling, set_online script, and ignoreOfflineSt
   });
   assert.equal(trackRes.outcome, 'completed');
 });
+
+test('Full Audit: trackSpoolerCompletion rejects when printPromise rejects, and permanent 404 clears pending_ack state', async () => {
+  await assert.rejects(
+    () =>
+      trackSpoolerCompletion({
+        windowsPrinterName: 'Canon G3030 series HTTP',
+        printPromise: Promise.reject(new Error('SumatraPDF exited with code 1')),
+        postPrintGraceMs: 10,
+        pollIntervalMs: 5,
+        _getSpoolerJobs: async () => [],
+        _getSinglePrinterHealth: async () => ({ status: 'online', statusMessage: 'Ready' }),
+      }),
+    /SumatraPDF exited with code 1/
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-audit-404-'));
+  const statePath = path.join(tmpDir, 'agent-state.json');
+  const store = new StateStore(statePath);
+  store.setJobPhase(999, 'pending_ack', {
+    jobNumber: 'SP-999',
+    pendingStatusPayload: { status: 'completed' },
+  });
+  assert.ok(store.getJob(999));
+
+  const proc = new JobProcessor({
+    apiClient: {
+      updateJobStatus: async () => {
+        const err = new Error('Job not found');
+        err.status = 404;
+        throw err;
+      },
+    },
+    stateStore: store,
+    workDir: tmpDir,
+  });
+
+  await proc.retryPendingJobs();
+  assert.equal(store.getJob(999), null, 'Permanent 404 must clear pending_ack from stateStore');
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
