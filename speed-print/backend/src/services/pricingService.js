@@ -3,9 +3,22 @@ const { parsePageRange } = require('../utils/pageRange');
 const {
   parseDecimalToPaise,
   paiseToDecimalString,
+  parsePercentToBasisPoints,
   applyPercentagePaise,
   multiplyPaise,
 } = require('../utils/money');
+
+function backCalculateTaxablePaise(totalPaise, gstRatePercent, gstEnabled) {
+  if (!gstEnabled) return { taxablePaise: totalPaise, gstPaise: 0 };
+  const gstBps = BigInt(parsePercentToBasisPoints(gstRatePercent));
+  if (gstBps <= 0n) return { taxablePaise: totalPaise, gstPaise: 0 };
+  const num = BigInt(totalPaise) * 10000n;
+  const den = 10000n + gstBps;
+  const q = num / den;
+  const r = num % den;
+  const taxablePaise = Number(r * 2n >= den ? q + 1n : q);
+  return { taxablePaise, gstPaise: totalPaise - taxablePaise };
+}
 
 const PRICING_CACHE_TTL_MS = 60000;
 let matrixCache = { value: null, expiresAt: 0 };
@@ -52,12 +65,21 @@ async function getTaxAndOrderSettings() {
      WHERE setting_key IN ('gst_enabled', 'gst_rate_percent', 'global_min_order_amount', 'global_discount_percent', 'max_copies')`
   );
   const map = Object.fromEntries(rows.map((r) => [r.setting_key, r.setting_value]));
+  const safePercent = (raw, fallback) => {
+    const s = String(raw ?? fallback).trim();
+    return /^\d+(\.\d+)?$/.test(s) && Number(s) >= 0 && Number(s) <= 100 ? s : fallback;
+  };
+  const safeDecimal = (raw, fallback) => {
+    const s = String(raw ?? fallback).trim();
+    return /^\d+(\.\d+)?$/.test(s) && Number(s) >= 0 ? s : fallback;
+  };
+  const parsedMaxCopies = Number(map.max_copies ?? 200);
   const result = {
     gstEnabled: String(map.gst_enabled ?? 'true').toLowerCase() === 'true',
-    gstRatePercent: map.gst_rate_percent ?? '18.00',
-    globalMinOrderAmount: map.global_min_order_amount ?? '0.00',
-    globalDiscountPercent: map.global_discount_percent ?? '0.00',
-    maxCopies: Number(map.max_copies ?? 200),
+    gstRatePercent: safePercent(map.gst_rate_percent, '18.00'),
+    globalMinOrderAmount: safeDecimal(map.global_min_order_amount, '0.00'),
+    globalDiscountPercent: safePercent(map.global_discount_percent, '0.00'),
+    maxCopies: Number.isInteger(parsedMaxCopies) && parsedMaxCopies >= 1 && parsedMaxCopies <= 1000 ? parsedMaxCopies : 200,
   };
   if (process.env.NODE_ENV !== 'test') {
     taxSettingsCache = { value: result, expiresAt: Date.now() + PRICING_CACHE_TTL_MS };
@@ -83,12 +105,20 @@ function computePriceBreakdown({
   customUnitPrice = null,
   fixedAmount = null,
 }) {
-  if (!pricingRule || !pricingRule.is_active) {
+  const hasCustomUnit =
+    customUnitPrice !== null && customUnitPrice !== undefined && customUnitPrice !== '' && Number(customUnitPrice) > 0;
+  const hasFixedAmount =
+    fixedAmount !== null && fixedAmount !== undefined && fixedAmount !== '' && Number(fixedAmount) > 0;
+
+  if ((!pricingRule || !pricingRule.is_active) && !hasCustomUnit && !hasFixedAmount) {
     const err = new Error(`No active pricing rule configured for ${paperSize} / ${colorMode} / ${sides}`);
     err.statusCode = 400;
     err.code = 'PRICING_RULE_NOT_FOUND';
     throw err;
   }
+  const effectiveRule = pricingRule && pricingRule.is_active
+    ? pricingRule
+    : { pricing_unit: 'per_page', unit_price: hasCustomUnit ? customUnitPrice : '0.00', discount_percent: 0, min_order_amount: '0.00' };
 
   const maxCopies = Number(taxSettings?.maxCopies || 200);
   if (!Number.isInteger(copies) || copies < 1 || copies > maxCopies) {
@@ -113,22 +143,19 @@ function computePriceBreakdown({
   const totalPrintablePages = printablePagesPerCopy * copies;
   const totalPhysicalSheets = physicalSheetsPerCopy * copies;
 
-  const pricingUnit = pricingRule.pricing_unit; // 'per_page' | 'per_sheet'
+  const pricingUnit = effectiveRule.pricing_unit; // 'per_page' | 'per_sheet'
   const billableUnits = pricingUnit === 'per_sheet' ? totalPhysicalSheets : totalPrintablePages;
 
-  const hasCustomUnit =
-    customUnitPrice !== null && customUnitPrice !== undefined && customUnitPrice !== '';
-  const effectiveUnitPrice = hasCustomUnit ? customUnitPrice : pricingRule.unit_price;
+  const effectiveUnitPrice = hasCustomUnit ? customUnitPrice : effectiveRule.unit_price;
 
   const unitPricePaise = parseDecimalToPaise(effectiveUnitPrice);
   const gstEnabled = Boolean(taxSettings?.gstEnabled);
   const gstRatePercent = gstEnabled ? String(taxSettings?.gstRatePercent ?? '0.00') : '0.00';
 
-  if (fixedAmount !== null && fixedAmount !== undefined && fixedAmount !== '' && Number(fixedAmount) > 0) {
-    const totalPaise = parseDecimalToPaise(fixedAmount);
-    const gstBps = gstEnabled ? Math.round(Number(gstRatePercent) * 100) : 0;
-    const taxablePaise = gstBps > 0 ? Math.round((totalPaise * 10000) / (10000 + gstBps)) : totalPaise;
-    const gstPaise = totalPaise - taxablePaise;
+  if (hasFixedAmount) {
+    const perCopyFixedPaise = parseDecimalToPaise(fixedAmount);
+    const totalPaise = multiplyPaise(perCopyFixedPaise, copies);
+    const { taxablePaise, gstPaise } = backCalculateTaxablePaise(totalPaise, gstRatePercent, gstEnabled);
 
     return {
       totalPdfPages,
@@ -173,13 +200,13 @@ function computePriceBreakdown({
 
   const subtotalPaise = multiplyPaise(unitPricePaise, billableUnits);
 
-  const ruleDiscountNum = Number(pricingRule.discount_percent || 0);
+  const ruleDiscountNum = Number(effectiveRule.discount_percent || 0);
   const globalDiscountNum = Number(taxSettings?.globalDiscountPercent || 0);
   const effectiveDiscountPercent = Math.min(100, Math.max(0, ruleDiscountNum + globalDiscountNum)).toFixed(2);
   const discountPaise = applyPercentagePaise(subtotalPaise, effectiveDiscountPercent);
   const afterDiscountPaise = subtotalPaise - discountPaise;
 
-  const ruleMinPaise = parseDecimalToPaise(pricingRule.min_order_amount || '0.00');
+  const ruleMinPaise = parseDecimalToPaise(effectiveRule.min_order_amount || '0.00');
   const globalMinPaise = parseDecimalToPaise(taxSettings?.globalMinOrderAmount || '0.00');
   const effectiveMinOrderPaise = Math.max(ruleMinPaise, globalMinPaise);
   const minOrderAdjustmentPaise =
@@ -337,12 +364,20 @@ function computeMultiItemPriceBreakdown({
     throw err;
   }
 
-  if (!pricingRule || !pricingRule.is_active) {
+  const hasCustomUnit =
+    customUnitPrice !== null && customUnitPrice !== undefined && customUnitPrice !== '' && Number(customUnitPrice) > 0;
+  const hasFixedAmount =
+    fixedAmount !== null && fixedAmount !== undefined && fixedAmount !== '' && Number(fixedAmount) > 0;
+
+  if ((!pricingRule || !pricingRule.is_active) && !hasCustomUnit && !hasFixedAmount) {
     const err = new Error(`No active pricing rule configured for ${paperSize} / ${colorMode} / ${sides}`);
     err.statusCode = 400;
     err.code = 'PRICING_RULE_NOT_FOUND';
     throw err;
   }
+  const effectiveRule = pricingRule && pricingRule.is_active
+    ? pricingRule
+    : { pricing_unit: 'per_page', unit_price: hasCustomUnit ? customUnitPrice : '0.00', discount_percent: 0, min_order_amount: '0.00' };
 
   const maxCopies = Number(taxSettings?.maxCopies || 200);
   if (!Number.isInteger(copies) || copies < 1 || copies > maxCopies) {
@@ -352,10 +387,8 @@ function computeMultiItemPriceBreakdown({
     throw err;
   }
 
-  const pricingUnit = pricingRule.pricing_unit; // 'per_page' | 'per_sheet'
-  const hasCustomUnit =
-    customUnitPrice !== null && customUnitPrice !== undefined && customUnitPrice !== '';
-  const effectiveUnitPrice = hasCustomUnit ? customUnitPrice : pricingRule.unit_price;
+  const pricingUnit = effectiveRule.pricing_unit; // 'per_page' | 'per_sheet'
+  const effectiveUnitPrice = hasCustomUnit ? customUnitPrice : effectiveRule.unit_price;
   const unitPricePaise = parseDecimalToPaise(effectiveUnitPrice);
   const unitPriceStr = paiseToDecimalString(unitPricePaise);
 
@@ -412,15 +445,34 @@ function computeMultiItemPriceBreakdown({
   const gstEnabled = Boolean(taxSettings?.gstEnabled);
   const gstRatePercent = gstEnabled ? String(taxSettings?.gstRatePercent ?? '0.00') : '0.00';
 
-  if (fixedAmount !== null && fixedAmount !== undefined && fixedAmount !== '' && Number(fixedAmount) > 0) {
-    const totalPaise = parseDecimalToPaise(fixedAmount);
-    const gstBps = gstEnabled ? Math.round(Number(gstRatePercent) * 100) : 0;
-    const taxablePaise = gstBps > 0 ? Math.round((totalPaise * 10000) / (10000 + gstBps)) : totalPaise;
-    const gstPaise = totalPaise - taxablePaise;
+  if (hasFixedAmount) {
+    const perCopyFixedPaise = parseDecimalToPaise(fixedAmount);
+    const totalPaise = multiplyPaise(perCopyFixedPaise, copies);
+    const { taxablePaise, gstPaise } = backCalculateTaxablePaise(totalPaise, gstRatePercent, gstEnabled);
+
+    // Cumulative rounding guarantees every item share >= 0 and exact sum === taxablePaise
+    let allocated = 0;
+    let cumUnits = 0;
+    const reconciledBreakdowns = itemBreakdowns.map((ib, idx) => {
+      cumUnits += ib.billableUnits;
+      const targetCum =
+        idx === itemBreakdowns.length - 1
+          ? taxablePaise
+          : totalBillableUnits > 0
+            ? Math.round((taxablePaise * cumUnits) / totalBillableUnits)
+            : 0;
+      const share = Math.max(0, targetCum - allocated);
+      allocated += share;
+      return {
+        ...ib,
+        lineSubtotalPaise: share,
+        lineSubtotal: paiseToDecimalString(share),
+      };
+    });
 
     return {
       fileCount: items.length,
-      itemBreakdowns,
+      itemBreakdowns: reconciledBreakdowns,
       totalPdfPages,
       pageRangeSpec: 'all',
       selectedPages: [],
@@ -461,13 +513,13 @@ function computeMultiItemPriceBreakdown({
     };
   }
 
-  const ruleDiscountNum = Number(pricingRule.discount_percent || 0);
+  const ruleDiscountNum = Number(effectiveRule.discount_percent || 0);
   const globalDiscountNum = Number(taxSettings?.globalDiscountPercent || 0);
   const effectiveDiscountPercent = Math.min(100, Math.max(0, ruleDiscountNum + globalDiscountNum)).toFixed(2);
   const discountPaise = applyPercentagePaise(subtotalPaise, effectiveDiscountPercent);
   const afterDiscountPaise = subtotalPaise - discountPaise;
 
-  const ruleMinPaise = parseDecimalToPaise(pricingRule.min_order_amount || '0.00');
+  const ruleMinPaise = parseDecimalToPaise(effectiveRule.min_order_amount || '0.00');
   const globalMinPaise = parseDecimalToPaise(taxSettings?.globalMinOrderAmount || '0.00');
   const effectiveMinOrderPaise = Math.max(ruleMinPaise, globalMinPaise);
   const minOrderAdjustmentPaise =

@@ -19,7 +19,8 @@
           <span id="printerCountBadge" class="badge bg-light text-dark border fw-semibold">Loading...</span>
         </div>
         <div class="d-flex gap-2 flex-wrap">
-          <button id="btnDiscoverPrinters" type="button" class="btn btn-primary btn-sm fw-semibold">
+          <button id="btnDiscoverPrinters" type="button" class="btn btn-primary btn-sm fw-semibold perm-write"
+            data-req-perm="printers:write">
             Scan Windows Printers
           </button>
           <button id="btnOpenAddPrinter" type="button" class="btn btn-outline-secondary btn-sm fw-semibold perm-write"
@@ -88,7 +89,7 @@
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title fw-bold" id="printerModalTitle">Printer Setup</h5>
-          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
         </div>
         <form id="printerForm" class="modal-body">
           <input type="hidden" id="pId" />
@@ -152,6 +153,14 @@
               <div class="form-check">
                 <input id="pIsEnabled" type="checkbox" class="form-check-input" checked />
                 <label class="form-check-label small fw-semibold" for="pIsEnabled">Active</label>
+              </div>
+            </div>
+
+            <div class="col-12">
+              <div class="form-check bg-warning-subtle border border-warning-subtle rounded-3 px-3 py-2 ps-5">
+                <input id="pIgnoreOffline" type="checkbox" class="form-check-input" />
+                <label class="form-check-label small fw-bold text-dark" for="pIgnoreOffline">Force Online (Ignore Windows &ldquo;Work Offline&rdquo; Flag)</label>
+                <div class="form-text mt-0">Enable this if Test Print works on your printer, but Windows falsely shows it as Offline (common on Canon/Epson USB &amp; HTTP printers).</div>
               </div>
             </div>
           </div>
@@ -228,7 +237,7 @@
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title fw-bold">Live Print Queue</h5>
-          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
         </div>
         <div class="modal-body" id="spoolerModalBody"></div>
       </div>
@@ -241,7 +250,7 @@
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title fw-bold">Send Test Print</h5>
-          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
         </div>
         <form id="testPrintForm" class="modal-body">
           <input type="hidden" id="tpPrinterId" />
@@ -290,7 +299,7 @@
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title fw-bold">Connect Remote Counter PC</h5>
-          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
         </div>
         <form id="agentForm" class="modal-body">
           <div class="mb-2">

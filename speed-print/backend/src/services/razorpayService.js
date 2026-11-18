@@ -1,10 +1,39 @@
 const db = require('../config/database');
 const env = require('../config/env');
+const logger = require('../config/logger');
 const razorpayConfig = require('../config/razorpay');
 const { hmacSha256Hex, timingSafeEqualHex, decryptSecret, encryptSecret } = require('../utils/crypto');
 
+let lastRefreshedAt = 0;
+const RAZORPAY_REFRESH_TTL_MS = 60000;
+
 function getSettingsCryptoKey() {
-  return process.env.SETTINGS_ENCRYPTION_KEY || env.auth.cookieSecret;
+  if (env.auth.settingsEncryptionKey) {
+    return env.auth.settingsEncryptionKey;
+  }
+  return env.auth.cookieSecret;
+}
+
+function safeDecryptSetting(rawValue, settingKey) {
+  if (!rawValue) return '';
+  const primaryKey = getSettingsCryptoKey();
+  try {
+    return decryptSecret(rawValue, primaryKey);
+  } catch (err) {
+    // Allow seamless fallback to COOKIE_SECRET if SETTINGS_ENCRYPTION_KEY was recently added
+    if (env.auth.settingsEncryptionKey && env.auth.cookieSecret && primaryKey !== env.auth.cookieSecret) {
+      try {
+        return decryptSecret(rawValue, env.auth.cookieSecret);
+      } catch {
+        // Fall through to log warning
+      }
+    }
+    logger.warn('Failed to decrypt payment gateway setting from DB', {
+      settingKey,
+      error: err.message,
+    });
+    return '';
+  }
 }
 
 async function refreshRazorpayConfigFromDb() {
@@ -15,16 +44,23 @@ async function refreshRazorpayConfigFromDb() {
        WHERE setting_key IN ('razorpay_key_id', 'razorpay_key_secret_enc', 'razorpay_webhook_secret_enc')`
     );
     const map = Object.fromEntries(rows.map((r) => [r.setting_key, r.setting_value]));
-    const cryptoKey = getSettingsCryptoKey();
     razorpayConfig.setRuntimeCredentials({
       keyId: map.razorpay_key_id || '',
-      keySecret: map.razorpay_key_secret_enc ? decryptSecret(map.razorpay_key_secret_enc, cryptoKey) : '',
-      webhookSecret: map.razorpay_webhook_secret_enc
-        ? decryptSecret(map.razorpay_webhook_secret_enc, cryptoKey)
-        : '',
+      keySecret: safeDecryptSetting(map.razorpay_key_secret_enc, 'razorpay_key_secret_enc'),
+      webhookSecret: safeDecryptSetting(map.razorpay_webhook_secret_enc, 'razorpay_webhook_secret_enc'),
     });
-  } catch {
-    // Non-fatal in test mode or before DB initialization
+    lastRefreshedAt = Date.now();
+  } catch (err) {
+    if (!env.isTest) {
+      logger.warn('Failed to refresh Razorpay config from DB', { error: err.message });
+    }
+  }
+  return razorpayConfig.getEffectiveCredentials();
+}
+
+async function ensureFreshRazorpayConfig() {
+  if (!env.isTest && Date.now() - lastRefreshedAt > RAZORPAY_REFRESH_TTL_MS) {
+    await refreshRazorpayConfigFromDb();
   }
   return razorpayConfig.getEffectiveCredentials();
 }
@@ -96,6 +132,7 @@ function verifyWebhookSignature(rawBodyBuffer, signatureHeader) {
 }
 
 async function createRazorpayOrder({ amountPaise, currency = 'INR', receipt, notes = {} }) {
+  await ensureFreshRazorpayConfig();
   const client = razorpayConfig.getClient();
   return client.orders.create({
     amount: amountPaise,
@@ -106,16 +143,19 @@ async function createRazorpayOrder({ amountPaise, currency = 'INR', receipt, not
 }
 
 async function fetchPaymentDetails(razorpayPaymentId) {
+  await ensureFreshRazorpayConfig();
   const client = razorpayConfig.getClient();
   return client.payments.fetch(razorpayPaymentId);
 }
 
 async function fetchOrderPayments(razorpayOrderId) {
+  await ensureFreshRazorpayConfig();
   const client = razorpayConfig.getClient();
   return client.orders.fetchPayments(razorpayOrderId);
 }
 
 async function createRefund(razorpayPaymentId, { amountPaise, notes = {} }) {
+  await ensureFreshRazorpayConfig();
   const client = razorpayConfig.getClient();
   return client.payments.refund(razorpayPaymentId, {
     amount: amountPaise,
@@ -124,7 +164,7 @@ async function createRefund(razorpayPaymentId, { amountPaise, notes = {} }) {
 }
 
 async function testRazorpayConnection() {
-  const creds = razorpayConfig.getEffectiveCredentials();
+  const creds = await ensureFreshRazorpayConfig();
   if (!creds.keyId || !creds.keySecret) {
     return {
       ok: false,
@@ -160,6 +200,7 @@ async function testRazorpayConnection() {
 
 module.exports = {
   refreshRazorpayConfigFromDb,
+  ensureFreshRazorpayConfig,
   saveRazorpaySettingsToDb,
   getEffectiveKeyId,
   verifyCheckoutSignature,

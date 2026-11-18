@@ -1,6 +1,6 @@
 const db = require('../config/database');
-const { sha256Hex } = require('../utils/crypto');
-const { KIOSK_COOKIE } = require('../middleware/csrfMiddleware');
+const { sha256Hex, timingSafeEqualHex } = require('../utils/crypto');
+const { KIOSK_COOKIE, getSignedCookieValue } = require('../middleware/csrfMiddleware');
 const orderService = require('../services/orderService');
 const paymentService = require('../services/paymentService');
 const { generateOrderInvoicePdfBuffer } = require('../utils/invoicePdf');
@@ -8,17 +8,28 @@ const { generateOrderInvoicePdfBuffer } = require('../utils/invoicePdf');
 async function getOrder(req, res, next) {
   try {
     const { orderId } = req.params;
-    const kioskSessionId = req.headers['x-kiosk-session'] || req.cookies?.[KIOSK_COOKIE];
+    const kioskSessionId = req.headers['x-kiosk-session'] || getSignedCookieValue(req, KIOSK_COOKIE);
     const trackingToken = req.query.token || req.headers['x-tracking-token'] || null;
+    const sessionTokenHash = kioskSessionId ? sha256Hex(kioskSessionId) : null;
+    const trackingStr = trackingToken ? String(trackingToken) : null;
 
-    // If order is still pending, attempt safe payment reconciliation for delayed webhook cases
-    await paymentService.reconcileOrderPayment(orderId).catch(() => { });
-
-    const status = await orderService.getCustomerOrderStatus({
+    // Authorize caller FIRST before making any outbound Razorpay reconciliation call
+    let status = await orderService.getCustomerOrderStatus({
       orderIdentifier: orderId,
-      sessionTokenHash: kioskSessionId ? sha256Hex(kioskSessionId) : null,
-      trackingToken: trackingToken ? String(trackingToken) : null,
+      sessionTokenHash,
+      trackingToken: trackingStr,
     });
+
+    if (status.paymentStatus && !['paid', 'refunded'].includes(status.paymentStatus)) {
+      const reconciled = await paymentService.reconcileOrderPayment(status.orderUuid).catch(() => null);
+      if (reconciled) {
+        status = await orderService.getCustomerOrderStatus({
+          orderIdentifier: status.orderUuid,
+          sessionTokenHash,
+          trackingToken: trackingStr,
+        });
+      }
+    }
 
     return res.json(status);
   } catch (err) {
@@ -29,7 +40,7 @@ async function getOrder(req, res, next) {
 async function downloadInvoice(req, res, next) {
   try {
     const { orderId } = req.params;
-    const kioskSessionId = req.headers['x-kiosk-session'] || req.cookies?.[KIOSK_COOKIE];
+    const kioskSessionId = req.headers['x-kiosk-session'] || getSignedCookieValue(req, KIOSK_COOKIE);
     const trackingToken = req.query.token || null;
 
     const rows = await db.query(
@@ -48,8 +59,12 @@ async function downloadInvoice(req, res, next) {
     const order = rows[0];
 
     const isAdmin = Boolean(req.user);
-    const isSessionOwner = kioskSessionId && order.session_token_hash === sha256Hex(kioskSessionId);
-    const isTrackingOwner = trackingToken && order.tracking_token === trackingToken;
+    const isSessionOwner =
+      Boolean(kioskSessionId && order.session_token_hash) &&
+      timingSafeEqualHex(String(order.session_token_hash), sha256Hex(kioskSessionId));
+    const isTrackingOwner =
+      Boolean(trackingToken && order.tracking_token) &&
+      timingSafeEqualHex(String(order.tracking_token), String(trackingToken));
 
     if (!isAdmin && !isSessionOwner && !isTrackingOwner) {
       return res.status(403).json({ error: 'FORBIDDEN', message: 'Not authorized to download invoice' });
@@ -57,7 +72,10 @@ async function downloadInvoice(req, res, next) {
 
     const [items, payments, settingRows] = await Promise.all([
       db.query('SELECT * FROM print_order_items WHERE order_id = ?', [order.id]),
-      db.query('SELECT * FROM print_payments WHERE order_id = ? ORDER BY id DESC LIMIT 1', [order.id]),
+      db.query(
+        `SELECT * FROM print_payments WHERE order_id = ? ORDER BY (status = 'captured') DESC, id DESC LIMIT 1`,
+        [order.id]
+      ),
       db.query(
         `SELECT setting_key, setting_value FROM system_settings
          WHERE setting_key IN ('shop_name', 'shop_address', 'shop_gstin')`

@@ -17,14 +17,17 @@ function setRuntimeCredentials({ keyId = '', keySecret = '', webhookSecret = '' 
 }
 
 function getEffectiveCredentials() {
-  const keyId = runtimeOverride.keyId || env.razorpay.keyId || '';
-  const keySecret = runtimeOverride.keySecret || env.razorpay.keySecret || '';
-  const webhookSecret = runtimeOverride.webhookSecret || env.razorpay.webhookSecret || '';
+  const hasRuntimeOverride = Boolean(runtimeOverride.keyId);
+  const keyId = hasRuntimeOverride ? runtimeOverride.keyId : env.razorpay.keyId || '';
+  const keySecret = hasRuntimeOverride ? runtimeOverride.keySecret : env.razorpay.keySecret || '';
+  const webhookSecret = hasRuntimeOverride
+    ? runtimeOverride.webhookSecret
+    : runtimeOverride.webhookSecret || env.razorpay.webhookSecret || '';
   return {
     keyId,
     keySecret,
     webhookSecret,
-    source: runtimeOverride.keyId ? 'admin_settings' : env.razorpay.keyId ? 'env' : 'none',
+    source: hasRuntimeOverride ? 'admin_settings' : env.razorpay.keyId ? 'env' : 'none',
     mode: keyId.startsWith('rzp_live_') ? 'live' : keyId.startsWith('rzp_test_') ? 'test' : 'unconfigured',
   };
 }

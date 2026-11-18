@@ -13,7 +13,7 @@ const isTest = NODE_ENV === 'test';
 const isProd = NODE_ENV === 'production';
 const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
 
-function requireSecret(name, fallbackDevLabel) {
+function requireSecret(name) {
   const val = process.env[name];
   if (val && !val.startsWith('CHANGE_ME_') && val.length >= 24) {
     return val;
@@ -21,8 +21,8 @@ function requireSecret(name, fallbackDevLabel) {
   if (isProd) {
     throw new Error(`FATAL: Missing or insecure ${name} environment variable in production`);
   }
-  // Deterministic per-process ephemeral secret for local development / automated testing only
-  return crypto.createHash('sha256').update(`${fallbackDevLabel}:${process.pid}`).digest('hex');
+  // High-entropy ephemeral secret for local development / automated testing only
+  return crypto.randomBytes(32).toString('hex');
 }
 
 const rawStorageRoot = process.env.STORAGE_ROOT;
@@ -78,17 +78,22 @@ const env = {
       process.env.DB_SSL === 'true' ||
       (process.env.DB_SSL !== 'false' &&
         Boolean(process.env.DB_HOST && !['127.0.0.1', 'localhost'].includes(process.env.DB_HOST))),
-    sslRejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true',
+    sslRejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+    sslCa: process.env.DB_SSL_CA ? process.env.DB_SSL_CA.replace(/\\n/g, '\n') : '',
   },
 
   auth: {
-    jwtAccessSecret: requireSecret('JWT_ACCESS_SECRET', 'dev-jwt-access'),
-    jwtRefreshSecret: requireSecret('JWT_REFRESH_SECRET', 'dev-jwt-refresh'),
+    jwtAccessSecret: requireSecret('JWT_ACCESS_SECRET'),
+    jwtRefreshSecret: requireSecret('JWT_REFRESH_SECRET'),
     jwtExpiresIn: process.env.JWT_EXPIRES_IN || '8h',
-    cookieSecret: requireSecret('COOKIE_SECRET', 'dev-cookie'),
-    sessionSecret: requireSecret('SESSION_SECRET', 'dev-session'),
+    cookieSecret: requireSecret('COOKIE_SECRET'),
+    sessionSecret: requireSecret('SESSION_SECRET'),
+    settingsEncryptionKey: process.env.SETTINGS_ENCRYPTION_KEY || '',
     bcryptRounds: Number(process.env.BCRYPT_ROUNDS || (isTest ? 6 : 12)),
   },
+
+  cronSecret: process.env.CRON_SECRET || '',
+  shopTimezone: process.env.SHOP_TIMEZONE || 'Asia/Kolkata',
 
   razorpay: {
     keyId: process.env.RAZORPAY_KEY_ID || '',

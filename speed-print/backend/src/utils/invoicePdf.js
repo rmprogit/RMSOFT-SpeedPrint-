@@ -76,26 +76,42 @@ function generateOrderInvoicePdfBuffer({ order, items, payment, settings }) {
 
     doc.moveDown(1);
 
-    // Items table header
-    const tableTop = doc.y;
-    doc.fontSize(9.5).fillColor('#0f172a');
-    doc.text('Document & Print Spec', 42, tableTop, { width: 250 });
-    doc.text('Pages / Sheets', 300, tableTop, { width: 90, align: 'right' });
-    doc.text('Rate', 395, tableTop, { width: 65, align: 'right' });
-    doc.text('Amount', 465, tableTop, { width: 88, align: 'right' });
-    doc.moveDown(0.3);
-    doc.moveTo(42, doc.y).lineTo(553, doc.y).strokeColor('#94a3b8').stroke();
-    doc.moveDown(0.4);
+    // Items table header helper (also used on page breaks)
+    const drawItemsHeader = () => {
+      const tableTop = doc.y;
+      doc.fontSize(9.5).fillColor('#0f172a');
+      doc.text('Document & Print Spec', 42, tableTop, { width: 250 });
+      doc.text('Pages / Sheets', 300, tableTop, { width: 90, align: 'right' });
+      doc.text('Rate', 395, tableTop, { width: 65, align: 'right' });
+      doc.text('Amount', 465, tableTop, { width: 88, align: 'right' });
+      doc.y = tableTop + 14;
+      doc.moveTo(42, doc.y).lineTo(553, doc.y).strokeColor('#94a3b8').stroke();
+      doc.moveDown(0.4);
+    };
 
+    drawItemsHeader();
+
+    const pageBottom = doc.page.height - doc.page.margins.bottom - 20;
     for (const item of items) {
+      const spec = `${item.original_filename || 'document.pdf'}\n${String(item.color_mode || 'bw').toUpperCase()} | ${item.paper_size || 'A4'} | ${item.sides || 'single'} side | ${item.copies || 1} copy(s) | Pages: ${item.page_range_spec || 'all'}`;
+      doc.fontSize(9);
+      const specHeight = doc.heightOfString(spec, { width: 250 });
+      const rowHeight = Math.max(specHeight, 28) + 6;
+      if (doc.y + rowHeight > pageBottom) {
+        doc.addPage();
+        drawItemsHeader();
+      }
       const y = doc.y;
-      const spec = `${item.original_filename}\n${item.color_mode.toUpperCase()} | ${item.paper_size} | ${item.sides} side | ${item.copies} copy(s) | Pages: ${item.page_range_spec}`;
       doc.fontSize(9).fillColor('#334155').text(spec, 42, y, { width: 250 });
       const endY = doc.y;
       doc.text(`${item.printable_pages}p / ${item.physical_sheets}s`, 300, y, { width: 90, align: 'right' });
       doc.text(`INR ${item.unit_price}`, 395, y, { width: 65, align: 'right' });
       doc.text(`INR ${item.line_subtotal}`, 465, y, { width: 88, align: 'right' });
       doc.y = Math.max(endY, y + 28) + 6;
+    }
+
+    if (doc.y + 130 > pageBottom) {
+      doc.addPage();
     }
 
     doc.moveTo(42, doc.y).lineTo(553, doc.y).strokeColor('#cbd5e1').stroke();

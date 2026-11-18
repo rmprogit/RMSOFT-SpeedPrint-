@@ -27,7 +27,8 @@ function validatePrinterAndCapabilities(job, discoveredPrinters) {
     };
   }
 
-  if (matched.status !== 'online') {
+  const allowOfflineBypass = Boolean(instructions.ignoreOfflineStatus);
+  if (matched.status !== 'online' && !(allowOfflineBypass && matched.status === 'offline')) {
     return {
       ok: false,
       errorCode: `PRINTER_${matched.status.toUpperCase()}`,

@@ -28,7 +28,7 @@ test('retentionService.purgeOrderDocuments purges stored_documents and files whi
     return true;
   };
 
-  const originalPool = db.getPool();
+  const originalPool = null;
   db.setPool({
     execute: async (sql, params) => {
       executedSqls.push({ sql: String(sql), params });

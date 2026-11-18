@@ -16,6 +16,20 @@ const razorpayService = require('../services/razorpayService');
 const printBarcodeService = require('../services/printBarcodeService');
 const { logAdminActivity, logPrintEvent } = require('../services/auditService');
 const agentSocket = require('../ws/agentSocket');
+const { invalidateAgentAuthCache } = require('../middleware/agentAuthMiddleware');
+const { invalidateMaxPdfCache } = require('../middleware/uploadMiddleware');
+const { invalidatePublicSessionCache } = require('./customerController');
+
+function parsePositiveIntParam(raw, label = 'id') {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    const err = new Error(`Invalid ${label}`);
+    err.statusCode = 400;
+    err.code = 'INVALID_ID';
+    throw err;
+  }
+  return n;
+}
 
 function parseBoolInput(v, defaultVal = false) {
   if (typeof v === 'boolean') return v;
@@ -98,7 +112,8 @@ async function getDashboard(req, res, next) {
       db.query(
         `SELECT o.id, o.order_number, o.order_uuid, o.color_mode, o.paper_size, o.sides, o.copies,
                 o.printable_pages, o.total_amount, o.payment_status, o.order_status, o.created_at,
-                p.display_name AS printer_name
+                p.display_name AS printer_name,
+                (SELECT pay.method FROM print_payments pay WHERE pay.order_id = o.id ORDER BY (pay.status = 'captured') DESC, pay.id DESC LIMIT 1) AS payment_method
          FROM print_orders o
          LEFT JOIN printers p ON p.id = o.assigned_printer_id
          WHERE o.order_status NOT IN ('draft', 'cancelled')
@@ -106,7 +121,13 @@ async function getDashboard(req, res, next) {
          LIMIT 5`
       ),
       db.query(
-        `SELECT COUNT(*) AS cnt FROM print_payments WHERE method IN ('upi_counter', 'cash_counter') AND status = 'created'`
+        `SELECT COUNT(*) AS cnt
+         FROM print_payments
+         WHERE method IN ('upi_counter', 'cash_counter')
+           AND (
+             status = 'created'
+             OR (method = 'cash_counter' AND status = 'captured' AND JSON_EXTRACT(raw_payload_json, '$.counterCashConfirmed') = false)
+           )`
       ),
       db.query(
         `SELECT COUNT(*) AS total_barcodes,
@@ -119,7 +140,7 @@ async function getDashboard(req, res, next) {
       })),
     ]);
 
-    const creds = razorpayConfig.getEffectiveCredentials();
+    const creds = await razorpayService.ensureFreshRazorpayConfig();
     const mappedAgents = agents.map((a) => ({
       ...a,
       wsConnected: agentSocket.isAgentConnected(a.id),
@@ -147,7 +168,7 @@ async function getDashboard(req, res, next) {
         pendingCounterApprovals: Number(counterPendingAgg[0]?.cnt || 0),
         uncertainJobs: Number(jobAgg[0].uncertain_jobs || 0),
         failedJobs: Number(jobAgg[0].failed_jobs || 0),
-        connectedAgentsCount: mappedAgents.filter((a) => a.wsConnected).length,
+        connectedAgentsCount: mappedAgents.filter((a) => a.wsConnected || a.httpConnected).length,
         directSpoolerEnabled: Boolean(printSettings.directSpoolerEnabled),
         printExecutionMode: printSettings.printExecutionMode || 'hybrid',
         hostPlatform: process.platform,
@@ -165,18 +186,41 @@ async function getDashboard(req, res, next) {
 function normalizeDateQuery(val) {
   if (!val) return null;
   const s = String(val).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(s)) {
-    const [d, m, y] = s.split('/');
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+  let y;
+  let m;
+  let d;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    [y, m, d] = s.split('-').map(Number);
+  } else if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(s)) {
+    [d, m, y] = s.split('/').map(Number);
+  } else {
+    const err = new Error(`Invalid date format: "${s}". Expected YYYY-MM-DD.`);
+    err.statusCode = 400;
+    err.code = 'INVALID_DATE';
+    throw err;
   }
-  return s;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    y < 1970 ||
+    y > 2037 ||
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    const err = new Error(`Invalid calendar date: "${s}".`);
+    err.statusCode = 400;
+    err.code = 'INVALID_DATE';
+    throw err;
+  }
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
 async function listOrders(req, res, next) {
   try {
-    const page = Math.max(1, Number(req.query.page || 1));
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 20)));
+    const rawPage = Number.parseInt(String(req.query.page ?? '1'), 10);
+    const rawLimit = Number.parseInt(String(req.query.limit ?? '20'), 10);
+    const page = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
+    const limit = Number.isInteger(rawLimit) && rawLimit >= 1 ? Math.min(100, rawLimit) : 20;
     const offset = (page - 1) * limit;
 
     const conditions = ["o.order_status != 'draft'"];
@@ -217,7 +261,7 @@ async function listOrders(req, res, next) {
           "(o.order_status = 'queued' OR EXISTS (SELECT 1 FROM print_jobs pj WHERE pj.order_id = o.id AND pj.status IN ('pending', 'claimed', 'downloading', 'spooling', 'queued')))"
         );
       } else if (os === 'awaiting_payment') {
-        conditions.push("(o.order_status IN ('awaiting_payment', 'draft') OR o.payment_status = 'pending')");
+        conditions.push("(o.order_status IN ('awaiting_payment', 'draft') OR (o.payment_status = 'pending' AND o.order_status != 'cancelled'))");
       } else if (os === 'completed') {
         conditions.push("o.order_status = 'completed'");
       } else {
@@ -364,7 +408,7 @@ async function recoverJob(req, res, next) {
   try {
     const body = recoverSchema.parse(req.body);
     const result = await orderService.recoverUncertainJob({
-      jobId: Number(req.params.jobId),
+      jobId: parsePositiveIntParam(req.params.jobId, 'jobId'),
       action: body.action,
       note: body.note,
       adminUserId: req.user.id,
@@ -503,7 +547,7 @@ async function discoverPrinters(req, res, next) {
 
 async function getPrinterSpooler(req, res, next) {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntParam(req.params.id, 'id');
     const rows = await db.query('SELECT * FROM printers WHERE id = ? LIMIT 1', [id]);
     if (rows.length === 0) {
       return res.status(404).json({ error: 'PRINTER_NOT_FOUND', message: 'Printer not found' });
@@ -578,7 +622,7 @@ async function getPrinterSpooler(req, res, next) {
 }
 
 const spoolerActionSchema = z.object({
-  action: z.enum(['pause', 'resume', 'purge', 'cancel_job', 'set_defaults']),
+  action: z.enum(['pause', 'resume', 'set_online', 'purge', 'cancel_job', 'set_defaults']),
   spoolerJobId: z.number().int().positive().optional(),
   defaults: z
     .object({
@@ -591,7 +635,7 @@ const spoolerActionSchema = z.object({
 
 async function controlPrinterSpooler(req, res, next) {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntParam(req.params.id, 'printerId');
     const body = spoolerActionSchema.parse(req.body);
     const rows = await db.query('SELECT * FROM printers WHERE id = ? LIMIT 1', [id]);
     if (rows.length === 0) {
@@ -613,13 +657,64 @@ async function controlPrinterSpooler(req, res, next) {
         },
         10000
       );
-    } else {
+    } else if (process.platform === 'win32') {
       result = await localPrinterService.controlWindowsPrinter({
         windowsPrinterName: printer.windows_printer_name,
         action: body.action,
         spoolerJobId: body.spoolerJobId,
         defaults: body.defaults,
       });
+    } else {
+      // HTTP poll fallback for serverless deployments (e.g., Vercel) where WebSockets are unavailable
+      const activeAgents = await db.query(
+        `SELECT id, agent_name, status, is_paused, last_heartbeat_at
+         FROM printer_agents
+         WHERE status = 'active' AND is_paused = 0
+         ORDER BY last_heartbeat_at DESC LIMIT 5`
+      );
+      const httpAgent = activeAgents.find((a) => isHttpAgentOnline(a));
+      if (!httpAgent) {
+        return res.status(503).json({
+          error: 'NO_AGENT_CONNECTED',
+          message: 'No active Print Agent connected (WebSocket or HTTP) and host is not Windows.',
+        });
+      }
+      const cmd = {
+        id: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        agentId: httpAgent.id,
+        type: 'command:spooler_action',
+        payload: {
+          windowsPrinterName: printer.windows_printer_name,
+          action: body.action,
+          spoolerJobId: body.spoolerJobId,
+          defaults: body.defaults,
+        },
+        createdAt: new Date().toISOString(),
+      };
+      await db.withTransaction(async (conn) => {
+        const [existingRows] = await conn.execute(
+          `SELECT setting_value FROM system_settings WHERE setting_key = 'pending_agent_commands' FOR UPDATE`
+        );
+        let list = [];
+        if (existingRows.length > 0 && existingRows[0].setting_value) {
+          try {
+            const parsed = JSON.parse(existingRows[0].setting_value);
+            if (Array.isArray(parsed)) list = parsed;
+          } catch {
+            list = [];
+          }
+        }
+        const cutoff = Date.now() - 5 * 60 * 1000;
+        list = list.filter((c) => new Date(c.createdAt || 0).getTime() >= cutoff).slice(-19);
+        list.push(cmd);
+        await conn.execute(
+          `INSERT INTO system_settings(setting_key, setting_value, value_type, description, is_public)
+           VALUES('pending_agent_commands', ?, 'json', 'Pending HTTP poll commands for counter print agents', 0)
+           ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
+          [JSON.stringify(list)]
+        );
+      });
+      result = { ok: true, queuedViaHttpAgent: true, agentId: httpAgent.id, action: body.action };
     }
 
     if (body.action === 'pause') {
@@ -627,11 +722,18 @@ async function controlPrinterSpooler(req, res, next) {
         `UPDATE printers SET status = 'paused', status_message = 'Paused via Admin Spooler Control' WHERE id = ? `,
         [id]
       );
-    } else if (body.action === 'resume') {
+      invalidatePublicSessionCache();
+    } else if (body.action === 'resume' || body.action === 'set_online') {
       await db.query(
-        `UPDATE printers SET status = 'online', status_message = 'Resumed via Admin Spooler Control' WHERE id = ? `,
-        [id]
+        `UPDATE printers SET status = 'online', status_message = ? WHERE id = ? `,
+        [
+          body.action === 'set_online'
+            ? 'Online (Cleared Work Offline via Admin)'
+            : 'Resumed via Admin Spooler Control',
+          id,
+        ]
       );
+      invalidatePublicSessionCache();
     }
 
     await logPrintEvent({
@@ -667,6 +769,7 @@ const printProfileSchema = z
     collate: z.boolean().optional(),
     dpiQuality: z.string().trim().max(32).optional().or(z.literal('')),
     maxPagesPerJob: z.number().int().min(1).max(2000).optional().nullable(),
+    ignoreOfflineStatus: z.boolean().optional(),
     notes: z.string().trim().max(255).optional().or(z.literal('')),
   })
   .optional()
@@ -675,7 +778,12 @@ const printProfileSchema = z
 const printerSchema = z.object({
   printerCode: z.string().trim().min(2).max(40),
   displayName: z.string().trim().min(2).max(120),
-  windowsPrinterName: z.string().trim().min(2).max(200),
+  windowsPrinterName: z
+    .string()
+    .trim()
+    .min(2)
+    .max(200)
+    .regex(/^[^\r\n\0`$|;&<>"]+$/, 'Printer name contains forbidden shell metacharacters'),
   driverName: z.string().trim().max(200).optional().nullable(),
   portName: z.string().trim().max(120).optional().nullable(),
   printerType: z.enum(['bw', 'color', 'all']),
@@ -696,11 +804,15 @@ async function createPrinter(req, res, next) {
       if (body.isDefault) {
         await conn.execute(`UPDATE printers SET is_default = 0 WHERE printer_type = ? `, [body.printerType]);
       }
+      const initialStatus = body.printProfile?.ignoreOfflineStatus ? 'online' : 'unknown';
+      const initialStatusMessage = body.printProfile?.ignoreOfflineStatus
+        ? 'Ready (Windows offline check bypassed)'
+        : null;
       const [result] = await conn.execute(
         `INSERT INTO printers
         (printer_code, display_name, windows_printer_name, driver_name, port_name, printer_type,
-          supports_color, supports_duplex, supported_paper_sizes, capabilities_json, is_enabled, is_default)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          supports_color, supports_duplex, supported_paper_sizes, capabilities_json, status, status_message, is_enabled, is_default)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           body.printerCode,
           body.displayName,
@@ -712,12 +824,16 @@ async function createPrinter(req, res, next) {
           body.supportsDuplex ? 1 : 0,
           JSON.stringify(body.supportedPaperSizes),
           capabilities ? JSON.stringify(capabilities) : null,
+          initialStatus,
+          initialStatusMessage,
           body.isEnabled ? 1 : 0,
           body.isDefault ? 1 : 0,
         ]
       );
       return result.insertId;
     });
+
+    invalidatePublicSessionCache();
 
     await logAdminActivity({
       userId: req.user.id,
@@ -737,7 +853,7 @@ async function createPrinter(req, res, next) {
 
 async function updatePrinter(req, res, next) {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntParam(req.params.id, 'id');
     const body = printerSchema.partial().parse(req.body);
     const existing = await db.query('SELECT * FROM printers WHERE id = ? LIMIT 1', [id]);
     if (existing.length === 0) {
@@ -753,6 +869,14 @@ async function updatePrinter(req, res, next) {
       };
     }
 
+    const shouldPromoteOnline =
+      Boolean(nextCaps?.printProfile?.ignoreOfflineStatus) &&
+      (cur.status === 'offline' || cur.status === 'unknown');
+    const nextStatus = shouldPromoteOnline ? 'online' : cur.status;
+    const nextStatusMessage = shouldPromoteOnline
+      ? 'Ready (Windows offline check bypassed)'
+      : cur.status_message;
+
     await db.withTransaction(async (conn) => {
       if (body.isDefault === true) {
         await conn.execute(`UPDATE printers SET is_default = 0 WHERE printer_type = ? AND id != ? `, [nextType, id]);
@@ -761,7 +885,7 @@ async function updatePrinter(req, res, next) {
         `UPDATE printers
          SET printer_code = ?, display_name = ?, windows_printer_name = ?, driver_name = ?, port_name = ?,
       printer_type = ?, supports_color = ?, supports_duplex = ?,
-      supported_paper_sizes = ?, capabilities_json = ?, is_enabled = ?, is_default = ?
+      supported_paper_sizes = ?, capabilities_json = ?, status = ?, status_message = ?, is_enabled = ?, is_default = ?
         WHERE id = ? `,
         [
           body.printerCode ?? cur.printer_code,
@@ -774,12 +898,16 @@ async function updatePrinter(req, res, next) {
           body.supportsDuplex !== undefined ? (body.supportsDuplex ? 1 : 0) : cur.supports_duplex ? 1 : 0,
           body.supportedPaperSizes ? JSON.stringify(body.supportedPaperSizes) : JSON.stringify(cur.supported_paper_sizes),
           Object.keys(nextCaps).length > 0 ? JSON.stringify(nextCaps) : null,
+          nextStatus,
+          nextStatusMessage,
           body.isEnabled !== undefined ? (body.isEnabled ? 1 : 0) : cur.is_enabled ? 1 : 0,
           body.isDefault !== undefined ? (body.isDefault ? 1 : 0) : cur.is_default ? 1 : 0,
           id,
         ]
       );
     });
+
+    invalidatePublicSessionCache();
 
     await logAdminActivity({
       userId: req.user.id,
@@ -799,7 +927,7 @@ async function updatePrinter(req, res, next) {
 
 async function deletePrinter(req, res, next) {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntParam(req.params.id, 'id');
     const activeJobs = await db.query(
       `SELECT COUNT(*) AS cnt FROM print_jobs WHERE printer_id = ? AND status IN('pending', 'claimed', 'downloading', 'spooling', 'printing')`,
       [id]
@@ -834,6 +962,7 @@ async function deletePrinter(req, res, next) {
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
     });
+    invalidatePublicSessionCache();
     return res.json({ ok: true });
   } catch (err) {
     return next(err);
@@ -861,9 +990,12 @@ async function testPrinter(req, res, next) {
       directSpoolerEnabled: false,
     }));
 
+    const resolvedTestColorMode =
+      body.colorMode ||
+      (printer.printer_type === 'color' || (printer.printer_type === 'all' && printer.supports_color) ? 'color' : 'bw');
     const testOptions = {
       paperSize: body.paperSize || 'A4',
-      colorMode: body.colorMode || printer.printer_type,
+      colorMode: resolvedTestColorMode,
       sides: body.sides || 'single',
       scaling: body.scaling || printer.capabilities_json?.printProfile?.scaling || 'fit',
     };
@@ -872,7 +1004,29 @@ async function testPrinter(req, res, next) {
     const useAgentFirst = printSettings.printExecutionMode !== 'direct_local' && connectedIds.length > 0;
 
     if (useAgentFirst) {
-      const sentCount = agentSocket.sendCommandToAgents({
+      // Target the specific WS agent hosting this printer if known, otherwise broadcast
+      let targetWsAgentId = null;
+      if (connectedIds.length > 1) {
+        const wsAgentRows = await db.query(
+          `SELECT id, discovered_printers_json FROM printer_agents WHERE id IN (${connectedIds.map(() => '?').join(',')})`,
+          connectedIds
+        );
+        const targetWinLower = String(printer.windows_printer_name || '').trim().toLowerCase();
+        for (const row of wsAgentRows) {
+          let list = row.discovered_printers_json;
+          if (typeof list === 'string') {
+            try { list = JSON.parse(list); } catch { list = []; }
+          }
+          if (Array.isArray(list) && list.some((dp) => String(dp?.windowsPrinterName || '').trim().toLowerCase() === targetWinLower)) {
+            targetWsAgentId = row.id;
+            break;
+          }
+        }
+      } else if (connectedIds.length === 1) {
+        targetWsAgentId = connectedIds[0];
+      }
+
+      const cmdMsg = {
         type: 'command:test_print',
         payload: {
           printerId: printer.id,
@@ -880,7 +1034,10 @@ async function testPrinter(req, res, next) {
           requestedBy: req.user.email,
           testOptions,
         },
-      });
+      };
+      const sentCount = targetWsAgentId
+        ? (agentSocket.sendToAgent(targetWsAgentId, cmdMsg) ? 1 : 0)
+        : agentSocket.sendCommandToAgents(cmdMsg);
       await logPrintEvent({
         printerId: printer.id,
         eventType: 'TEST_PRINT_REQUESTED',
@@ -1074,7 +1231,12 @@ async function listAgents(req, res, next) {
 }
 
 const registerAgentSchema = z.object({
-  agentCode: z.string().trim().min(2).max(64),
+  agentCode: z
+    .string()
+    .trim()
+    .min(2)
+    .max(64)
+    .regex(/^[A-Za-z0-9._-]+$/, 'Agent code may only contain letters, digits, dots, underscores, and hyphens'),
   agentName: z.string().trim().min(2).max(120),
 });
 
@@ -1115,19 +1277,22 @@ async function registerAgent(req, res, next) {
 
 async function setAgentState(req, res, next) {
   try {
-    const agentId = Number(req.params.id);
+    const agentId = parsePositiveIntParam(req.params.id, 'agentId');
     const mode = req.params.action; // 'pause' | 'resume' | 'revoke'
     if (mode === 'pause') {
       await db.query(`UPDATE printer_agents SET is_paused = 1, status = 'paused' WHERE id = ? AND status != 'revoked'`, [agentId]);
+      invalidateAgentAuthCache(agentId);
       agentSocket.sendToAgent(agentId, { type: 'command:pause' });
     } else if (mode === 'resume') {
       await db.query(`UPDATE printer_agents SET is_paused = 0, status = 'active' WHERE id = ? AND status != 'revoked'`, [agentId]);
+      invalidateAgentAuthCache(agentId);
       agentSocket.sendToAgent(agentId, { type: 'command:resume' });
     } else if (mode === 'revoke') {
       await db.query(
         `UPDATE printer_agents SET status = 'revoked', revoked_at = NOW(), revoked_by = ? WHERE id = ? `,
         [req.user.id, agentId]
       );
+      invalidateAgentAuthCache(agentId);
       agentSocket.disconnectAgent(agentId);
     } else {
       return res.status(400).json({ error: 'INVALID_ACTION', message: 'Invalid agent action' });
@@ -1135,7 +1300,7 @@ async function setAgentState(req, res, next) {
 
     await logAdminActivity({
       userId: req.user.id,
-      action: `AGENT_${mode.toUpperCase()} `,
+      action: `AGENT_${mode.toUpperCase()}`,
       entityType: 'printer_agent',
       entityId: agentId,
       ipAddress: req.ip,
@@ -1164,7 +1329,7 @@ async function getPricingAndSettings(req, res, next) {
          ORDER BY id`
       ),
     ]);
-    const creds = razorpayConfig.getEffectiveCredentials();
+    const creds = await razorpayService.ensureFreshRazorpayConfig();
     return res.json({
       pricing,
       settings,
@@ -1182,14 +1347,23 @@ async function getPricingAndSettings(req, res, next) {
   }
 }
 
+const priceDecimalSchema = z
+  .string()
+  .regex(/^\d+(\.\d{1,2})?$/)
+  .refine((v) => Number(v) <= 99999999.99, 'Amount exceeds maximum allowed value');
+const discountDecimalSchema = z
+  .string()
+  .regex(/^\d+(\.\d{1,2})?$/)
+  .refine((v) => Number(v) <= 100, 'Discount percent cannot exceed 100');
+
 const createPricingSchema = z.object({
   colorMode: z.enum(['bw', 'color']),
   sides: z.enum(['single', 'double']),
   paperSize: z.enum(['A4', 'A3', 'Letter']),
   pricingUnit: z.enum(['per_page', 'per_sheet']),
-  unitPrice: z.string().regex(/^\d+(\.\d{1,2})?$/),
-  minOrderAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).default('0.00'),
-  discountPercent: z.string().regex(/^\d+(\.\d{1,2})?$/).default('0.00'),
+  unitPrice: priceDecimalSchema,
+  minOrderAmount: priceDecimalSchema.default('0.00'),
+  discountPercent: discountDecimalSchema.default('0.00'),
   isActive: z.boolean().default(true),
 });
 
@@ -1241,17 +1415,17 @@ async function createPricingRule(req, res, next) {
 
 const updatePricingSchema = z.object({
   pricingUnit: z.enum(['per_page', 'per_sheet']),
-  unitPrice: z.string().regex(/^\d+(\.\d{1,2})?$/),
-  minOrderAmount: z.string().regex(/^\d+(\.\d{1,2})?$/),
-  discountPercent: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  unitPrice: priceDecimalSchema,
+  minOrderAmount: priceDecimalSchema,
+  discountPercent: discountDecimalSchema,
   isActive: z.boolean(),
 });
 
 async function updatePricingRule(req, res, next) {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntParam(req.params.id, 'id');
     const body = updatePricingSchema.parse(req.body);
-    await db.query(
+    const updRes = await db.query(
       `UPDATE print_pricing
        SET pricing_unit = ?, unit_price = ?, min_order_amount = ?, discount_percent = ?, is_active = ?, updated_by = ?
       WHERE id = ? `,
@@ -1265,6 +1439,9 @@ async function updatePricingRule(req, res, next) {
         id,
       ]
     );
+    if (!updRes || updRes.affectedRows === 0) {
+      return res.status(404).json({ error: 'PRICING_RULE_NOT_FOUND', message: 'Pricing rule not found' });
+    }
     await logAdminActivity({
       userId: req.user.id,
       action: 'PRICING_UPDATED',
@@ -1323,10 +1500,74 @@ async function bulkUpdatePricing(req, res, next) {
   }
 }
 
+const boolLike = z.union([z.boolean(), z.enum(['true', 'false'])]).transform((v) => String(v === true || v === 'true'));
+const percentLike = z.coerce.number().min(0).max(100).transform((v) => v.toFixed(2));
+const moneyLike = z.coerce.number().min(0).max(100000).transform((v) => v.toFixed(2));
+const intRange = (min, max) => z.coerce.number().int().min(min).max(max).transform((v) => String(v));
+
+// Strict per-key typed schema (NOTE: sumatra_pdf_path is intentionally NOT web-editable to prevent RCE)
+const systemSettingsUpdateSchema = z
+  .object({
+    shop_name: z.string().trim().min(1).max(120).optional(),
+    shop_tagline: z.string().trim().max(200).optional(),
+    shop_gstin: z.string().trim().max(32).optional(),
+    shop_address: z.string().trim().max(300).optional(),
+    gst_enabled: boolLike.optional(),
+    gst_rate_percent: percentLike.optional(),
+    global_min_order_amount: moneyLike.optional(),
+    global_discount_percent: percentLike.optional(),
+    kiosk_idle_timeout_seconds: intRange(15, 3600).optional(),
+    max_pdf_size_mb: intRange(1, 200).optional(),
+    max_copies: intRange(1, 500).optional(),
+    unpaid_retention_minutes: intRange(5, 10080).optional(),
+    paid_retention_hours: intRange(1, 720).optional(),
+    print_execution_mode: z.enum(['agent_only', 'hybrid', 'direct_local']).optional(),
+    direct_spooler_enabled: boolLike.optional(),
+    default_print_scaling: z.enum(['fit', 'shrink', 'noscale']).optional(),
+    default_print_orientation: z.enum(['auto', 'portrait', 'landscape']).optional(),
+    default_duplex_binding: z.enum(['duplexlong', 'duplexshort']).optional(),
+    spool_timeout_seconds: intRange(30, 600).optional(),
+    auto_discover_printers: boolLike.optional(),
+    cash_counter_enabled: boolLike.optional(),
+    cash_counter_auto_print: boolLike.optional(),
+    upi_fallback_enabled: boolLike.optional(),
+    upi_vpa: z.string().trim().max(120).optional(),
+    upi_merchant_name: z.string().trim().max(120).optional(),
+  })
+  .strict();
+
 async function updateSystemSettings(req, res, next) {
   try {
-    const updates = z.record(z.union([z.string(), z.number(), z.boolean()])).parse(req.body);
-    const allowedKeys = new Set([
+    // Strip unknown/disallowed keys (like sumatra_pdf_path) before strict typed validation
+    const raw = req.body && typeof req.body === 'object' ? req.body : {};
+    const filtered = {};
+    for (const key of Object.keys(systemSettingsUpdateSchema.shape)) {
+      if (Object.prototype.hasOwnProperty.call(raw, key) && raw[key] !== undefined) {
+        filtered[key] = raw[key];
+      }
+    }
+    const updates = systemSettingsUpdateSchema.parse(filtered);
+    const settingUpdateTasks = [];
+    const booleanSettingKeys = new Set([
+      'gst_enabled',
+      'direct_spooler_enabled',
+      'auto_discover_printers',
+      'cash_counter_enabled',
+      'cash_counter_auto_print',
+      'upi_fallback_enabled',
+    ]);
+    const numberSettingKeys = new Set([
+      'gst_rate_percent',
+      'global_min_order_amount',
+      'global_discount_percent',
+      'kiosk_idle_timeout_seconds',
+      'max_pdf_size_mb',
+      'max_copies',
+      'unpaid_retention_minutes',
+      'paid_retention_hours',
+      'spool_timeout_seconds',
+    ]);
+    const publicSettingKeys = new Set([
       'shop_name',
       'shop_tagline',
       'shop_gstin',
@@ -1338,28 +1579,21 @@ async function updateSystemSettings(req, res, next) {
       'kiosk_idle_timeout_seconds',
       'max_pdf_size_mb',
       'max_copies',
-      'unpaid_retention_minutes',
-      'paid_retention_hours',
-      'print_execution_mode',
-      'direct_spooler_enabled',
-      'sumatra_pdf_path',
-      'default_print_scaling',
-      'default_print_orientation',
-      'default_duplex_binding',
-      'spool_timeout_seconds',
-      'auto_discover_printers',
       'cash_counter_enabled',
+      'cash_counter_auto_print',
       'upi_fallback_enabled',
       'upi_vpa',
       'upi_merchant_name',
     ]);
-    const settingUpdateTasks = [];
     for (const [k, v] of Object.entries(updates)) {
-      if (!allowedKeys.has(k)) continue;
+      const valueType = booleanSettingKeys.has(k) ? 'boolean' : numberSettingKeys.has(k) ? 'number' : 'string';
+      const isPublic = publicSettingKeys.has(k) ? 1 : 0;
       settingUpdateTasks.push(
         db.query(
-          `UPDATE system_settings SET setting_value = ?, updated_by = ? WHERE setting_key = ? `,
-          [String(v), req.user.id, k]
+          `INSERT INTO system_settings (setting_key, setting_value, value_type, is_public, updated_by)
+           VALUES (?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_by = VALUES(updated_by)`,
+          [k, String(v), valueType, isPublic, req.user.id]
         )
       );
     }
@@ -1367,6 +1601,8 @@ async function updateSystemSettings(req, res, next) {
       await Promise.all(settingUpdateTasks);
     }
     pricingService.invalidatePricingCache();
+    invalidatePublicSessionCache();
+    invalidateMaxPdfCache();
     await logAdminActivity({
       userId: req.user.id,
       action: 'SETTINGS_UPDATED',
@@ -1426,8 +1662,31 @@ async function createBarcode(req, res, next) {
     const raw = req.body || {};
     let parsedPrintOptions = {};
     if (raw.printOptions) {
-      parsedPrintOptions =
-        typeof raw.printOptions === 'string' ? JSON.parse(raw.printOptions) : raw.printOptions;
+      if (typeof raw.printOptions === 'string') {
+        try {
+          parsedPrintOptions = JSON.parse(raw.printOptions);
+        } catch {
+          const err = new Error('Invalid JSON in printOptions');
+          err.statusCode = 400;
+          err.code = 'INVALID_PRINT_OPTIONS';
+          throw err;
+        }
+      } else {
+        parsedPrintOptions = raw.printOptions;
+      }
+    }
+
+    let normalizedExpiresAt = null;
+    if (raw.expiresAt && String(raw.expiresAt).trim() !== '') {
+      const expStr = String(raw.expiresAt).trim();
+      const parsedDate = new Date(expStr);
+      if (Number.isNaN(parsedDate.getTime())) {
+        const err = new Error('Invalid expiresAt date/time format');
+        err.statusCode = 400;
+        err.code = 'INVALID_EXPIRES_AT';
+        throw err;
+      }
+      normalizedExpiresAt = parsedDate.toISOString().slice(0, 19).replace('T', ' ');
     }
 
     const customUnitPrice = parseOptionalPrice(raw.customUnitPrice);
@@ -1461,7 +1720,7 @@ async function createBarcode(req, res, next) {
       fixedAmount,
       autoPrintOnPay: parseBoolInput(raw.autoPrintOnPay, true),
       maxUses: parseOptionalInt(raw.maxUses),
-      expiresAt: raw.expiresAt ? String(raw.expiresAt).trim() : null,
+      expiresAt: normalizedExpiresAt,
       printOptions: parsedPrintOptions,
     });
 
@@ -1495,7 +1754,7 @@ const updateBarcodeSchema = z.object({
 
 async function updateBarcode(req, res, next) {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntParam(req.params.id, 'id');
     const body = updateBarcodeSchema.parse(req.body);
     const existing = await db.query('SELECT * FROM print_barcodes WHERE id = ? LIMIT 1', [id]);
     if (existing.length === 0) {
@@ -1520,7 +1779,11 @@ async function updateBarcode(req, res, next) {
         body.autoPrintOnPay !== undefined ? (body.autoPrintOnPay ? 1 : 0) : cur.auto_print_on_pay,
         body.customUnitPrice !== undefined ? body.customUnitPrice : cur.custom_unit_price,
         body.fixedAmount !== undefined ? body.fixedAmount : cur.fixed_amount,
-        body.maxUses !== undefined ? body.maxUses : cur.max_uses,
+        cur.barcode_type === 'preloaded_job'
+          ? 1
+          : body.maxUses !== undefined
+            ? body.maxUses
+            : cur.max_uses,
         id,
       ]
     );
@@ -1544,7 +1807,7 @@ async function updateBarcode(req, res, next) {
 
 async function deleteBarcode(req, res, next) {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntParam(req.params.id, 'id');
     const existing = await db.query('SELECT * FROM print_barcodes WHERE id = ? LIMIT 1', [id]);
     if (existing.length === 0) {
       return res.status(404).json({ error: 'BARCODE_NOT_FOUND', message: 'Barcode not found' });
@@ -1570,7 +1833,7 @@ async function deleteBarcode(req, res, next) {
 
 async function getPaymentGatewaySettings(req, res, next) {
   try {
-    const creds = razorpayConfig.getEffectiveCredentials();
+    const creds = await razorpayService.ensureFreshRazorpayConfig();
     const rows = await db.query(
       `SELECT setting_key, setting_value
        FROM system_settings
@@ -1585,7 +1848,7 @@ async function getPaymentGatewaySettings(req, res, next) {
         hasWebhookSecret: Boolean(creds.webhookSecret),
         mode: creds.mode,
         source: creds.source,
-        webhookUrl: `${env.appBaseUrl} /api/payment / webhook`,
+        webhookUrl: `${env.appBaseUrl.replace(/\/+$/, '')}/api/payment/webhook`,
       },
       cash: {
         enabled:
@@ -1658,6 +1921,8 @@ async function updatePaymentGatewaySettings(req, res, next) {
         [body.upiMerchantName, req.user.id]
       );
     }
+
+    invalidatePublicSessionCache();
 
     await logAdminActivity({
       userId: req.user.id,
@@ -1734,7 +1999,7 @@ const approveCounterSchema = z.object({
 
 async function approveCounterPayment(req, res, next) {
   try {
-    const paymentId = Number(req.params.id);
+    const paymentId = parsePositiveIntParam(req.params.id, 'paymentId');
     const body = approveCounterSchema.parse(req.body || {});
     const result = await paymentService.approveCounterPayment({
       paymentId,
@@ -1751,7 +2016,7 @@ async function approveCounterPayment(req, res, next) {
 
 async function reconcilePayment(req, res, next) {
   try {
-    const paymentId = Number(req.params.id);
+    const paymentId = parsePositiveIntParam(req.params.id, 'paymentId');
     const rows = await db.query(
       `SELECT o.order_uuid FROM print_payments p JOIN print_orders o ON o.id = p.order_id WHERE p.id = ? LIMIT 1`,
       [paymentId]
@@ -1759,7 +2024,7 @@ async function reconcilePayment(req, res, next) {
     if (rows.length === 0) {
       return res.status(404).json({ error: 'PAYMENT_NOT_FOUND', message: 'Payment record not found' });
     }
-    const result = await paymentService.reconcileOrderPayment(rows[0].order_uuid);
+    const result = await paymentService.reconcileOrderPayment(rows[0].order_uuid, { paymentId });
     await logAdminActivity({
       userId: req.user.id,
       action: 'PAYMENT_RECONCILE_CHECK',
@@ -1777,40 +2042,90 @@ async function reconcilePayment(req, res, next) {
 
 async function refundPayment(req, res, next) {
   try {
-    const paymentId = Number(req.params.id);
-    const rows = await db.query('SELECT * FROM print_payments WHERE id = ? LIMIT 1', [paymentId]);
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'PAYMENT_NOT_FOUND', message: 'Payment record not found' });
-    }
-    const payment = rows[0];
-    if (payment.status !== 'captured' || !payment.razorpay_payment_id || String(payment.razorpay_payment_id).startsWith('counter_')) {
-      return res.status(400).json({ error: 'REFUND_NOT_ELIGIBLE', message: 'Only captured Razorpay payments can be refunded online' });
-    }
-    const amountPaise = parseDecimalToPaise(payment.amount);
-    const refund = await razorpayService.createRefund(payment.razorpay_payment_id, {
-      amountPaise,
-      notes: { initiated_by: req.user.email },
+    const paymentId = parsePositiveIntParam(req.params.id, 'paymentId');
+
+    // Atomically lock and transition captured -> refund_pending before calling external Razorpay API (prevents double-refund race)
+    const lockedPayment = await db.withTransaction(async (conn) => {
+      const [rows] = await conn.execute('SELECT * FROM print_payments WHERE id = ? FOR UPDATE', [paymentId]);
+      if (rows.length === 0) {
+        const err = new Error('Payment record not found');
+        err.statusCode = 404;
+        err.code = 'PAYMENT_NOT_FOUND';
+        throw err;
+      }
+      const p = rows[0];
+      if (p.status !== 'captured' || !p.razorpay_payment_id || String(p.razorpay_payment_id).startsWith('counter_')) {
+        const err = new Error(
+          p.status === 'refund_pending' || p.status === 'refunded'
+            ? 'Refund is already in progress or completed for this payment'
+            : 'Only captured Razorpay payments can be refunded online'
+        );
+        err.statusCode = 409;
+        err.code = 'REFUND_NOT_ELIGIBLE';
+        throw err;
+      }
+      await conn.execute(`UPDATE print_payments SET status = 'refund_pending' WHERE id = ?`, [p.id]);
+      return p;
     });
+
+    const amountPaise = parseDecimalToPaise(lockedPayment.amount);
+    let refund;
+    try {
+      refund = await razorpayService.createRefund(lockedPayment.razorpay_payment_id, {
+        amountPaise,
+        notes: { initiated_by: req.user.email, payment_db_id: String(lockedPayment.id) },
+      });
+    } catch (rzpErr) {
+      // Revert lock state so operator can retry if Razorpay rejected the refund
+      await db
+        .query(`UPDATE print_payments SET status = 'captured' WHERE id = ? AND status = 'refund_pending'`, [
+          lockedPayment.id,
+        ])
+        .catch(() => {});
+      throw rzpErr;
+    }
 
     await db.withTransaction(async (conn) => {
       await conn.execute(
         `UPDATE print_payments
          SET status = 'refunded', refund_id = ?, refund_amount = ?, refunded_at = NOW()
          WHERE id = ? `,
-        [refund.id, payment.amount, payment.id]
+        [refund.id, lockedPayment.amount, lockedPayment.id]
       );
-      await conn.execute(
-        `UPDATE print_orders SET payment_status = 'refunded' WHERE id = ? `,
-        [payment.order_id]
+      // Only cancel order & print jobs if NO other captured payment remains (protects original payment when refunding DUPLICATE_PAYMENT)
+      const [otherCaptured] = await conn.execute(
+        `SELECT COUNT(*) AS cnt FROM print_payments WHERE order_id = ? AND status = 'captured'`,
+        [lockedPayment.order_id]
       );
+      if (Number(otherCaptured[0]?.cnt || 0) === 0) {
+        await conn.execute(
+          `UPDATE print_orders
+           SET payment_status = 'refunded',
+               order_status = IF(order_status IN ('paid', 'queued', 'draft', 'awaiting_payment'), 'cancelled', order_status)
+           WHERE id = ? `,
+          [lockedPayment.order_id]
+        );
+        await conn.execute(
+          `UPDATE print_jobs
+           SET status = 'cancelled', error_code = 'ORDER_REFUNDED', error_message = 'Order refunded by admin'
+           WHERE order_id = ? AND status IN ('pending', 'claimed', 'downloading')`,
+          [lockedPayment.order_id]
+        );
+        await conn.execute(
+          `UPDATE print_queue
+           SET status = 'cancelled'
+           WHERE order_id = ? AND status IN ('queued', 'claimed')`,
+          [lockedPayment.order_id]
+        );
+      }
       await logAdminActivity({
         userId: req.user.id,
         action: 'PAYMENT_REFUNDED',
         entityType: 'print_payment',
-        entityId: payment.razorpay_payment_id,
+        entityId: lockedPayment.razorpay_payment_id,
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
-        details: { refundId: refund.id, amount: payment.amount },
+        details: { refundId: refund.id, amount: lockedPayment.amount },
         conn,
       });
     });
@@ -1896,7 +2211,7 @@ const updateUserSchema = z.object({
 
 async function updateUser(req, res, next) {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntParam(req.params.id, 'id');
     const body = updateUserSchema.parse(req.body);
     const rows = await db.query('SELECT * FROM users WHERE id = ? LIMIT 1', [id]);
     if (rows.length === 0) {
@@ -1914,21 +2229,28 @@ async function updateUser(req, res, next) {
     }
 
     let nextHash = target.password_hash;
+    let shouldRevokeSessions = false;
     if (body.newPassword && body.newPassword.length >= 8) {
       nextHash = await bcrypt.hash(body.newPassword, env.auth.bcryptRounds);
+      shouldRevokeSessions = true;
+    }
+    if (body.isActive === false || (body.role && body.role !== target.role)) {
+      shouldRevokeSessions = true;
     }
 
     await db.query(
       `UPDATE users
        SET full_name = ?, role = ?, is_active = ?, password_hash = ?,
-      failed_login_attempts = IF(? = 1, 0, failed_login_attempts),
-      locked_until = IF(? = 1, NULL, locked_until)
+           token_version = IF(? = 1, COALESCE(token_version, 0) + 1, COALESCE(token_version, 0)),
+           failed_login_attempts = IF(? = 1, 0, failed_login_attempts),
+           locked_until = IF(? = 1, NULL, locked_until)
        WHERE id = ? `,
       [
         body.fullName ?? target.full_name,
         body.role ?? target.role,
         body.isActive !== undefined ? (body.isActive ? 1 : 0) : target.is_active,
         nextHash,
+        shouldRevokeSessions ? 1 : 0,
         body.unlock ? 1 : 0,
         body.unlock ? 1 : 0,
         id,
@@ -2019,7 +2341,11 @@ async function getAuditLogs(req, res, next) {
 const clearAuditSchema = z.object({
   type: z.enum(['all', 'admin', 'login', 'reprint', 'payment', 'print_failures']).optional().default('all'),
   timeframe: z.enum(['all', 'older_7_days', 'older_30_days', 'older_90_days']).optional().default('all'),
-  onlyFailedPayments: z.boolean().optional().default(true),
+  onlyFailedPayments: z
+    .union([z.boolean(), z.enum(['true', 'false'])])
+    .transform((v) => v === true || v === 'true')
+    .optional()
+    .default(true),
 });
 
 async function clearAuditLogs(req, res, next) {
@@ -2070,10 +2396,12 @@ async function clearAuditLogs(req, res, next) {
       );
       deletedCounts.printFailures = resDel.affectedRows || 0;
     } else if (type === 'payment') {
-      const payClause = onlyFailedPayments ? " AND status IN ('failed', 'created')" : '';
-      const resDel = await db.query(
-        `DELETE FROM print_payments WHERE 1=1${payClause}${timeClause}`
-      );
+      // FINANCIAL INTEGRITY: Never delete captured, refund_pending, refunded, or active (<24h) created payment records!
+      const sql = onlyFailedPayments
+        ? `DELETE FROM print_payments WHERE status = 'failed'${timeClause}`
+        : `DELETE FROM print_payments
+           WHERE (status = 'failed' OR (status = 'created' AND created_at < TIMESTAMPADD(HOUR, -24, NOW())))${timeClause}`;
+      const resDel = await db.query(sql);
       deletedCounts.payments = resDel.affectedRows || 0;
     } else if (type === 'all') {
       const rAdmin = await db.query(`DELETE FROM admin_activity_logs WHERE 1=1${timeClause}`);

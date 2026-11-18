@@ -6,6 +6,7 @@ const printBarcodeService = require('./printBarcodeService');
 const documentStorageService = require('./documentStorageService');
 const retentionService = require('./retentionService');
 const { logAdminActivity, logPrintEvent } = require('./auditService');
+const { timingSafeEqualHex } = require('../utils/crypto');
 
 async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null, trackingToken = null }) {
   const rows = await db.query(
@@ -18,7 +19,7 @@ async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null
      LEFT JOIN printers p ON p.id = o.assigned_printer_id
      LEFT JOIN print_payments pay ON pay.order_id = o.id
      WHERE (o.order_uuid = ? OR o.order_number = ?)
-     ORDER BY pay.id DESC
+     ORDER BY (pay.status = 'captured') DESC, pay.id DESC
      LIMIT 1`,
     [orderIdentifier, orderIdentifier]
   );
@@ -31,8 +32,12 @@ async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null
   }
   const order = rows[0];
 
-  const authorizedBySession = sessionTokenHash && order.session_token_hash === sessionTokenHash;
-  const authorizedByTrackingToken = trackingToken && order.tracking_token && order.tracking_token === trackingToken;
+  const authorizedBySession =
+    Boolean(sessionTokenHash && order.session_token_hash) &&
+    timingSafeEqualHex(String(order.session_token_hash), String(sessionTokenHash));
+  const authorizedByTrackingToken =
+    Boolean(trackingToken && order.tracking_token) &&
+    timingSafeEqualHex(String(order.tracking_token), String(trackingToken));
 
   if (!authorizedBySession && !authorizedByTrackingToken) {
     const err = new Error('Unauthorized to view this order');
@@ -113,21 +118,31 @@ async function getCustomerOrderStatus({ orderIdentifier, sessionTokenHash = null
  */
 async function scanBarcodeForAdmin({ barcodeValue, adminUserId, ipAddress, userAgent }) {
   const rawCode = String(barcodeValue || '').trim();
-  const cleanCode = rawCode.replace(/^[#]/, '').trim();
+  const cleanCode = rawCode.replace(/^[#]+/, '').trim();
+  if (!cleanCode) {
+    const err = new Error('Please enter a valid Order Number, Barcode, or Phone number');
+    err.statusCode = 400;
+    err.code = 'INVALID_BARCODE';
+    throw err;
+  }
 
   let rows = await db.query(
     `SELECT b.id AS barcode_record_id, b.barcode_value, b.scan_count,
             o.id AS order_id, o.order_uuid, o.order_number, o.order_status, o.payment_status,
             o.total_amount, o.color_mode, o.paper_size, o.sides, o.copies, o.printable_pages, o.physical_sheets,
             o.paid_at, o.completed_at, o.created_at,
+            p.display_name AS printer_name, p.windows_printer_name,
+            pb.barcode_code AS source_barcode_code, pb.title AS source_barcode_title,
             c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email,
             pay.razorpay_order_id, pay.razorpay_payment_id, pay.status AS pay_status
      FROM print_orders o
      LEFT JOIN barcode_records b ON b.order_id = o.id
+     LEFT JOIN printers p ON p.id = o.assigned_printer_id
+     LEFT JOIN print_barcodes pb ON pb.id = o.source_barcode_id
      LEFT JOIN customers c ON c.id = o.customer_id
      LEFT JOIN print_payments pay ON pay.order_id = o.id
      WHERE b.barcode_value = ? OR b.barcode_value = ? OR o.order_number = ? OR o.order_number = ? OR o.order_uuid = ? OR o.order_uuid = ?
-     ORDER BY o.id DESC, pay.id DESC
+     ORDER BY o.id DESC, (pay.status = 'captured') DESC, pay.id DESC
      LIMIT 1`,
     [rawCode, cleanCode, rawCode, cleanCode, rawCode, cleanCode]
   );
@@ -156,14 +171,18 @@ async function scanBarcodeForAdmin({ barcodeValue, adminUserId, ipAddress, userA
               o.id AS order_id, o.order_uuid, o.order_number, o.order_status, o.payment_status,
               o.total_amount, o.color_mode, o.paper_size, o.sides, o.copies, o.printable_pages, o.physical_sheets,
               o.paid_at, o.completed_at, o.created_at,
+              p.display_name AS printer_name, p.windows_printer_name,
+              pb.barcode_code AS source_barcode_code, pb.title AS source_barcode_title,
               c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email,
               pay.razorpay_order_id, pay.razorpay_payment_id, pay.status AS pay_status
        FROM print_orders o
        LEFT JOIN barcode_records b ON b.order_id = o.id
+       LEFT JOIN printers p ON p.id = o.assigned_printer_id
+       LEFT JOIN print_barcodes pb ON pb.id = o.source_barcode_id
        LEFT JOIN customers c ON c.id = o.customer_id
        LEFT JOIN print_payments pay ON pay.order_id = o.id
        WHERE o.order_number LIKE ? OR o.order_uuid LIKE ? OR c.phone = ? OR b.barcode_value LIKE ?
-       ORDER BY o.id DESC, pay.id DESC
+       ORDER BY o.id DESC, (pay.status = 'captured') DESC, pay.id DESC
        LIMIT 1`,
       [`%${cleanCode}%`, `%${cleanCode}%`, cleanCode, `%${cleanCode}%`]
     );
@@ -188,7 +207,7 @@ async function scanBarcodeForAdmin({ barcodeValue, adminUserId, ipAddress, userA
     ).catch(() => { });
   }
 
-  const [jobs, reprints, items] = await Promise.all([
+  const [jobs, reprints, items, logs, payments] = await Promise.all([
     db.query('SELECT * FROM print_jobs WHERE order_id = ? ORDER BY id DESC', [record.order_id]),
     db.query(
       `SELECT r.*, u.full_name AS approved_by_name
@@ -199,6 +218,8 @@ async function scanBarcodeForAdmin({ barcodeValue, adminUserId, ipAddress, userA
       [record.order_id]
     ),
     db.query('SELECT * FROM print_order_items WHERE order_id = ?', [record.order_id]),
+    db.query('SELECT * FROM print_logs WHERE order_id = ? ORDER BY id DESC LIMIT 50', [record.order_id]),
+    db.query('SELECT * FROM print_payments WHERE order_id = ? ORDER BY id DESC', [record.order_id]),
   ]);
 
   await logAdminActivity({
@@ -214,7 +235,9 @@ async function scanBarcodeForAdmin({ barcodeValue, adminUserId, ipAddress, userA
   return {
     order: record,
     items,
+    payments,
     jobs,
+    logs,
     reprints,
   };
 }
@@ -307,6 +330,7 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
               item?.document_token ? `upload:${item.document_token}` : null,
             ].filter(Boolean),
             kind: isExtractedProcessed ? 'processed' : 'upload',
+            conn,
           })
           : null;
         if (!resolvedPdfPath || !fs.existsSync(resolvedPdfPath)) {
@@ -327,6 +351,7 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
         colorMode: firstItem.color_mode,
         paperSize: firstItem.paper_size,
         sides: firstItem.sides,
+        conn,
       });
 
       const [reprintRes] = await conn.execute(
@@ -397,7 +422,15 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
     let jobToBroadcast = null;
 
     const result = await db.withTransaction(async (conn) => {
-      const [jobs] = await conn.execute('SELECT * FROM print_jobs WHERE id = ? FOR UPDATE', [jobId]);
+      const [jobs] = await conn.execute(
+        `SELECT j.*, q.reprint_log_id, q.order_item_id, o.payment_status AS order_payment_status, o.order_uuid
+         FROM print_jobs j
+         LEFT JOIN print_queue q ON q.id = j.queue_id
+         JOIN print_orders o ON o.id = j.order_id
+         WHERE j.id = ?
+         FOR UPDATE`,
+        [jobId]
+      );
       if (jobs.length === 0) {
         const err = new Error('Print job not found');
         err.statusCode = 404;
@@ -405,11 +438,27 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
       }
       const job = jobs[0];
 
-      if (!['uncertain', 'failed', 'printing', 'spooling'].includes(job.status)) {
+      if (!['uncertain', 'failed', 'printing', 'spooling', 'claimed', 'downloading'].includes(job.status)) {
         const err = new Error(`Job status "${job.status}" cannot be manually recovered`);
         err.statusCode = 409;
         throw err;
       }
+
+      const syncReprintStatus = async (terminalStatus) => {
+        if (job.reprint_log_id) {
+          const [repJobs] = await conn.execute(
+            `SELECT j.status FROM print_jobs j JOIN print_queue q ON q.id = j.queue_id WHERE q.reprint_log_id = ?`,
+            [job.reprint_log_id]
+          );
+          if (repJobs.length > 0 && repJobs.every((r) => r.status === 'completed')) {
+            await conn.execute(`UPDATE reprint_logs SET status = 'completed' WHERE id = ?`, [job.reprint_log_id]);
+          } else if (repJobs.some((r) => r.status === 'failed')) {
+            await conn.execute(`UPDATE reprint_logs SET status = 'failed' WHERE id = ?`, [job.reprint_log_id]);
+          }
+        } else {
+          await conn.execute(`UPDATE reprint_logs SET status = ? WHERE new_job_id = ?`, [terminalStatus, job.id]);
+        }
+      };
 
       if (action === 'confirm_printed') {
         await conn.execute(
@@ -420,6 +469,7 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
         );
         await conn.execute(`UPDATE print_queue SET status = 'completed' WHERE id = ?`, [job.queue_id]);
         await queueService.syncOrderStatusFromJobsInTx(conn, job.order_id);
+        await syncReprintStatus('completed');
         await logPrintEvent({
           printJobId: job.id,
           orderId: job.order_id,
@@ -439,6 +489,7 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
         );
         await conn.execute(`UPDATE print_queue SET status = 'failed' WHERE id = ?`, [job.queue_id]);
         await queueService.syncOrderStatusFromJobsInTx(conn, job.order_id);
+        await syncReprintStatus('failed');
         await logPrintEvent({
           printJobId: job.id,
           orderId: job.order_id,
@@ -450,10 +501,44 @@ async function authorizeReprint({ orderIdentifier, adminUserId, reason, ipAddres
           conn,
         });
       } else if (action === 'retry_print') {
+        if (job.order_payment_status !== 'paid') {
+          const err = new Error(`Cannot retry print job: order payment status is "${job.order_payment_status}"`);
+          err.statusCode = 409;
+          err.code = 'ORDER_NOT_PAID';
+          throw err;
+        }
+        // Verify PDF still exists on disk or in stored_documents before re-queueing
+        let docAvailable = Boolean(job.file_path && fs.existsSync(job.file_path));
+        if (!docAvailable) {
+          const [itRows] = await conn.execute(
+            `SELECT document_token FROM print_order_items WHERE id = ? LIMIT 1`,
+            [job.order_item_id || 0]
+          );
+          const tok = itRows[0]?.document_token;
+          const keys = [
+            tok ? `processed:${tok}` : null,
+            job.order_uuid ? `processed:${job.order_uuid}` : null,
+            tok ? `upload:${tok}` : null,
+          ].filter(Boolean);
+          if (keys.length > 0) {
+            const [sdRows] = await conn.execute(
+              `SELECT 1 FROM stored_documents WHERE doc_key IN (${keys.map(() => '?').join(',')}) LIMIT 1`,
+              keys
+            );
+            docAvailable = sdRows.length > 0;
+          }
+        }
+        if (!docAvailable) {
+          const err = new Error('Cannot retry print job: PDF file has already been purged under retention policy');
+          err.statusCode = 410;
+          err.code = 'DOCUMENT_PURGED';
+          throw err;
+        }
         // Re-queue same job safely only upon explicit admin instruction
         await conn.execute(
           `UPDATE print_jobs
          SET status = 'pending', agent_id = NULL, spooler_job_id = NULL,
+             claimed_at = NULL, spooled_at = NULL,
              error_code = NULL, error_message = NULL,
              requires_manual_recovery = 0, recovered_by = ?, recovery_note = ?
          WHERE id = ?`,

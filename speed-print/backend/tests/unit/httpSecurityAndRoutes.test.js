@@ -72,7 +72,7 @@ function dispatchApp({ method = 'GET', url = '/', headers = {}, body = '' }) {
 }
 
 test('HTTP security, static isolation, webhook raw signature, and auth boundaries', async () => {
-  const originalPool = db.getPool();
+  const originalPool = null;
   db.setPool({
     execute: async (sql) => {
       if (sql.includes('FROM printer_agents')) {

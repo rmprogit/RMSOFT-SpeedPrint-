@@ -96,6 +96,7 @@ async function enqueuePrintJobInTx(conn, {
     duplexBinding: mergedOptions.duplexBinding,
     paperTray: mergedOptions.paperTray,
     collate: mergedOptions.collate,
+    ignoreOfflineStatus: Boolean(printerProfile.ignoreOfflineStatus),
   };
 
   const [jobRes] = await conn.execute(
@@ -146,6 +147,9 @@ async function enqueuePrintJobInTx(conn, {
  * Prevents marking a multi-file order 'completed' when only 1 of N files has finished printing.
  */
 async function syncOrderStatusFromJobsInTx(conn, orderId) {
+  // Lock parent print_orders row first to prevent REPEATABLE READ lost-update races on concurrent multi-file completions
+  await conn.execute('SELECT id FROM print_orders WHERE id = ? FOR UPDATE', [orderId]).catch(() => {});
+
   const [rows] = await conn.execute(
     `SELECT q.order_item_id, j.id, j.status
      FROM print_jobs j

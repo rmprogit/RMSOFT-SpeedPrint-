@@ -50,7 +50,6 @@ const ROLE_PERMISSIONS = {
     'reports:read',
     'reports:export',
     'audit:read',
-    'audit:clear',
     'settings:write',
   ]),
   operator: new Set([
@@ -85,10 +84,15 @@ function hasPermission(role, permission) {
   return Boolean(set && set.has(permission));
 }
 
+// Pre-computed dummy bcrypt hash for constant-time comparison when an email does not exist
+const DUMMY_BCRYPT_HASH = '$2a$12$C6UzMDM.H6dfI/f/IKcEeO2M1a4P5zJ/7T2Q7L3e7dK6J/1Q9v8.K';
+
 async function loginUser({ email, password, ipAddress, userAgent }) {
   const normalizedEmail = String(email || '').trim().toLowerCase();
   const rows = await db.query('SELECT * FROM users WHERE email = ? LIMIT 1', [normalizedEmail]);
   if (rows.length === 0) {
+    // Perform dummy bcrypt compare to prevent timing-based email enumeration
+    await bcrypt.compare(String(password || ''), DUMMY_BCRYPT_HASH).catch(() => {});
     await logAdminActivity({
       action: 'AUTH_LOGIN',
       entityType: 'user',
@@ -106,6 +110,7 @@ async function loginUser({ email, password, ipAddress, userAgent }) {
 
   const user = rows[0];
   if (!user.is_active) {
+    await bcrypt.compare(String(password || ''), user.password_hash).catch(() => {});
     await logAdminActivity({
       userId: user.id,
       action: 'AUTH_LOGIN',
@@ -116,13 +121,15 @@ async function loginUser({ email, password, ipAddress, userAgent }) {
       status: 'denied',
       details: { reason: 'account_disabled' },
     });
-    const err = new Error('Account is disabled');
-    err.statusCode = 403;
-    err.code = 'ACCOUNT_DISABLED';
+    // Return uniform 401 to avoid disclosing account existence/status to unauthenticated callers
+    const err = new Error('Invalid email or password');
+    err.statusCode = 401;
+    err.code = 'INVALID_CREDENTIALS';
     throw err;
   }
 
   if (user.locked_until && new Date(user.locked_until) > new Date()) {
+    await bcrypt.compare(String(password || ''), DUMMY_BCRYPT_HASH).catch(() => {});
     await logAdminActivity({
       userId: user.id,
       action: 'AUTH_LOGIN',
@@ -133,22 +140,22 @@ async function loginUser({ email, password, ipAddress, userAgent }) {
       status: 'denied',
       details: { reason: 'account_locked' },
     });
-    const err = new Error('Account temporarily locked due to repeated failed logins. Try again later.');
-    err.statusCode = 423;
-    err.code = 'ACCOUNT_LOCKED';
+    const err = new Error('Invalid email or password');
+    err.statusCode = 401;
+    err.code = 'INVALID_CREDENTIALS';
     throw err;
   }
 
   const valid = await bcrypt.compare(String(password || ''), user.password_hash);
   if (!valid) {
-    const attempts = Number(user.failed_login_attempts || 0) + 1;
-    const shouldLock = attempts >= 5;
+    // Atomic increment with MySQL left-to-right SET evaluation:
+    // reset counter to 1 if a previous lockout already expired, and lock on the 5th failed attempt.
     await db.query(
       `UPDATE users
-       SET failed_login_attempts = ?,
-           locked_until = ${shouldLock ? 'DATE_ADD(NOW(), INTERVAL 15 MINUTE)' : 'NULL'}
+       SET failed_login_attempts = IF(locked_until IS NOT NULL AND locked_until <= NOW(), 1, failed_login_attempts + 1),
+           locked_until = IF(failed_login_attempts >= 5, DATE_ADD(NOW(), INTERVAL 15 MINUTE), NULL)
        WHERE id = ?`,
-      [attempts, user.id]
+      [user.id]
     );
     await logAdminActivity({
       userId: user.id,
@@ -158,7 +165,7 @@ async function loginUser({ email, password, ipAddress, userAgent }) {
       ipAddress,
       userAgent,
       status: 'failure',
-      details: { reason: 'bad_password', attempts },
+      details: { reason: 'bad_password' },
     });
     const err = new Error('Invalid email or password');
     err.statusCode = 401;
@@ -173,16 +180,7 @@ async function loginUser({ email, password, ipAddress, userAgent }) {
     [ipAddress || null, user.id]
   );
 
-  const token = jwt.sign(
-    {
-      sub: String(user.id),
-      email: user.email,
-      role: user.role,
-      name: user.full_name,
-    },
-    env.auth.jwtAccessSecret,
-    { expiresIn: env.auth.jwtExpiresIn }
-  );
+  const token = signAdminJwt(user);
 
   await logAdminActivity({
     userId: user.id,
@@ -207,8 +205,26 @@ async function loginUser({ email, password, ipAddress, userAgent }) {
   };
 }
 
+function signAdminJwt(user) {
+  return jwt.sign(
+    {
+      sub: String(user.id),
+      email: user.email,
+      role: user.role,
+      name: user.full_name,
+      tv: Number(user.token_version || 0),
+    },
+    env.auth.jwtAccessSecret,
+    { algorithm: 'HS256', expiresIn: env.auth.jwtExpiresIn }
+  );
+}
+
 function verifyJwtToken(token) {
-  return jwt.verify(token, env.auth.jwtAccessSecret);
+  return jwt.verify(token, env.auth.jwtAccessSecret, { algorithms: ['HS256'] });
+}
+
+async function revokeUserTokens(userId) {
+  await db.query('UPDATE users SET token_version = COALESCE(token_version, 0) + 1 WHERE id = ?', [userId]).catch(() => {});
 }
 
 async function changeOwnPassword({ userId, currentPassword, newPassword, ipAddress, userAgent }) {
@@ -227,7 +243,13 @@ async function changeOwnPassword({ userId, currentPassword, newPassword, ipAddre
     throw err;
   }
   const newHash = await bcrypt.hash(String(newPassword), env.auth.bcryptRounds);
-  await db.query('UPDATE users SET password_hash = ? WHERE id = ?', [newHash, userId]);
+  const nextVersion = Number(user.token_version || 0) + 1;
+  await db.query('UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?', [
+    newHash,
+    nextVersion,
+    userId,
+  ]);
+  const freshToken = signAdminJwt({ ...user, token_version: nextVersion });
   await logAdminActivity({
     userId,
     action: 'AUTH_PASSWORD_CHANGED',
@@ -236,13 +258,15 @@ async function changeOwnPassword({ userId, currentPassword, newPassword, ipAddre
     ipAddress,
     userAgent,
   });
-  return { ok: true };
+  return { ok: true, token: freshToken };
 }
 
 module.exports = {
   ROLE_PERMISSIONS,
   hasPermission,
   loginUser,
+  signAdminJwt,
   verifyJwtToken,
+  revokeUserTokens,
   changeOwnPassword,
 };

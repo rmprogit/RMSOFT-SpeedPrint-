@@ -22,7 +22,7 @@ async function logAdminActivity({
         userId,
         action,
         entityType,
-        entityId ? String(entityId) : null,
+        entityId !== null && entityId !== undefined ? String(entityId).slice(0, 64) : null,
         ipAddress,
         userAgent ? String(userAgent).slice(0, 255) : null,
         status,

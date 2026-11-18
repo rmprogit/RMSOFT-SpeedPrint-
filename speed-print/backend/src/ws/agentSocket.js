@@ -5,8 +5,10 @@ const { sha256Hex, generateToken } = require('../utils/crypto');
 const queueService = require('../services/queueService');
 
 const connectedAgents = new Map(); // agentId -> Set<WebSocket>
-const pendingCommands = new Map(); // requestId -> { resolve, reject, timer }
+const pendingCommands = new Map(); // requestId -> { resolve, reject, timer, ws }
 let wss = null;
+let livenessTimer = null;
+let jobAvailableHandler = null;
 
 function isAgentConnected(agentId) {
   const set = connectedAgents.get(Number(agentId));
@@ -28,8 +30,12 @@ function sendToAgent(agentId, messageObj) {
   let count = 0;
   for (const ws of set) {
     if (ws.readyState === 1) {
-      ws.send(payload);
-      count += 1;
+      try {
+        ws.send(payload);
+        count += 1;
+      } catch (err) {
+        logger.warn('Failed to send WS message to agent', { agentId, error: err.message });
+      }
     }
   }
   return count;
@@ -41,8 +47,12 @@ function sendCommandToAgents(messageObj) {
   for (const set of connectedAgents.values()) {
     for (const ws of set) {
       if (ws.readyState === 1) {
-        ws.send(payload);
-        count += 1;
+        try {
+          ws.send(payload);
+          count += 1;
+        } catch (err) {
+          logger.warn('Failed to broadcast WS command to agent', { error: err.message });
+        }
       }
     }
   }
@@ -67,22 +77,39 @@ function requestAgentCommand(agentId, type, payload = {}, timeoutMs = 10000) {
       reject(new Error(`Print Agent command "${type}" timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    pendingCommands.set(requestId, { resolve, reject, timer });
-    ws.send(JSON.stringify({ type, requestId, payload }));
+    pendingCommands.set(requestId, { resolve, reject, timer, ws });
+    try {
+      ws.send(JSON.stringify({ type, requestId, payload }));
+    } catch (err) {
+      clearTimeout(timer);
+      pendingCommands.delete(requestId);
+      reject(err);
+    }
   });
+}
+
+function rejectPendingForSocket(ws, reason = 'Print Agent WebSocket disconnected') {
+  for (const [reqId, pending] of pendingCommands.entries()) {
+    if (pending.ws === ws) {
+      clearTimeout(pending.timer);
+      pendingCommands.delete(reqId);
+      pending.reject(new Error(reason));
+    }
+  }
 }
 
 function disconnectAgent(agentId) {
   const set = connectedAgents.get(Number(agentId));
   if (!set) return;
   for (const ws of set) {
+    rejectPendingForSocket(ws, 'Agent credential revoked');
     ws.close(4003, 'Agent credential revoked');
   }
   connectedAgents.delete(Number(agentId));
 }
 
 function initAgentWebSocket(httpServer) {
-  wss = new WebSocketServer({ noServer: true });
+  wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
 
   httpServer.on('upgrade', async (req, socket, head) => {
     try {
@@ -92,10 +119,9 @@ function initAgentWebSocket(httpServer) {
         return;
       }
 
+      // Require Authorization: Bearer header only (never accept credentials in URL query string)
       const authHeader = req.headers.authorization || '';
-      const rawToken = authHeader.startsWith('Bearer ')
-        ? authHeader.slice(7).trim()
-        : url.searchParams.get('token') || '';
+      const rawToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
       if (!rawToken) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -119,6 +145,7 @@ function initAgentWebSocket(httpServer) {
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.agentId = agent.id;
         ws.agentCode = agent.agent_code;
+        ws.isAlive = true;
         wss.emit('connection', ws, req);
       });
     } catch (err) {
@@ -129,6 +156,7 @@ function initAgentWebSocket(httpServer) {
 
   wss.on('connection', (ws) => {
     const id = Number(ws.agentId);
+    ws.isAlive = true;
     if (!connectedAgents.has(id)) {
       connectedAgents.set(id, new Set());
     }
@@ -137,7 +165,17 @@ function initAgentWebSocket(httpServer) {
 
     ws.send(JSON.stringify({ type: 'connected', agentId: id, agentCode: ws.agentCode }));
 
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+
+    ws.on('error', (err) => {
+      logger.warn('Print Agent WebSocket error', { agentId: id, error: err.message });
+      rejectPendingForSocket(ws, err.message);
+    });
+
     ws.on('message', (data) => {
+      ws.isAlive = true;
       try {
         const msg = JSON.parse(data.toString());
         if (msg.type === 'ping') {
@@ -157,6 +195,7 @@ function initAgentWebSocket(httpServer) {
     });
 
     ws.on('close', () => {
+      rejectPendingForSocket(ws);
       const set = connectedAgents.get(id);
       if (set) {
         set.delete(ws);
@@ -166,12 +205,37 @@ function initAgentWebSocket(httpServer) {
     });
   });
 
-  queueService.queueEvents.on('job:available', (job) => {
+  if (livenessTimer) clearInterval(livenessTimer);
+  livenessTimer = setInterval(() => {
+    for (const [id, set] of connectedAgents.entries()) {
+      for (const ws of set) {
+        if (ws.isAlive === false) {
+          logger.warn('Terminating stale Print Agent WebSocket', { agentId: id });
+          rejectPendingForSocket(ws, 'WebSocket liveness timeout');
+          ws.terminate();
+          continue;
+        }
+        ws.isAlive = false;
+        try {
+          ws.ping();
+        } catch {
+          ws.terminate();
+        }
+      }
+    }
+  }, 30000);
+  if (livenessTimer.unref) livenessTimer.unref();
+
+  if (jobAvailableHandler) {
+    queueService.queueEvents.off('job:available', jobAvailableHandler);
+  }
+  jobAvailableHandler = (job) => {
     sendCommandToAgents({
       type: 'job:available',
       payload: { jobId: job.id, jobNumber: job.job_number, printerId: job.printer_id },
     });
-  });
+  };
+  queueService.queueEvents.on('job:available', jobAvailableHandler);
 }
 
 module.exports = {

@@ -43,15 +43,34 @@ CREATE TABLE IF NOT EXISTS print_barcodes (
   CONSTRAINT fk_pb_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-ALTER TABLE print_orders
-  ADD COLUMN source_barcode_id BIGINT UNSIGNED NULL AFTER assigned_printer_id,
-  ADD KEY idx_orders_source_barcode (source_barcode_id);
+SET @has_src_barcode := (
+  SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'print_orders' AND COLUMN_NAME = 'source_barcode_id'
+);
+SET @sql_src_barcode := IF(
+  @has_src_barcode = 0,
+  'ALTER TABLE print_orders ADD COLUMN source_barcode_id BIGINT UNSIGNED NULL AFTER assigned_printer_id, ADD KEY idx_orders_source_barcode (source_barcode_id)',
+  'SELECT 1'
+);
+PREPARE stmt_sb FROM @sql_src_barcode;
+EXECUTE stmt_sb;
+DEALLOCATE PREPARE stmt_sb;
 
-ALTER TABLE printer_agents
-  ADD COLUMN discovered_printers_json JSON NULL AFTER app_version;
+SET @has_disc_printers := (
+  SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'printer_agents' AND COLUMN_NAME = 'discovered_printers_json'
+);
+SET @sql_disc_printers := IF(
+  @has_disc_printers = 0,
+  'ALTER TABLE printer_agents ADD COLUMN discovered_printers_json JSON NULL AFTER app_version',
+  'SELECT 1'
+);
+PREPARE stmt_dp FROM @sql_disc_printers;
+EXECUTE stmt_dp;
+DEALLOCATE PREPARE stmt_dp;
 
 ALTER TABLE print_payments
-  MODIFY COLUMN verification_source ENUM('callback', 'webhook', 'reconcile', 'admin_counter') NULL;
+  MODIFY COLUMN verification_source VARCHAR(64) NULL;
 
 INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public) VALUES
 ('print_execution_mode', 'hybrid', 'string', 'Print execution mode: agent_only, hybrid, or direct_local', 0),

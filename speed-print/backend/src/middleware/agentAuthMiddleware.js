@@ -2,7 +2,20 @@ const db = require('../config/database');
 const { sha256Hex } = require('../utils/crypto');
 
 const agentAuthCache = new Map();
-const AGENT_AUTH_CACHE_TTL_MS = 60000;
+const AGENT_AUTH_CACHE_TTL_MS = 15000;
+
+function invalidateAgentAuthCache(agentId = null) {
+  if (agentId == null) {
+    agentAuthCache.clear();
+    return;
+  }
+  const targetId = Number(agentId);
+  for (const [key, entry] of agentAuthCache.entries()) {
+    if (Number(entry?.agent?.id) === targetId) {
+      agentAuthCache.delete(key);
+    }
+  }
+}
 
 async function requireAgentAuth(req, res, next) {
   try {
@@ -52,5 +65,6 @@ async function requireAgentAuth(req, res, next) {
 
 module.exports = {
   requireAgentAuth,
+  invalidateAgentAuthCache,
 };
 

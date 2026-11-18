@@ -41,27 +41,26 @@ function normalizePrinterRow(row) {
  * Selects the strict matching printer for the requested colorMode, paperSize, and sides.
  * Never silently substitutes a B&W printer for Color or forces unsupported duplex/paper size.
  */
-async function selectPrinterForJob({ colorMode, paperSize, sides }) {
+async function selectPrinterForJob({ colorMode, paperSize, sides, preferredPrinterId = null, conn = null }) {
+  const execQuery = async (sql, params = []) =>
+    conn ? (await conn.execute(sql, params))[0] : db.query(sql, params);
+
   let rows;
   if (colorMode === 'color') {
-    rows = await db.query(
+    rows = await execQuery(
       `SELECT * FROM printers
        WHERE printer_type IN ('color', 'all') AND is_enabled = 1
-       ORDER BY (printer_type = 'color') DESC, is_default DESC, id ASC`
+       ORDER BY (id = ?) DESC, (printer_type = 'color') DESC, is_default DESC, id ASC`,
+      [Number(preferredPrinterId) || 0]
     );
   } else {
-    rows = await db.query(
+    // Query all enabled printers ordered by B&W -> All -> Color fallback so offline/incapable B&W falls back to online Color
+    rows = await execQuery(
       `SELECT * FROM printers
-       WHERE printer_type IN ('bw', 'all') AND is_enabled = 1
-       ORDER BY (printer_type = 'bw') DESC, is_default DESC, id ASC`
+       WHERE is_enabled = 1
+       ORDER BY (id = ?) DESC, (printer_type = 'bw') DESC, (printer_type = 'all') DESC, is_default DESC, id ASC`,
+      [Number(preferredPrinterId) || 0]
     );
-    if (rows.length === 0) {
-      rows = await db.query(
-        `SELECT * FROM printers
-         WHERE printer_type IN ('color', 'all') AND is_enabled = 1
-         ORDER BY is_default DESC, id ASC`
-      );
-    }
   }
   const candidates = rows.map(normalizePrinterRow);
 
@@ -73,7 +72,12 @@ async function selectPrinterForJob({ colorMode, paperSize, sides }) {
   }
 
   const unhealthyStatuses = new Set(['offline', 'paper_out', 'jam', 'error', 'paused']);
-  const onlineOrReady = candidates.filter((p) => !unhealthyStatuses.has(p.status));
+  const onlineOrReady = candidates.filter((p) => {
+    if (p.status === 'offline' && Boolean(p.capabilities_json?.printProfile?.ignoreOfflineStatus)) {
+      return true;
+    }
+    return !unhealthyStatuses.has(p.status);
+  });
 
   if (onlineOrReady.length === 0) {
     const reasons = candidates.map((p) => `${p.display_name}: ${p.status}${p.status_message ? ` (${p.status_message})` : ''}`).join('; ');
@@ -84,7 +88,7 @@ async function selectPrinterForJob({ colorMode, paperSize, sides }) {
   }
 
   const colorCapable = onlineOrReady.filter((p) =>
-    colorMode === 'color' ? Boolean(p.supports_color || p.printer_type === 'all' || p.printer_type === 'color') : true
+    colorMode === 'color' ? Boolean(p.supports_color) : true
   );
   if (colorCapable.length === 0) {
     const err = new Error('Selected Color printer does not report color capability in its driver.');

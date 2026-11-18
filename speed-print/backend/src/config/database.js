@@ -23,7 +23,10 @@ function getPool() {
       timezone: 'Z',
     };
     if (env.db.ssl) {
-      poolConfig.ssl = { rejectUnauthorized: env.db.sslRejectUnauthorized };
+      poolConfig.ssl = {
+        rejectUnauthorized: env.db.sslRejectUnauthorized,
+        ...(env.db.sslCa ? { ca: env.db.sslCa } : {}),
+      };
     }
     pool = mysql.createPool(poolConfig);
   }
@@ -50,12 +53,20 @@ async function withTransaction(fn, maxRetries = 2) {
       conn.release();
       return result;
     } catch (err) {
+      let rollbackOk = false;
       try {
         await conn.rollback();
+        rollbackOk = true;
       } catch (rbErr) {
         logger.error('Transaction rollback failed', { error: rbErr.message });
       }
-      conn.release();
+      if (rollbackOk) {
+        conn.release();
+      } else if (typeof conn.destroy === 'function') {
+        conn.destroy();
+      } else {
+        conn.release();
+      }
       if (err && err.code === 'ER_LOCK_DEADLOCK' && attempt < maxRetries) {
         attempt += 1;
         continue;

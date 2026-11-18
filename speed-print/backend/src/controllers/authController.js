@@ -1,6 +1,11 @@
 const { z } = require('zod');
 const authService = require('../services/authService');
 const { logAdminActivity } = require('../services/auditService');
+const {
+  setAdminAuthCookies,
+  clearAdminAuthCookies,
+  ensureCsrfCookie,
+} = require('../middleware/csrfMiddleware');
 
 const loginSchema = z.object({
   email: z.string().email(),
@@ -21,14 +26,17 @@ async function login(req, res, next) {
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
     });
-    return res.json(result);
+    const { csrfToken } = setAdminAuthCookies(req, res, result.token);
+    return res.json({ ...result, csrfToken });
   } catch (err) {
     return next(err);
   }
 }
 
 async function me(req, res) {
+  const csrfToken = ensureCsrfCookie(req, res);
   return res.json({
+    csrfToken,
     user: {
       ...req.user,
       permissions: Array.from(authService.ROLE_PERMISSIONS[req.user.role] || []),
@@ -37,7 +45,9 @@ async function me(req, res) {
 }
 
 async function logout(req, res) {
+  clearAdminAuthCookies(req, res);
   if (req.user) {
+    await authService.revokeUserTokens(req.user.id);
     await logAdminActivity({
       userId: req.user.id,
       action: 'AUTH_LOGOUT',
@@ -60,7 +70,8 @@ async function changePassword(req, res, next) {
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
     });
-    return res.json(result);
+    const { csrfToken } = setAdminAuthCookies(req, res, result.token);
+    return res.json({ ok: true, token: result.token, csrfToken });
   } catch (err) {
     return next(err);
   }

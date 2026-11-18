@@ -1,11 +1,24 @@
 const fs = require('fs');
 const { z } = require('zod');
 const db = require('../config/database');
+const env = require('../config/env');
 const logger = require('../config/logger');
 const documentStorageService = require('../services/documentStorageService');
 const queueService = require('../services/queueService');
 const retentionService = require('../services/retentionService');
 const { logPrintEvent } = require('../services/auditService');
+const { invalidatePublicSessionCache } = require('./customerController');
+
+function parsePositiveIntId(raw, label = 'ID') {
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num <= 0) {
+    const err = new Error(`Invalid ${label}`);
+    err.statusCode = 400;
+    err.code = 'INVALID_ID';
+    throw err;
+  }
+  return num;
+}
 
 const heartbeatSchema = z.object({
   hostname: z.string().max(120).optional(),
@@ -59,16 +72,55 @@ async function heartbeat(req, res, next) {
     if (Array.isArray(body.printers) && body.printers.length > 0) {
       const [, dbPrinters] = await Promise.all([
         hbUpdatePromise,
-        db.query(`SELECT id, windows_printer_name FROM printers`),
+        db.query(`SELECT id, windows_printer_name, status, capabilities_json FROM printers`),
       ]);
       const byName = new Map(
-        dbPrinters.map((row) => [String(row.windows_printer_name || '').trim().toLowerCase(), row.id])
+        dbPrinters.map((row) => [String(row.windows_printer_name || '').trim().toLowerCase(), row])
       );
 
       const updateTasks = [];
+      let anyStatusChanged = false;
       for (const p of body.printers) {
-        const printerId = byName.get(String(p.windowsPrinterName || '').trim().toLowerCase());
-        if (printerId) {
+        const existingRow = byName.get(String(p.windowsPrinterName || '').trim().toLowerCase());
+        if (existingRow) {
+          let existingCaps = existingRow.capabilities_json;
+          if (typeof existingCaps === 'string') {
+            try {
+              existingCaps = JSON.parse(existingCaps);
+            } catch {
+              existingCaps = {};
+            }
+          }
+          if (!existingCaps || typeof existingCaps !== 'object') {
+            existingCaps = {};
+          }
+
+          // Merge incoming hardware capabilities while strictly preserving admin-configured printProfile
+          let mergedCaps = null;
+          if (p.capabilities) {
+            mergedCaps = {
+              ...existingCaps,
+              ...p.capabilities,
+              ...(existingCaps.printProfile ? { printProfile: existingCaps.printProfile } : {}),
+            };
+          }
+
+          // Respect per-printer Force Online / Ignore Windows Offline setting for drivers (e.g. Canon/Epson USB/HTTP)
+          // that falsely report WorkOffline=true even while online and printing.
+          const ignoreOfflineStatus = Boolean(existingCaps.printProfile?.ignoreOfflineStatus);
+          const effectiveStatus =
+            ignoreOfflineStatus && p.status === 'offline' ? 'online' : p.status;
+          const effectiveStatusMessage =
+            ignoreOfflineStatus && p.status === 'offline'
+              ? 'Ready (Windows offline check bypassed)'
+              : p.statusMessage || null;
+
+          if (existingRow.status !== effectiveStatus) {
+            anyStatusChanged = true;
+          }
+
+          // Preserve admin-configured capabilities (supports_color, supports_duplex, supported_paper_sizes)
+          // rather than clobbering manual admin settings on every 15s heartbeat.
           updateTasks.push(
             db.query(
               `UPDATE printers
@@ -76,24 +128,16 @@ async function heartbeat(req, res, next) {
                    port_name = COALESCE(?, port_name),
                    status = ?,
                    status_message = ?,
-                   supports_color = COALESCE(?, supports_color),
-                   supports_duplex = COALESCE(?, supports_duplex),
-                   supported_paper_sizes = COALESCE(?, supported_paper_sizes),
                    capabilities_json = COALESCE(?, capabilities_json),
                    last_checked_at = NOW()
                WHERE id = ?`,
               [
                 p.driverName || null,
                 p.portName ? String(p.portName).slice(0, 120) : null,
-                p.status,
-                p.statusMessage || null,
-                typeof p.supportsColor === 'boolean' ? (p.supportsColor ? 1 : 0) : null,
-                typeof p.supportsDuplex === 'boolean' ? (p.supportsDuplex ? 1 : 0) : null,
-                p.supportedPaperSizes && p.supportedPaperSizes.length
-                  ? JSON.stringify(p.supportedPaperSizes)
-                  : null,
-                p.capabilities ? JSON.stringify(p.capabilities) : null,
-                printerId,
+                effectiveStatus,
+                effectiveStatusMessage,
+                mergedCaps ? JSON.stringify(mergedCaps) : null,
+                existingRow.id,
               ]
             )
           );
@@ -101,6 +145,9 @@ async function heartbeat(req, res, next) {
       }
       if (updateTasks.length > 0) {
         await Promise.all(updateTasks);
+      }
+      if (anyStatusChanged) {
+        invalidatePublicSessionCache();
       }
     } else {
       await hbUpdatePromise;
@@ -195,7 +242,7 @@ async function claimJob(req, res, next) {
     if (req.agent.is_paused || req.agent.status === 'paused') {
       return res.status(409).json({ error: 'AGENT_PAUSED', message: 'Print agent is currently paused' });
     }
-    const jobId = Number(req.params.jobId);
+    const jobId = parsePositiveIntId(req.params.jobId, 'jobId');
 
     const claimed = await db.withTransaction(async (conn) => {
       const [rows] = await conn.execute(
@@ -275,7 +322,7 @@ async function claimJob(req, res, next) {
 
 async function downloadJobFile(req, res, next) {
   try {
-    const jobId = Number(req.params.jobId);
+    const jobId = parsePositiveIntId(req.params.jobId, 'jobId');
     const rows = await db.query(
       `SELECT j.*, o.payment_status, o.order_uuid,
               i.document_token, i.original_pdf_path, i.processed_pdf_path
@@ -316,6 +363,23 @@ async function downloadJobFile(req, res, next) {
       job.document_token ? `upload:${job.document_token}` : null,
     ].filter(Boolean);
 
+    // On Vercel serverless, send directly from Buffer to avoid filling ephemeral /tmp across warm invocations
+    if (env.isVercel) {
+      const buf = await documentStorageService.readStoredDocumentBuffer({
+        filePath: job.file_path,
+        docKey: primaryDocKey,
+        fallbackDocKeys,
+      });
+      if (!buf) {
+        return res.status(410).json({ error: 'FILE_MISSING', message: 'Print PDF file is missing on server' });
+      }
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Length', buf.length);
+      res.setHeader('X-File-Checksum', job.file_checksum);
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(buf);
+    }
+
     const resolvedPath = job.file_path
       ? await documentStorageService.ensureLocalDocument({
         filePath: job.file_path,
@@ -333,7 +397,12 @@ async function downloadJobFile(req, res, next) {
     res.setHeader('Content-Length', stat.size);
     res.setHeader('X-File-Checksum', job.file_checksum);
     res.setHeader('Cache-Control', 'no-store');
-    return fs.createReadStream(resolvedPath).pipe(res);
+    const stream = fs.createReadStream(resolvedPath);
+    stream.on('error', (streamErr) => {
+      if (!res.headersSent) return next(streamErr);
+      res.destroy(streamErr);
+    });
+    return stream.pipe(res);
   } catch (err) {
     return next(err);
   }
@@ -341,19 +410,27 @@ async function downloadJobFile(req, res, next) {
 
 async function updateJobStatus(req, res, next) {
   try {
-    const jobId = Number(req.params.jobId);
+    const jobId = parsePositiveIntId(req.params.jobId, 'jobId');
     const body = statusUpdateSchema.parse(req.body);
 
     const updated = await db.withTransaction(async (conn) => {
-      const [rows] = await conn.execute('SELECT * FROM print_jobs WHERE id = ? FOR UPDATE', [jobId]);
+      const [rows] = await conn.execute(
+        `SELECT j.*, q.reprint_log_id
+         FROM print_jobs j
+         LEFT JOIN print_queue q ON q.id = j.queue_id
+         WHERE j.id = ?
+         FOR UPDATE`,
+        [jobId]
+      );
       if (rows.length === 0) {
         const err = new Error('Print job not found');
         err.statusCode = 404;
         throw err;
       }
       const job = rows[0];
-      if (job.agent_id && job.agent_id !== req.agent.id) {
-        const err = new Error('Print job belongs to a different agent');
+      // Strictly require this exact agent to have claimed the job (blocks updating unclaimed jobs too)
+      if (!job.agent_id || job.agent_id !== req.agent.id) {
+        const err = new Error('Print job is not claimed by this agent');
         err.statusCode = 403;
         throw err;
       }
@@ -373,7 +450,8 @@ async function updateJobStatus(req, res, next) {
       };
       const currentStatus = String(job.status || '');
       const incomingStatus = String(body.status || '');
-      const isTerminal = currentStatus === 'completed' || currentStatus === 'failed';
+      const isTerminal =
+        currentStatus === 'completed' || currentStatus === 'failed' || currentStatus === 'cancelled';
       const isStaleBackward =
         isTerminal ||
         (statusRank[incomingStatus] !== undefined &&
@@ -435,17 +513,29 @@ async function updateJobStatus(req, res, next) {
       await conn.execute('UPDATE print_queue SET status = ? WHERE id = ?', [queueStatus, job.queue_id]);
       await queueService.syncOrderStatusFromJobsInTx(conn, job.order_id);
 
-      // Update reprint_logs if applicable
-      await conn.execute(
-        `UPDATE reprint_logs
-         SET status = CASE
-           WHEN ? = 'completed' THEN 'completed'
-           WHEN ? = 'failed' THEN 'failed'
-           ELSE status
-         END
-         WHERE new_job_id = ?`,
-        [body.status, body.status, job.id]
-      );
+      // Update reprint_logs across ALL jobs belonging to the reprint (multi-file safe)
+      if (job.reprint_log_id && (body.status === 'completed' || body.status === 'failed')) {
+        const [repJobs] = await conn.execute(
+          `SELECT j.status FROM print_jobs j JOIN print_queue q ON q.id = j.queue_id WHERE q.reprint_log_id = ?`,
+          [job.reprint_log_id]
+        );
+        if (repJobs.length > 0 && repJobs.every((r) => r.status === 'completed')) {
+          await conn.execute(`UPDATE reprint_logs SET status = 'completed' WHERE id = ?`, [job.reprint_log_id]);
+        } else if (repJobs.some((r) => r.status === 'failed')) {
+          await conn.execute(`UPDATE reprint_logs SET status = 'failed' WHERE id = ?`, [job.reprint_log_id]);
+        }
+      } else {
+        await conn.execute(
+          `UPDATE reprint_logs
+           SET status = CASE
+             WHEN ? = 'completed' THEN 'completed'
+             WHEN ? = 'failed' THEN 'failed'
+             ELSE status
+           END
+           WHERE new_job_id = ?`,
+          [body.status, body.status, job.id]
+        );
+      }
 
       const level = body.status === 'failed' ? 'error' : body.status === 'uncertain' ? 'warn' : 'info';
       await logPrintEvent({

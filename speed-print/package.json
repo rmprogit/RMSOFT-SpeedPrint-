@@ -11,7 +11,8 @@
     "test": "npm --prefix backend test && npm --prefix print-agent test",
     "test:unit": "npm --prefix backend run test:unit && npm --prefix print-agent test",
     "agent": "npm --prefix print-agent start",
-    "agent:register": "npm --prefix print-agent run register"
+    "agent:register": "npm --prefix print-agent run register",
+    "build:downloads": "node ../scripts/prepare-vercel.js"
   }
 }
 

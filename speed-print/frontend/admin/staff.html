@@ -41,10 +41,10 @@
         <div class="ad-panel">
           <h6 class="fw-bold mb-2">Staff Role Permissions Guide</h6>
           <div class="small d-flex flex-column gap-2 text-muted">
-            <div><span class="badge bg-success me-1">Operator</span> Daily counter work: inspect orders, approve
-              Cash/UPI payments, reprint &amp; recover failed jobs.</div>
-            <div><span class="badge bg-primary me-1">Admin</span> Printers, pricing rules, Barcode Studio, refunds,
-              settings &amp; daily operations.</div>
+            <div><span class="badge bg-success me-1">Operator</span> Daily counter work: inspect orders, reprint &amp;
+              recover failed jobs (Cash/UPI payment approval requires Admin or Super Admin).</div>
+            <div><span class="badge bg-primary me-1">Admin</span> Printers, pricing rules, Barcode Studio, approve
+              Cash/UPI payments, refunds, settings &amp; daily operations.</div>
             <div><span class="badge bg-secondary me-1">Auditor</span> View-only access to reports, exports &amp; audit
               trails (cannot modify settings).</div>
             <div><span class="badge bg-dark me-1">Super Admin</span> Full control including adding, unlocking &amp;
@@ -105,7 +105,7 @@
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title fw-bold" id="userModalTitle">Add Staff Account</h5>
-          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
         </div>
         <form id="userForm" class="modal-body">
           <input type="hidden" id="uId" />

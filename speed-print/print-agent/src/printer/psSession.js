@@ -1,12 +1,35 @@
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 
+const MAX_STDERR_BUFFER_CHARS = 16384;
+
 class PersistentPowerShellSession {
   constructor() {
     this.child = null;
     this.queue = Promise.resolve();
     this.activeReject = null;
     this.disposed = false;
+    this.stderrChunks = [];
+    this.stderrLength = 0;
+  }
+
+  _appendStderr(chunk) {
+    const text = String(chunk || '');
+    if (!text) return;
+    this.stderrChunks.push(text);
+    this.stderrLength += text.length;
+    while (this.stderrLength > MAX_STDERR_BUFFER_CHARS && this.stderrChunks.length > 1) {
+      const removed = this.stderrChunks.shift();
+      this.stderrLength -= removed.length;
+    }
+    if (this.stderrLength > MAX_STDERR_BUFFER_CHARS && this.stderrChunks.length === 1) {
+      this.stderrChunks[0] = this.stderrChunks[0].slice(-MAX_STDERR_BUFFER_CHARS);
+      this.stderrLength = this.stderrChunks[0].length;
+    }
+  }
+
+  getRecentStderr() {
+    return this.stderrChunks.join('').trim();
   }
 
   _ensureProcess() {
@@ -18,6 +41,9 @@ class PersistentPowerShellSession {
     }
 
     this.disposed = false;
+    this.stderrChunks = [];
+    this.stderrLength = 0;
+
     const child = spawn(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-NoLogo', '-ExecutionPolicy', 'Bypass', '-Command', '-'],
@@ -30,6 +56,15 @@ class PersistentPowerShellSession {
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
 
+    // Continuously drain stderr into a bounded ring buffer to prevent Windows pipe buffer deadlocks
+    child.stderr.on('data', (chunk) => {
+      this._appendStderr(chunk);
+    });
+
+    child.stdin.on('error', () => {
+      // Handled via exit/error listeners or write catch
+    });
+
     // Initialize UTF-8 console output once per session
     child.stdin.write(
       "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'\r\n"
@@ -38,22 +73,24 @@ class PersistentPowerShellSession {
     child.on('exit', () => {
       if (this.child === child) {
         this.child = null;
-      }
-      if (this.activeReject) {
-        const reject = this.activeReject;
-        this.activeReject = null;
-        reject(new Error('PowerShell worker session exited unexpectedly'));
+        if (this.activeReject) {
+          const reject = this.activeReject;
+          this.activeReject = null;
+          const recentErr = this.getRecentStderr();
+          const suffix = recentErr ? `: ${recentErr.slice(-300)}` : '';
+          reject(new Error(`PowerShell worker session exited unexpectedly${suffix}`));
+        }
       }
     });
 
     child.on('error', (err) => {
       if (this.child === child) {
         this.child = null;
-      }
-      if (this.activeReject) {
-        const reject = this.activeReject;
-        this.activeReject = null;
-        reject(err);
+        if (this.activeReject) {
+          const reject = this.activeReject;
+          this.activeReject = null;
+          reject(err);
+        }
       }
     });
 
@@ -144,7 +181,7 @@ class PersistentPowerShellSession {
       const envelope =
         `try { ` +
         `$__spCode = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); ` +
-        `Invoke-Expression $__spCode ` +
+        `& ([scriptblock]::Create($__spCode)) ` +
         `} catch { ` +
         `[Console]::Out.WriteLine('${errPrefix}' + $_.Exception.Message) ` +
         `} finally { ` +

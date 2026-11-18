@@ -4,7 +4,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function fmtDate(val) {
@@ -38,13 +39,36 @@
       return;
     }
 
+    let isPolling = false;
+    let lastBarcodeVal = null;
+
     async function load() {
+      if (isPolling) return false;
+      isPolling = true;
       try {
         const resp = await fetch(
           `/api/orders/${encodeURIComponent(code)}?token=${encodeURIComponent(token)}`
         );
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.message || 'Unable to fetch order');
+        const contentType = resp.headers.get('content-type') || '';
+        const data = contentType.includes('application/json') ? await resp.json() : null;
+
+        if (!resp.ok) {
+          const msg = data?.message || `Unable to fetch order (${resp.status})`;
+          loading.classList.add('d-none');
+          errBox.textContent = msg;
+          errBox.classList.remove('d-none');
+          // Stop polling permanently on 4xx client errors (400/401/403/404)
+          if (resp.status >= 400 && resp.status < 500) {
+            return true;
+          }
+          return false;
+        }
+
+        if (!data || typeof data !== 'object') {
+          throw new Error('Unexpected response format from server.');
+        }
+
+        errBox.classList.add('d-none');
         loading.classList.add('d-none');
         content.classList.remove('d-none');
         document.getElementById('tOrderNum').textContent = data.orderNumber || data.orderUuid;
@@ -58,7 +82,8 @@
         document.getElementById('tInvoiceBtn').href = `/api/orders/${encodeURIComponent(
           code
         )}/invoice?token=${encodeURIComponent(token)}`;
-        if (data.barcode?.value && window.JsBarcode) {
+        if (data.barcode?.value && window.JsBarcode && data.barcode.value !== lastBarcodeVal) {
+          lastBarcodeVal = data.barcode.value;
           window.JsBarcode('#tBarcode', data.barcode.value, { format: 'CODE128', height: 56 });
         }
         const fileCount = Array.isArray(data.items) && data.items.length > 0 ? data.items.length : 1;
@@ -83,15 +108,17 @@
             Developed by: <strong class="text-dark">Rupam Mandal</strong>
           </div>
         `;
-        if (data.orderStatus === 'completed' || data.orderStatus === 'failed') {
+        if (['completed', 'failed', 'cancelled'].includes(data.orderStatus)) {
           return true;
         }
         return false;
       } catch (err) {
         loading.classList.add('d-none');
-        errBox.textContent = err.message;
+        errBox.textContent = err.message || 'Unable to load order status.';
         errBox.classList.remove('d-none');
         return false;
+      } finally {
+        isPolling = false;
       }
     }
 

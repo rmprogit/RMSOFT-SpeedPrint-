@@ -27,25 +27,37 @@ class PersistentPowerShellSession {
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
+    this.stderrRing = '';
+    child.stderr.on('data', (chunk) => {
+      // Continuously drain stderr so Windows anonymous pipe buffer never fills and deadlocks powershell.exe
+      this.stderrRing = (this.stderrRing + String(chunk || '')).slice(-4096);
+    });
+    child.stdin.on('error', () => {
+      // Handled via exit/error listeners or write catch (prevents unhandled EPIPE crash)
+    });
     child.stdin.write(
       "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'\r\n"
     );
 
     child.on('exit', () => {
-      if (this.child === child) this.child = null;
-      if (this.activeReject) {
-        const reject = this.activeReject;
-        this.activeReject = null;
-        reject(new Error('PowerShell worker session exited unexpectedly'));
+      if (this.child === child) {
+        this.child = null;
+        if (this.activeReject) {
+          const reject = this.activeReject;
+          this.activeReject = null;
+          reject(new Error('PowerShell worker session exited unexpectedly'));
+        }
       }
     });
 
     child.on('error', (err) => {
-      if (this.child === child) this.child = null;
-      if (this.activeReject) {
-        const reject = this.activeReject;
-        this.activeReject = null;
-        reject(err);
+      if (this.child === child) {
+        this.child = null;
+        if (this.activeReject) {
+          const reject = this.activeReject;
+          this.activeReject = null;
+          reject(err);
+        }
       }
     });
 
@@ -136,7 +148,7 @@ class PersistentPowerShellSession {
       const envelope =
         `try { ` +
         `$__spCode = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); ` +
-        `Invoke-Expression $__spCode ` +
+        `& ([scriptblock]::Create($__spCode)) ` +
         `} catch { ` +
         `[Console]::Out.WriteLine('${errPrefix}' + $_.Exception.Message) ` +
         `} finally { ` +

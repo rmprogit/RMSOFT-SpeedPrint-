@@ -40,7 +40,11 @@ function timingSafeEqualHex(aHex, bHex) {
 }
 
 function deriveAesKey(secret) {
-  return crypto.createHash('sha256').update(String(secret || 'speed-print-default-key')).digest();
+  const normalized = String(secret || '').trim();
+  if (!normalized) {
+    throw new Error('Encryption key is required for AES-256-GCM operations');
+  }
+  return crypto.createHash('sha256').update(normalized).digest();
 }
 
 function encryptSecret(plaintext, secret) {
@@ -54,27 +58,32 @@ function encryptSecret(plaintext, secret) {
   return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-function decryptSecret(encoded, secret) {
-  const val = String(encoded ?? '');
-  if (!val) return '';
-  if (!val.startsWith('enc:v1:')) return val;
-  const parts = val.split(':');
-  if (parts.length !== 5) return '';
-  const [, , ivHex, tagHex, dataHex] = parts;
-  const key = deriveAesKey(secret);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
-  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-  const dec = Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]);
-  return dec.toString('utf8');
-}
+  function decryptSecret(encoded, secret, { allowPlaintextFallback = false } = {}) {
+    const val = String(encoded ?? '');
+    if (!val) return '';
+    if (!val.startsWith('enc:v1:')) {
+      if (allowPlaintextFallback) return val;
+      throw new Error('Encrypted secret is missing expected enc:v1: envelope');
+    }
+    const parts = val.split(':');
+    if (parts.length !== 5) {
+      throw new Error('Malformed encrypted secret payload');
+    }
+    const [, , ivHex, tagHex, dataHex] = parts;
+    const key = deriveAesKey(secret);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const dec = Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]);
+    return dec.toString('utf8');
+  }
 
-module.exports = {
-  generateUuid,
-  generateToken,
-  sha256Hex,
-  sha256File,
-  hmacSha256Hex,
-  timingSafeEqualHex,
-  encryptSecret,
-  decryptSecret,
-};
+  module.exports = {
+    generateUuid,
+    generateToken,
+    sha256Hex,
+    sha256File,
+    hmacSha256Hex,
+    timingSafeEqualHex,
+    encryptSecret,
+    decryptSecret,
+  };

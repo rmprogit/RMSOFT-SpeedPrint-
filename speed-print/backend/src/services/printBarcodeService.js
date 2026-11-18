@@ -4,9 +4,11 @@ const path = require('path');
 const crypto = require('crypto');
 const db = require('../config/database');
 const env = require('../config/env');
-const { generateUuid, sha256Hex } = require('../utils/crypto');
+const { generateUuid, generateToken, sha256Hex } = require('../utils/crypto');
 const { parsePageRange } = require('../utils/pageRange');
 const pdfService = require('./pdfService');
+const fileConvertService = require('./fileConvertService');
+const clamavService = require('./clamavService');
 const pricingService = require('./pricingService');
 const printerService = require('./printerService');
 const documentStorageService = require('./documentStorageService');
@@ -103,6 +105,7 @@ async function createPrintBarcode({
   }
 
   let printer = null;
+  let pinnedPrinterId = null;
   if (assignedPrinterId) {
     const pRows = await db.query('SELECT * FROM printers WHERE id = ? LIMIT 1', [Number(assignedPrinterId)]);
     if (pRows.length === 0) {
@@ -111,12 +114,22 @@ async function createPrintBarcode({
       throw err;
     }
     printer = printerService.normalizePrinterRow(pRows[0]);
+    pinnedPrinterId = printer.id;
   } else {
     try {
-      printer = await printerService.selectPrinterForJob({ colorMode, paperSize, sides });
+      printer = await printerService.selectPrinterForJob({
+        colorMode: colorMode === 'all' ? 'bw' : colorMode,
+        paperSize,
+        sides: sides === 'all' ? 'single' : sides,
+      });
     } catch {
       // Allow creating pricing_preset even if printer temporarily offline, unless preloaded_job
-      if (barcodeType === 'preloaded_job') throw new Error('No compatible printer available for this configuration');
+      if (barcodeType === 'preloaded_job') {
+        const err = new Error('No compatible printer available for this configuration');
+        err.statusCode = 503;
+        err.code = 'NO_PRINTER_AVAILABLE';
+        throw err;
+      }
     }
   }
 
@@ -130,13 +143,32 @@ async function createPrintBarcode({
       err.code = 'MISSING_FILE';
       throw err;
     }
+    /// note model version 3.1  and this module an <html> --- </html>
+    const scanResult = await clamavService.scanFile(uploadedFile.path);
+    if (scanResult.status === 'infected' || (env.bins.clamscanEnabled && scanResult.status === 'error')) {
+      await fsp.unlink(uploadedFile.path).catch(() => { });
+      const err = new Error(
+        scanResult.status === 'infected'
+          ? 'Security Alert: Malware detected in uploaded document'
+          : 'Security scanner temporarily unavailable. Upload rejected.'
+      );
+      err.statusCode = scanResult.status === 'infected' ? 422 : 503;
+      err.code = scanResult.status === 'infected' ? 'MALWARE_DETECTED' : 'MALWARE_SCAN_ERROR';
+      throw err;
+    }
 
-    const pdfMeta = await pdfService.inspectPdf(uploadedFile.path);
+    const pdfPathReady = await fileConvertService.ensurePdf(
+      uploadedFile.path,
+      uploadedFile.originalname,
+      uploadedFile.mimetype
+    );
+
+    const pdfMeta = await pdfService.inspectPdf(pdfPathReady);
     const documentToken = generateUuid();
     const orderUuid = generateUuid();
     const safeFilename = path.basename(uploadedFile.originalname || 'document.pdf').slice(0, 255);
     const storedPdfPath = path.join(env.storage.uploadsDir, `${documentToken}.pdf`);
-    await documentStorageService.moveFileSafe(uploadedFile.path, storedPdfPath);
+    await documentStorageService.moveFileSafe(pdfPathReady, storedPdfPath);
 
     const effectiveOrderColorMode = colorMode === 'all' ? 'bw' : colorMode;
     const effectiveOrderSides = sides === 'all' ? 'single' : sides;
@@ -161,7 +193,8 @@ async function createPrintBarcode({
       pdfMeta.pageCount
     );
 
-    const adminKioskSession = `admin_barcode_${barcodeCode}`;
+    // Cryptographically random session ID (never derived from public barcodeCode!)
+    const adminKioskSession = `admin_barcode_${generateToken(24)}`;
     const sessionTokenHash = sha256Hex(adminKioskSession);
 
     createdOrderId = await db.withTransaction(async (conn) => {
@@ -219,7 +252,7 @@ async function createPrintBarcode({
            page_range_spec, selected_pages_json, selected_page_count,
            color_mode, paper_size, sides, copies, printable_pages, physical_sheets,
            unit_price, line_subtotal, malware_scan_status, pdf_metadata_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped_not_installed', ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           orderId,
           documentToken,
@@ -241,6 +274,7 @@ async function createPrintBarcode({
           breakdown.totalPhysicalSheets,
           breakdown.unitPrice,
           breakdown.subtotalAmount,
+          scanResult.status || 'skipped_not_installed',
           JSON.stringify(pdfMeta),
         ]
       );
@@ -262,11 +296,12 @@ async function createPrintBarcode({
     });
   }
 
+  // preloaded_job barcodes point to a single order row and must always be single-use (max_uses = 1)
   const effectiveMaxUses =
-    maxUses !== null && maxUses !== undefined && maxUses !== ''
-      ? Number(maxUses)
-      : barcodeType === 'preloaded_job'
-        ? 1
+    barcodeType === 'preloaded_job'
+      ? 1
+      : maxUses !== null && maxUses !== undefined && maxUses !== ''
+        ? Number(maxUses)
         : null;
 
   const insertRes = await db.query(
@@ -282,7 +317,7 @@ async function createPrintBarcode({
       description || null,
       barcodeType,
       pricingRule ? pricingRule.id : null,
-      printer ? printer.id : null,
+      pinnedPrinterId,
       colorMode,
       paperSize,
       sides,
@@ -344,7 +379,7 @@ async function getBarcodeByCode(code) {
      LEFT JOIN print_pricing pr ON pr.id = pb.pricing_rule_id
      LEFT JOIN print_orders o ON o.id = pb.order_id
      LEFT JOIN print_order_items oi ON oi.order_id = o.id
-     WHERE UPPER(pb.barcode_code) = UPPER(?)
+     WHERE pb.barcode_code = ?
      LIMIT 1`,
     [cleanCode]
   );
@@ -376,19 +411,17 @@ async function resolvePublicScannedCode(code) {
       err.code = 'BARCODE_EXPIRED';
       throw err;
     }
-    if (pb.max_uses !== null && Number(pb.use_count) >= Number(pb.max_uses)) {
-      // If preloaded job already paid, redirect to its receipt status
+    if (
+      (pb.barcode_type === 'preloaded_job' && pb.order_payment_status === 'paid') ||
+      (pb.max_uses !== null && Number(pb.use_count) >= Number(pb.max_uses))
+    ) {
+      // Never disclose secret trackingToken on unauthenticated barcode lookup
       if (pb.barcode_type === 'preloaded_job' && pb.order_payment_status === 'paid' && pb.order_number) {
-        const rec = await db.query(
-          `SELECT tracking_token FROM barcode_records WHERE order_id = ? LIMIT 1`,
-          [pb.order_id]
-        );
         return {
           kind: 'order_receipt',
           barcodeCode: pb.barcode_code,
           orderNumber: pb.order_number,
-          orderUuid: pb.order_uuid,
-          trackingToken: rec[0]?.tracking_token || null,
+          requiresTrackingToken: true,
         };
       }
       const err = new Error('This print barcode has already reached its usage limit.');
@@ -398,7 +431,10 @@ async function resolvePublicScannedCode(code) {
     }
 
     const taxSettings = await pricingService.getTaxAndOrderSettings();
-    const effectiveUnitPrice = pb.custom_unit_price || pb.rule_unit_price || '0.00';
+    const effectiveUnitPrice =
+      pb.custom_unit_price !== null && pb.custom_unit_price !== undefined && Number(pb.custom_unit_price) > 0
+        ? pb.custom_unit_price
+        : pb.rule_unit_price || '0.00';
 
     let printerCompat = { available: true, printer: null, message: null };
     try {
@@ -406,6 +442,7 @@ async function resolvePublicScannedCode(code) {
         colorMode: pb.color_mode === 'all' ? 'bw' : pb.color_mode,
         paperSize: pb.paper_size,
         sides: pb.sides === 'all' ? 'single' : pb.sides,
+        preferredPrinterId: pb.assigned_printer_id || null,
       });
       printerCompat.printer = {
         id: p.id,
@@ -469,22 +506,24 @@ async function resolvePublicScannedCode(code) {
   }
 
   // 2. Fallback: Check paid order barcode or order number (SPYYYYMMDDXXXX)
+  // SECURITY: Never return secret trackingToken or customer PII on unauthenticated lookup by sequential order_number!
   const orderRows = await db.query(
-    `SELECT b.barcode_value, b.tracking_token, o.order_uuid, o.order_number
+    `SELECT b.barcode_value, o.order_number, o.order_status, o.payment_status
      FROM print_orders o
      LEFT JOIN barcode_records b ON b.order_id = o.id
-     WHERE UPPER(b.barcode_value) = UPPER(?) OR UPPER(o.order_number) = UPPER(?) OR UPPER(o.order_uuid) = UPPER(?)
+     WHERE b.barcode_value = ? OR o.order_number = ?
      ORDER BY o.id DESC
      LIMIT 1`,
-    [cleanCode, cleanCode, cleanCode]
+    [cleanCode, cleanCode]
   );
   if (orderRows.length > 0) {
     return {
       kind: 'order_receipt',
       barcodeCode: orderRows[0].barcode_value || orderRows[0].order_number,
       orderNumber: orderRows[0].order_number,
-      orderUuid: orderRows[0].order_uuid,
-      trackingToken: orderRows[0].tracking_token,
+      orderStatus: orderRows[0].order_status,
+      paymentStatus: orderRows[0].payment_status,
+      requiresTrackingToken: true,
     };
   }
 

@@ -44,7 +44,7 @@
 
         <div class="row g-3 mb-4">
           <div class="col-md-4">
-            <div class="ad-mode-card ps-mode-card active" data-pmode="hybrid">
+            <div class="ad-mode-card ps-mode-card active" data-pmode="hybrid" role="button" tabindex="0">
               <div class="d-flex justify-content-between align-items-center mb-1">
                 <span class="fw-bold">Auto / Hybrid</span>
                 <span class="badge bg-primary-subtle text-primary">Recommended</span>
@@ -55,7 +55,7 @@
             </div>
           </div>
           <div class="col-md-4">
-            <div class="ad-mode-card ps-mode-card" data-pmode="direct_local">
+            <div class="ad-mode-card ps-mode-card" data-pmode="direct_local" role="button" tabindex="0">
               <div class="d-flex justify-content-between align-items-center mb-1">
                 <span class="fw-bold">This Windows PC Only</span>
                 <span class="badge bg-light text-dark border">Single PC</span>
@@ -66,7 +66,7 @@
             </div>
           </div>
           <div class="col-md-4">
-            <div class="ad-mode-card ps-mode-card" data-pmode="agent_only">
+            <div class="ad-mode-card ps-mode-card" data-pmode="agent_only" role="button" tabindex="0">
               <div class="d-flex justify-content-between align-items-center mb-1">
                 <span class="fw-bold">Counter PC Agent Only</span>
                 <span class="badge bg-light text-dark border">Cloud Setup</span>
@@ -103,13 +103,16 @@
           </summary>
           <div class="row g-3 mt-1 pt-2 border-top">
             <div class="col-md-6">
-              <label class="form-label small fw-bold" for="psSumatraPath">SumatraPDF.exe Path</label>
-              <input id="psSumatraPath" type="text" class="form-control font-monospace-sm"
+              <label class="form-label small fw-bold" for="psSumatraPath">SumatraPDF.exe Path (Server Env
+                Read-Only)</label>
+              <input id="psSumatraPath" type="text" class="form-control font-monospace-sm bg-white" readonly
                 placeholder="C:\Program Files\SumatraPDF\SumatraPDF.exe" />
+              <div class="form-text">Configured via <code>SUMATRA_PDF_PATH</code> in server environment for security.
+              </div>
             </div>
             <div class="col-md-2">
               <label class="form-label small fw-bold" for="psSpoolTimeout">Timeout (sec)</label>
-              <input id="psSpoolTimeout" type="number" class="form-control" min="15" max="600" value="120" />
+              <input id="psSpoolTimeout" type="number" class="form-control" min="30" max="600" value="120" />
             </div>
             <div class="col-md-2">
               <label class="form-label small fw-bold" for="psDefaultOrientation">Orientation</label>

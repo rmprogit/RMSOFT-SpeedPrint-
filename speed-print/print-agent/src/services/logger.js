@@ -14,8 +14,19 @@ const logger = winston.createLogger({
   ),
   defaultMeta: { service: 'speed-print-agent', agentCode: config.agentCode },
   transports: [
-    new winston.transports.File({ filename: path.join(config.logsDir, 'agent-error.log'), level: 'error' }),
-    new winston.transports.File({ filename: path.join(config.logsDir, 'agent.log') }),
+    new winston.transports.File({
+      filename: path.join(config.logsDir, 'agent-error.log'),
+      level: 'error',
+      maxsize: 5 * 1024 * 1024,
+      maxFiles: 5,
+      tailable: true,
+    }),
+    new winston.transports.File({
+      filename: path.join(config.logsDir, 'agent.log'),
+      maxsize: 5 * 1024 * 1024,
+      maxFiles: 5,
+      tailable: true,
+    }),
     new winston.transports.Console({
       format: winston.format.combine(
         winston.format.colorize(),

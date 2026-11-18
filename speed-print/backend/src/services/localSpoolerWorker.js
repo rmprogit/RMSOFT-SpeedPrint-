@@ -10,6 +10,9 @@ const { logPrintEvent } = require('./auditService');
 
 let pollTimer = null;
 let busy = false;
+let jobAvailableListener = null;
+
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 
 async function claimPendingJobLocally(jobId) {
   return db.withTransaction(async (conn) => {
@@ -47,6 +50,21 @@ async function claimPendingJobLocally(jobId) {
 
 async function finalizeLocalJobStatus(job, status, extra = {}) {
   await db.withTransaction(async (conn) => {
+    const [locked] = await conn.execute(
+      `SELECT j.status, q.reprint_log_id
+       FROM print_jobs j
+       LEFT JOIN print_queue q ON q.id = j.queue_id
+       WHERE j.id = ?
+       FOR UPDATE`,
+      [job.id]
+    );
+    if (!locked.length) return;
+    const currentStatus = locked[0].status;
+    // Monotonic guard: never allow intermediate statuses to overwrite a terminal status
+    if (TERMINAL_JOB_STATUSES.has(currentStatus)) {
+      return;
+    }
+
     const requiresRecovery = status === 'uncertain' ? 1 : 0;
     await conn.execute(
       `UPDATE print_jobs
@@ -84,7 +102,18 @@ async function finalizeLocalJobStatus(job, status, extra = {}) {
     await conn.execute('UPDATE print_queue SET status = ? WHERE id = ?', [queueStatus, job.queue_id]);
     await queueService.syncOrderStatusFromJobsInTx(conn, job.order_id);
 
-    if (status === 'completed' || status === 'failed') {
+    const reprintLogId = locked[0].reprint_log_id;
+    if (reprintLogId && (status === 'completed' || status === 'failed')) {
+      const [repJobs] = await conn.execute(
+        `SELECT j.status FROM print_jobs j JOIN print_queue q ON q.id = j.queue_id WHERE q.reprint_log_id = ?`,
+        [reprintLogId]
+      );
+      if (repJobs.length > 0 && repJobs.every((r) => r.status === 'completed')) {
+        await conn.execute(`UPDATE reprint_logs SET status = 'completed' WHERE id = ?`, [reprintLogId]);
+      } else if (repJobs.some((r) => r.status === 'failed')) {
+        await conn.execute(`UPDATE reprint_logs SET status = 'failed' WHERE id = ?`, [reprintLogId]);
+      }
+    } else if (status === 'completed' || status === 'failed') {
       await conn.execute(`UPDATE reprint_logs SET status = ? WHERE new_job_id = ?`, [status, job.id]);
     }
 
@@ -112,9 +141,20 @@ async function processLocalQueueTick() {
       return;
     }
 
-    // In hybrid mode, let connected WS Print Agents pick up jobs first unless direct_local is chosen
-    if (settings.printExecutionMode === 'hybrid' && agentSocket.getConnectedAgentIds().length > 0) {
-      return;
+    // In hybrid mode, let connected WS OR active HTTP-polling Print Agents pick up jobs first unless direct_local is chosen
+    if (settings.printExecutionMode === 'hybrid') {
+      if (agentSocket.getConnectedAgentIds().length > 0) {
+        return;
+      }
+      const httpAgentRows = await db.query(
+        `SELECT 1 FROM printer_agents
+         WHERE status = 'active' AND is_paused = 0
+           AND last_heartbeat_at >= TIMESTAMPADD(SECOND, -45, NOW())
+         LIMIT 1`
+      );
+      if (httpAgentRows.length > 0) {
+        return;
+      }
     }
 
     const pending = await db.query(
@@ -138,6 +178,7 @@ async function processLocalQueueTick() {
       const instructions =
         typeof job.instructions_json === 'string' ? JSON.parse(job.instructions_json) : job.instructions_json;
 
+      let spooled = false;
       try {
         let localFilePath = job.file_path;
         if (!localFilePath || !fs.existsSync(localFilePath)) {
@@ -187,28 +228,34 @@ async function processLocalQueueTick() {
         const preIds = new Set(preJobs.map((p) => p.Id));
 
         await finalizeLocalJobStatus(job, 'spooling');
+        const trackController = new AbortController();
         const printPromise = localPrinterService.runLocalSumatraPrint({
           windowsPrinterName: job.windows_printer_name,
           pdfPath: localFilePath,
           instructions,
           configuredSumatraPath: settings.sumatraPdfPath,
+          timeoutMs: settings.spoolTimeoutMs,
         });
+        // Prevent unhandled rejection if trackSpoolerCompletion returns early on jam/paper_out while Sumatra exits later
+        printPromise.catch(() => {});
 
-        const outcomePromise = localPrinterService.trackSpoolerCompletion({
+        const outcome = await localPrinterService.trackSpoolerCompletion({
           windowsPrinterName: job.windows_printer_name,
           preExistingJobIds: preIds,
           timeoutMs: settings.spoolTimeoutMs,
           printPromise,
+          signal: trackController.signal,
+          ignoreOfflineStatus: Boolean(instructions?.ignoreOfflineStatus),
           onSpoolerJobDetected: async (spoolerJobId) => {
+            spooled = true;
             await finalizeLocalJobStatus(job, 'printing', { spoolerJobId });
           },
         });
 
-        const [outcome] = await Promise.all([outcomePromise, printPromise]);
         await finalizeLocalJobStatus(job, outcome.outcome, outcome);
       } catch (err) {
-        logger.error('Local spooler job failed', { jobId: job.id, error: err.message });
-        await finalizeLocalJobStatus(job, 'failed', {
+        logger.error('Local spooler job failed', { jobId: job.id, spooled, error: err.message });
+        await finalizeLocalJobStatus(job, spooled ? 'uncertain' : 'failed', {
           errorCode: err.code || 'LOCAL_SPOOLER_ERROR',
           errorMessage: err.message,
         });
@@ -223,14 +270,19 @@ async function processLocalQueueTick() {
 
 function startLocalSpoolerWorker() {
   if (pollTimer || process.env.NODE_ENV === 'test') return;
-  queueService.queueEvents.on('job:available', () => {
+  jobAvailableListener = () => {
     setTimeout(() => processLocalQueueTick(), 15);
-  });
+  };
+  queueService.queueEvents.on('job:available', jobAvailableListener);
   pollTimer = setInterval(processLocalQueueTick, 1500);
   pollTimer.unref();
 }
 
 function stopLocalSpoolerWorker() {
+  if (jobAvailableListener) {
+    queueService.queueEvents.off('job:available', jobAvailableListener);
+    jobAvailableListener = null;
+  }
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;

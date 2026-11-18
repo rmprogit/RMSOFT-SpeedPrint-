@@ -75,9 +75,8 @@ async function inspectPdf(filePath) {
     throw e;
   }
 
-  const head = bytes.subarray(0, 1024).toString('latin1');
-  const magicIdx = head.indexOf('%PDF-');
-  if (magicIdx < 0 || magicIdx > 64) {
+  const head = bytes.subarray(0, 8).toString('latin1');
+  if (!head.startsWith('%PDF-')) {
     const e = new Error('Invalid file format: file does not start with a valid %PDF- header');
     e.statusCode = 400;
     e.code = 'INVALID_PDF_HEADER';

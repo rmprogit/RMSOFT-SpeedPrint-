@@ -1,6 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const crypto = require('crypto');
+const vm = require('vm');
 
 const repoRoot = path.resolve(__dirname, '..');
 const publicDir = path.join(repoRoot, 'public');
@@ -29,20 +31,95 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function collectFilesForZip(dir, relBase = '', excludeTop = new Set(['node_modules', 'logs', 'work', 'tests', '.env'])) {
+function collectFilesRecursive(dir, relBase = '', filterFn = () => true) {
   const items = [];
+  if (!fs.existsSync(dir)) return items;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
-    if (!relBase && excludeTop.has(entry.name)) continue;
-    if (relPath === 'src/queue/agent-state.json') continue;
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      items.push(...collectFilesForZip(fullPath, relPath, excludeTop));
-    } else if (entry.isFile()) {
+      items.push(...collectFilesRecursive(fullPath, relPath, filterFn));
+    } else if (entry.isFile() && filterFn(relPath, entry.name)) {
       items.push({ relPath, fullPath });
     }
   }
   return items;
+}
+
+/**
+ * Strict allowlist for the public Windows Print Agent ZIP so secrets (.env),
+ * runtime queues, PDFs, logs, or tests can never leak into /public/downloads.
+ */
+function collectFilesForZip(agentRoot) {
+  const items = [];
+  const allowRootFiles = ['package.json', 'package-lock.json', '1-CLICK-INSTALL.bat'];
+  for (const name of allowRootFiles) {
+    const fullPath = path.join(agentRoot, name);
+    if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+      items.push({ relPath: name, fullPath });
+    }
+  }
+
+  // src/**/*.js only
+  items.push(
+    ...collectFilesRecursive(
+      path.join(agentRoot, 'src'),
+      'src',
+      (relPath, name) => !name.startsWith('.') && name.endsWith('.js')
+    )
+  );
+
+  // installer/** (non-hidden files)
+  items.push(
+    ...collectFilesRecursive(
+      path.join(agentRoot, 'installer'),
+      'installer',
+      (_relPath, name) => !name.startsWith('.')
+    )
+  );
+
+  items.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return items;
+}
+
+function verifyFrontendSources() {
+  const allJs = collectFilesRecursive(frontendRoot, '', (_rel, name) => name.endsWith('.js'));
+  for (const file of allJs) {
+    const code = fs.readFileSync(file.fullPath, 'utf8');
+    try {
+      // Syntax check before publishing to public/
+      new vm.Script(code, { filename: file.relPath });
+    } catch (err) {
+      throw new Error(`Frontend JS syntax check failed in ${file.relPath}: ${err.message}`);
+    }
+  }
+
+  const allHtml = collectFilesRecursive(frontendRoot, '', (_rel, name) => name.endsWith('.html'));
+  for (const file of allHtml) {
+    const html = fs.readFileSync(file.fullPath, 'utf8');
+    if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html)) {
+      throw new Error(`Inline <script> tag detected in ${file.relPath} (violates strict CSP)`);
+    }
+    if (/\sonclick\s*=/i.test(html)) {
+      throw new Error(`Inline onclick= handler detected in ${file.relPath} (violates strict CSP)`);
+    }
+  }
+
+  const customerIndex = fs.readFileSync(path.join(frontendRoot, 'customer', 'index.html'), 'utf8');
+  const customerScan = fs.readFileSync(path.join(frontendRoot, 'customer', 'scan.html'), 'utf8');
+  const htmlChecks = [
+    ['customer/index.html', customerIndex, /<input[^>]*id="pdfFileInput"[^>]*multiple/i],
+    ['customer/index.html', customerIndex, /<input[^>]*id="addMoreFileInput"[^>]*multiple/i],
+    ['customer/scan.html', customerScan, /<input[^>]*id="scanPdfFileInput"[^>]*multiple/i],
+    ['customer/scan.html', customerScan, /<input[^>]*id="scanAddMoreFileInput"[^>]*multiple/i],
+  ];
+  for (const [label, content, regex] of htmlChecks) {
+    if (!regex.test(content)) {
+      throw new Error(`HTML sanity check failed in ${label}: missing pattern ${regex}`);
+    }
+  }
+
+  console.log(`[prepare-vercel] Verified ${allJs.length} JS files and ${allHtml.length} HTML files before build.`);
 }
 
 function buildZipBuffer(files) {
@@ -126,7 +203,41 @@ function copyRecursive(src, dest) {
   fs.cpSync(src, dest, { recursive: true, force: true });
 }
 
+function shouldIncludeVendorFile(dir, fileName) {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.map') || lower.endsWith('.d.ts') || lower.endsWith('.cjs') || lower.includes('.rtl.')) {
+    return false;
+  }
+  // Skip unminified duplicate when a sibling .min.<ext> exists
+  if (!lower.includes('.min.')) {
+    const minCandidate = fileName.replace(/\.(js|mjs|css)$/i, '.min.$1');
+    if (minCandidate !== fileName && fs.existsSync(path.join(dir, minCandidate))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function copyVendorFiltered(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const srcPath = path.join(src, entry.name);
+    const destPath = path.join(dest, entry.name);
+    if (entry.isDirectory()) {
+      // Skip TypeScript declaration directories and internal chart.js/jsbarcode source subtrees
+      const skipDirs = new Set(['types', 'chunks', 'controllers', 'core', 'elements', 'helpers', 'platform', 'plugins', 'scales', 'barcodes']);
+      if (skipDirs.has(entry.name.toLowerCase())) continue;
+      copyVendorFiltered(srcPath, destPath);
+    } else if (entry.isFile() && shouldIncludeVendorFile(src, entry.name)) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
 function main() {
+  // 0. Pre-flight syntax & HTML CSP/multi-file checks before modifying public/
+  verifyFrontendSources();
+
   fs.rmSync(publicDir, { recursive: true, force: true });
   fs.mkdirSync(publicDir, { recursive: true });
 
@@ -135,7 +246,7 @@ function main() {
   copyRecursive(path.join(frontendRoot, 'assets'), path.join(publicDir, 'assets'));
   copyRecursive(path.join(frontendRoot, 'admin'), path.join(publicDir, 'admin'));
 
-  // 2. Vendor browser assets -> /public/vendor
+  // 2. Vendor browser assets -> /public/vendor (filtered: no source maps, .d.ts, .rtl., or unminified duplicates)
   const vendorCopies = [
     ['bootstrap/dist/css', path.join('vendor', 'bootstrap', 'css')],
     ['bootstrap/dist/js', path.join('vendor', 'bootstrap', 'js')],
@@ -147,14 +258,22 @@ function main() {
   for (const [pkgSubpath, targetRel] of vendorCopies) {
     const srcDir = resolvePackageSubdir(pkgSubpath);
     const destDir = path.join(publicDir, targetRel);
-    copyRecursive(srcDir, destDir);
+    copyVendorFiltered(srcDir, destDir);
   }
 
-  // 2b. Package Windows Print Agent (.zip + PowerShell 1-click installer) -> /public/downloads
+  // 2b. Package Windows Print Agent (.zip + SHA-256 + PowerShell 1-click installer) -> /public/downloads
   const downloadsDir = path.join(publicDir, 'downloads');
   fs.mkdirSync(downloadsDir, { recursive: true });
   const agentFiles = collectFilesForZip(printAgentRoot);
-  fs.writeFileSync(path.join(downloadsDir, 'rmsoftspeed-print-agent.zip'), buildZipBuffer(agentFiles));
+  const zipBuf = buildZipBuffer(agentFiles);
+  const zipPath = path.join(downloadsDir, 'rmsoftspeed-print-agent.zip');
+  fs.writeFileSync(zipPath, zipBuf);
+  const zipSha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
+  fs.writeFileSync(
+    path.join(downloadsDir, 'rmsoftspeed-print-agent.zip.sha256'),
+    `${zipSha256}  rmsoftspeed-print-agent.zip\n`,
+    'utf8'
+  );
   fs.copyFileSync(
     path.join(printAgentRoot, 'installer', 'install-print-agent.ps1'),
     path.join(downloadsDir, 'install-print-agent.ps1')
@@ -171,13 +290,19 @@ function main() {
     'js/track.js',
     'assets/js/qrcode-helper.js',
     'admin/index.html',
+    'admin/login.html',
     'admin/orders.html',
     'admin/js/admin-shell.js',
     'admin/js/admin.js',
+    'admin/js/login.js',
     'vendor/bootstrap/css/bootstrap.min.css',
+    'vendor/bootstrap/js/bootstrap.bundle.min.js',
     'vendor/pdfjs/pdf.min.mjs',
     'vendor/pdfjs/pdf.worker.min.mjs',
+    'vendor/jsbarcode/JsBarcode.all.min.js',
+    'vendor/chartjs/chart.umd.min.js',
     'downloads/rmsoftspeed-print-agent.zip',
+    'downloads/rmsoftspeed-print-agent.zip.sha256',
     'downloads/install-print-agent.ps1',
   ];
 
@@ -188,7 +313,7 @@ function main() {
     }
   }
 
-  console.log(`[prepare-vercel] Built static public/ assets cleanly (${requiredFiles.length} checks passed).`);
+  console.log(`[prepare-vercel] Built static public/ assets cleanly (${requiredFiles.length} checks passed, zip sha256=${zipSha256.slice(0, 12)}...).`);
 }
 
 main();

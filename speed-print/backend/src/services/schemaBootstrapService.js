@@ -36,6 +36,17 @@ async function hasColumn(tableName, columnName) {
   return rows.length > 0;
 }
 
+async function hasIndex(tableName, indexName) {
+  const rows = await db.query(
+    `SELECT 1 AS ok
+     FROM INFORMATION_SCHEMA.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?
+     LIMIT 1`,
+    [tableName, indexName]
+  );
+  return rows.length > 0;
+}
+
 async function ensureCoreSchemaAndAdminSeed() {
   const coreCheck = await db.query(
     `SELECT COUNT(*) AS cnt
@@ -56,7 +67,10 @@ async function ensureCoreSchemaAndAdminSeed() {
       timezone: 'Z',
     };
     if (env.db.ssl) {
-      connConfig.ssl = { rejectUnauthorized: env.db.sslRejectUnauthorized };
+      connConfig.ssl = {
+        rejectUnauthorized: env.db.sslRejectUnauthorized,
+        ...(env.db.sslCa ? { ca: env.db.sslCa } : {}),
+      };
     }
 
     const conn = await mysql.createConnection(connConfig);
@@ -91,10 +105,10 @@ async function ensureCoreSchemaAndAdminSeed() {
 }
 
 /**
- * Ensures core schema, migration 003 tables/columns, stored_documents table, and default settings exist cleanly at boot
+ * Ensures core schema, migration 003/004 tables/columns, stored_documents table, and default settings exist cleanly at boot
  * even if deployed to a fresh database or started without running `npm run migrate`.
  */
-const SCHEMA_BOOTSTRAP_VERSION = 'v2';
+const SCHEMA_BOOTSTRAP_VERSION = 'v3';
 
 async function ensureExtendedSchema() {
   try {
@@ -189,75 +203,88 @@ async function ensureExtendedSchema() {
       `),
     ]);
 
-    const [hasOrderCol, hasAgentCol] = await Promise.all([
-      hasColumn('print_orders', 'source_barcode_id'),
-      hasColumn('printer_agents', 'discovered_printers_json'),
-    ]);
+    const [hasOrderCol, hasAgentCol, hasUserTokenVer, hasReprintJobIdx, hasOrdersPaidIdx, hasOrdersPurgeIdx] =
+      await Promise.all([
+        hasColumn('print_orders', 'source_barcode_id'),
+        hasColumn('printer_agents', 'discovered_printers_json'),
+        hasColumn('users', 'token_version'),
+        hasIndex('reprint_logs', 'idx_reprint_logs_new_job_id'),
+        hasIndex('print_orders', 'idx_orders_payment_paid_at'),
+        hasIndex('print_orders', 'idx_orders_purge_status'),
+      ]);
 
-    const ddlTasks = [];
+    // Execute DDL changes sequentially so partial failure never commits schema_bootstrap_version
     if (!hasOrderCol) {
-      ddlTasks.push(
-        db.query(`
-          ALTER TABLE print_orders
-          ADD COLUMN source_barcode_id BIGINT UNSIGNED NULL AFTER assigned_printer_id,
-          ADD KEY idx_orders_source_barcode (source_barcode_id)
-        `)
-      );
+      await db.query(`
+        ALTER TABLE print_orders
+        ADD COLUMN source_barcode_id BIGINT UNSIGNED NULL AFTER assigned_printer_id,
+        ADD KEY idx_orders_source_barcode (source_barcode_id)
+      `);
     }
     if (!hasAgentCol) {
-      ddlTasks.push(
-        db.query(`
-          ALTER TABLE printer_agents
-          ADD COLUMN discovered_printers_json JSON NULL AFTER app_version
-        `)
-      );
+      await db.query(`
+        ALTER TABLE printer_agents
+        ADD COLUMN discovered_printers_json JSON NULL AFTER app_version
+      `);
     }
-    ddlTasks.push(
-      db.query(`
-        ALTER TABLE print_payments
-        MODIFY COLUMN verification_source VARCHAR(64) NULL
-      `).catch(() => { }),
-      db.query(`
-        ALTER TABLE printers
-        MODIFY COLUMN printer_type ENUM('bw', 'color', 'all') NOT NULL
-      `).catch(() => { }),
-      db.query(`
+    if (!hasUserTokenVer) {
+      await db.query(`
+        ALTER TABLE users
+        ADD COLUMN token_version INT UNSIGNED NOT NULL DEFAULT 0 AFTER is_active
+      `);
+    }
+    if (!hasReprintJobIdx) {
+      await db.query(`ALTER TABLE reprint_logs ADD KEY idx_reprint_logs_new_job_id (new_job_id)`).catch(() => { });
+    }
+    if (!hasOrdersPaidIdx) {
+      await db.query(`ALTER TABLE print_orders ADD KEY idx_orders_payment_paid_at (payment_status, paid_at)`).catch(() => { });
+    }
+    if (!hasOrdersPurgeIdx) {
+      await db
+        .query(`ALTER TABLE print_orders ADD KEY idx_orders_purge_status (document_purged_at, order_status, payment_status)`)
+        .catch(() => { });
+    }
+
+    await db.query(`ALTER TABLE print_payments MODIFY COLUMN verification_source VARCHAR(64) NULL`).catch(() => { });
+    await db
+      .query(`ALTER TABLE print_payments MODIFY COLUMN status ENUM('created','authorized','captured','failed','refund_pending','refunded') NOT NULL DEFAULT 'created'`)
+      .catch(() => { });
+    await db.query(`ALTER TABLE printers MODIFY COLUMN printer_type ENUM('bw', 'color', 'all') NOT NULL`).catch(() => { });
+    await db
+      .query(`
         ALTER TABLE print_barcodes
         MODIFY COLUMN color_mode ENUM('bw', 'color', 'all') NOT NULL DEFAULT 'bw',
         MODIFY COLUMN sides ENUM('single', 'double', 'all') NOT NULL DEFAULT 'single'
-      `).catch(() => { })
+      `)
+      .catch(() => { });
+
+    // NEVER overwrite existing setting values (protects live Razorpay keys, UPI VPA, and admin settings!)
+    const placeholders = DEFAULT_EXTENDED_SETTINGS.map(() => '(?, ?, ?, ?, ?)').join(', ');
+    await db.query(
+      `INSERT IGNORE INTO system_settings (setting_key, setting_value, value_type, description, is_public)
+       VALUES ${placeholders}`,
+      DEFAULT_EXTENDED_SETTINGS.flat()
     );
 
-    const allSettings = [
-      ...DEFAULT_EXTENDED_SETTINGS,
-      ['schema_bootstrap_version', SCHEMA_BOOTSTRAP_VERSION, 'string', 'Internal schema bootstrap marker', 0],
-    ];
-    const placeholders = allSettings.map(() => '(?, ?, ?, ?, ?)').join(', ');
-    const flatParams = allSettings.flat();
-    ddlTasks.push(
-      db.query(
-        `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public)
-         VALUES ${placeholders}
-         ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
-        flatParams
-      )
+    await db.query(
+      `UPDATE system_settings
+       SET setting_value = 'RMSoftSpeed'
+       WHERE setting_key IN ('shop_name', 'upi_merchant_name') AND UPPER(TRIM(setting_value)) = 'SPEED PRINT'`
     );
-    ddlTasks.push(
-      db.query(
-        `UPDATE system_settings
-         SET setting_value = 'RMSoftSpeed'
-         WHERE setting_key IN ('shop_name', 'upi_merchant_name') AND UPPER(TRIM(setting_value)) = 'SPEED PRINT'`
-      )
-    );
-    ddlTasks.push(
-      db.query(
-        `UPDATE system_settings
-         SET setting_value = 'RMSoftSpeed Kiosk Center'
-         WHERE setting_key = 'shop_address' AND LOWER(TRIM(setting_value)) = 'speed print kiosk center'`
-      )
+    await db.query(
+      `UPDATE system_settings
+       SET setting_value = 'RMSoftSpeed Kiosk Center'
+       WHERE setting_key = 'shop_address' AND LOWER(TRIM(setting_value)) = 'speed print kiosk center'`
     );
 
-    await Promise.all(ddlTasks);
+    // Stamp bootstrap version ONLY after all DDL and default inserts succeeded
+    await db.query(
+      `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public)
+       VALUES ('schema_bootstrap_version', ?, 'string', 'Internal schema bootstrap marker', 0)
+       ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
+      [SCHEMA_BOOTSTRAP_VERSION]
+    );
+
     return true;
   } catch (err) {
     logger.warn('Extended schema bootstrap check skipped/failed', { error: err.message });

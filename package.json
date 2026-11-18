@@ -11,7 +11,8 @@
     "test": "npm --prefix speed-print/backend test && npm --prefix speed-print/print-agent test",
     "test:unit": "npm --prefix speed-print/backend run test:unit && npm --prefix speed-print/print-agent test",
     "agent": "npm --prefix speed-print/print-agent start",
-    "agent:register": "npm --prefix speed-print/print-agent run register"
+    "agent:register": "npm --prefix speed-print/print-agent run register",
+    "build:downloads": "node scripts/prepare-vercel.js"
   }
 }
 

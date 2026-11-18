@@ -8,12 +8,28 @@ function normalizeReportType(type, fallback = 'all') {
   return fallback;
 }
 
+function isValidYmd(y, m, d) {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (y < 1970 || y > 2037 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 function normalizeDateInput(val, fallback) {
   const s = String(val || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const [y, m, d] = s.split('-').map(Number);
+    if (isValidYmd(y, m, d)) return s;
+    if (y > 2037 && m >= 1 && m <= 12 && d >= 1 && d <= 31) return '2037-12-31';
+    return fallback;
+  }
   if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(s)) {
-    const [d, m, y] = s.split('/');
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+    const [d, m, y] = s.split('/').map(Number);
+    if (isValidYmd(y, m, d)) {
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+    if (y > 2037 && m >= 1 && m <= 12 && d >= 1 && d <= 31) return '2037-12-31';
+    return fallback;
   }
   return fallback;
 }
@@ -95,11 +111,17 @@ async function getShopMeta() {
 }
 
 async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
-  let from = normalizeDateInput(fromDate, '2000-01-01');
-  let to = normalizeDateInput(toDate, '2099-12-31');
+  const defaultTo = new Date().toISOString().slice(0, 10);
+  const defaultFrom = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  let from = normalizeDateInput(fromDate, defaultFrom);
+  let to = normalizeDateInput(toDate, defaultTo);
   if (from > to) {
     [from, to] = [to, from];
   }
+  const fromTs = `${from} 00:00:00`;
+  const toNextDate = new Date(`${to}T00:00:00Z`);
+  toNextDate.setUTCDate(toNextDate.getUTCDate() + 1);
+  const toExclusiveTs = `${toNextDate.toISOString().slice(0, 10)} 00:00:00`;
   const reportType = normalizeReportType(type, 'all');
   const includeSummary = reportType === 'summary' || reportType === 'all';
   const includeDetails = reportType === 'details' || reportType === 'all';
@@ -114,8 +136,9 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
             COALESCE(SUM(gst_amount), 0.00) AS total_gst,
             COALESCE(SUM(total_amount), 0.00) AS total_revenue
      FROM print_orders
-     WHERE payment_status = 'paid' AND DATE(COALESCE(paid_at, created_at)) BETWEEN ? AND ?`,
-    [from, to]
+     WHERE payment_status = 'paid'
+       AND ((paid_at >= ? AND paid_at < ?) OR (paid_at IS NULL AND created_at >= ? AND created_at < ?))`,
+    [fromTs, toExclusiveTs, fromTs, toExclusiveTs]
   );
 
   const summaryPromises = includeSummary
@@ -129,10 +152,11 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                   COALESCE(SUM(gst_amount), 0.00) AS gst_total,
                   COALESCE(SUM(total_amount), 0.00) AS revenue_total
            FROM print_orders
-           WHERE payment_status = 'paid' AND DATE(COALESCE(paid_at, created_at)) BETWEEN ? AND ?
+           WHERE payment_status = 'paid'
+             AND ((paid_at >= ? AND paid_at < ?) OR (paid_at IS NULL AND created_at >= ? AND created_at < ?))
            GROUP BY DATE(COALESCE(paid_at, created_at))
            ORDER BY sale_date DESC`,
-          [from, to]
+          [fromTs, toExclusiveTs, fromTs, toExclusiveTs]
         ),
         db.query(
           `SELECT DATE_FORMAT(COALESCE(paid_at, created_at), '%Y-%m') AS sale_month,
@@ -143,10 +167,11 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                   COALESCE(SUM(gst_amount), 0.00) AS gst_total,
                   COALESCE(SUM(total_amount), 0.00) AS revenue_total
            FROM print_orders
-           WHERE payment_status = 'paid' AND DATE(COALESCE(paid_at, created_at)) BETWEEN ? AND ?
+           WHERE payment_status = 'paid'
+             AND ((paid_at >= ? AND paid_at < ?) OR (paid_at IS NULL AND created_at >= ? AND created_at < ?))
            GROUP BY DATE_FORMAT(COALESCE(paid_at, created_at), '%Y-%m')
            ORDER BY sale_month DESC`,
-          [from, to]
+          [fromTs, toExclusiveTs, fromTs, toExclusiveTs]
         ),
         db.query(
           `SELECT COALESCE(p.display_name, 'Unassigned') AS printer_name,
@@ -157,10 +182,11 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                   COALESCE(SUM(o.total_amount), 0.00) AS revenue_total
            FROM print_orders o
            LEFT JOIN printers p ON p.id = o.assigned_printer_id
-           WHERE o.payment_status = 'paid' AND DATE(COALESCE(o.paid_at, o.created_at)) BETWEEN ? AND ?
-           GROUP BY p.id, p.display_name, p.printer_type, o.color_mode
+           WHERE o.payment_status = 'paid'
+             AND ((o.paid_at >= ? AND o.paid_at < ?) OR (o.paid_at IS NULL AND o.created_at >= ? AND o.created_at < ?))
+           GROUP BY p.id, COALESCE(p.display_name, 'Unassigned'), COALESCE(p.printer_type, o.color_mode)
            ORDER BY revenue_total DESC`,
-          [from, to]
+          [fromTs, toExclusiveTs, fromTs, toExclusiveTs]
         ),
         db.query(
           `SELECT color_mode,
@@ -169,9 +195,10 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                   COALESCE(SUM(physical_sheets), 0) AS sheets_used,
                   COALESCE(SUM(total_amount), 0.00) AS revenue_total
            FROM print_orders
-           WHERE payment_status = 'paid' AND DATE(COALESCE(paid_at, created_at)) BETWEEN ? AND ?
+           WHERE payment_status = 'paid'
+             AND ((paid_at >= ? AND paid_at < ?) OR (paid_at IS NULL AND created_at >= ? AND created_at < ?))
            GROUP BY color_mode`,
-          [from, to]
+          [fromTs, toExclusiveTs, fromTs, toExclusiveTs]
         ),
         db.query(
           `SELECT COALESCE(pay.method, 'razorpay') AS payment_method,
@@ -190,10 +217,11 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
                GROUP BY order_id
              ) pm ON pm.max_id = p1.id
            ) pay ON pay.order_id = o.id
-           WHERE o.payment_status = 'paid' AND DATE(COALESCE(o.paid_at, o.created_at)) BETWEEN ? AND ?
+           WHERE o.payment_status = 'paid'
+             AND ((o.paid_at >= ? AND o.paid_at < ?) OR (o.paid_at IS NULL AND o.created_at >= ? AND o.created_at < ?))
            GROUP BY COALESCE(pay.method, 'razorpay')
            ORDER BY revenue_total DESC`,
-          [from, to]
+          [fromTs, toExclusiveTs, fromTs, toExclusiveTs]
         ),
       ]
     : [Promise.resolve([]), Promise.resolve([]), Promise.resolve([]), Promise.resolve([]), Promise.resolve([])];
@@ -253,9 +281,11 @@ async function getSalesReport({ fromDate, toDate, type = 'all' } = {}) {
              GROUP BY order_id
            ) pm ON pm.max_id = p1.id
          ) pay ON pay.order_id = o.id
-         WHERE o.payment_status = 'paid' AND DATE(COALESCE(o.paid_at, o.created_at)) BETWEEN ? AND ?
-         ORDER BY COALESCE(o.paid_at, o.created_at) DESC, o.id DESC`,
-        [from, to]
+         WHERE o.payment_status = 'paid'
+           AND ((o.paid_at >= ? AND o.paid_at < ?) OR (o.paid_at IS NULL AND o.created_at >= ? AND o.created_at < ?))
+         ORDER BY COALESCE(o.paid_at, o.created_at) DESC, o.id DESC
+         LIMIT 5000`,
+        [fromTs, toExclusiveTs, fromTs, toExclusiveTs]
       )
     : Promise.resolve([]);
 
@@ -617,6 +647,12 @@ async function generateSummaryExcelBuffer(reportData) {
   return workbook.xlsx.writeBuffer();
 }
 
+function sanitizeExcelCell(val) {
+  if (typeof val !== 'string') return val;
+  // Prevent CWE-1236 spreadsheet formula injection
+  return /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+}
+
 async function generateDetailsExcelBuffer(reportData) {
   const workbook = new ExcelJS.Workbook();
   const shopName = reportData.shopMeta?.shopName || 'RMSoftSpeed';
@@ -630,17 +666,17 @@ async function generateDetailsExcelBuffer(reportData) {
   const detailRows = orders.map((o, idx) => ({
     sno: idx + 1,
     paid_at: fmtDateTimeIso(o.paid_at || o.created_at),
-    order_number: o.order_number || o.order_uuid,
-    order_status: String(o.order_status || '').toUpperCase(),
-    customer_name: o.customer_name || 'Walk-in',
-    customer_phone: o.customer_phone || '-',
-    original_filename: o.original_filename || '-',
-    printer_name: o.printer_name || 'Unassigned',
-    color_mode: String(o.color_mode || '').toUpperCase(),
-    paper_size: o.paper_size || 'A4',
-    sides: o.sides || 'single',
+    order_number: sanitizeExcelCell(o.order_number || o.order_uuid),
+    order_status: sanitizeExcelCell(String(o.order_status || '').toUpperCase()),
+    customer_name: sanitizeExcelCell(o.customer_name || 'Walk-in'),
+    customer_phone: sanitizeExcelCell(o.customer_phone || '-'),
+    original_filename: sanitizeExcelCell(o.original_filename || '-'),
+    printer_name: sanitizeExcelCell(o.printer_name || 'Unassigned'),
+    color_mode: sanitizeExcelCell(String(o.color_mode || '').toUpperCase()),
+    paper_size: sanitizeExcelCell(o.paper_size || 'A4'),
+    sides: sanitizeExcelCell(o.sides || 'single'),
     copies: Number(o.copies || 1),
-    page_range_spec: o.page_range_spec || 'all',
+    page_range_spec: sanitizeExcelCell(o.page_range_spec || 'all'),
     printable_pages: Number(o.printable_pages || 0),
     physical_sheets: Number(o.physical_sheets || 0),
     unit_price: toNum(o.unit_price),
@@ -649,9 +685,9 @@ async function generateDetailsExcelBuffer(reportData) {
     taxable_amount: toNum(o.taxable_amount),
     gst_amount: toNum(o.gst_amount),
     total_amount: toNum(o.total_amount),
-    payment_method: o.payment_method_label || formatPaymentMethodLabel(o.payment_method),
-    payment_ref: o.payment_ref || o.gateway_order_id || '-',
-    source_barcode_code: o.source_barcode_code || '-',
+    payment_method: sanitizeExcelCell(o.payment_method_label || formatPaymentMethodLabel(o.payment_method)),
+    payment_ref: sanitizeExcelCell(o.payment_ref || o.gateway_order_id || '-'),
+    source_barcode_code: sanitizeExcelCell(o.source_barcode_code || '-'),
   }));
 
   buildTableWorksheet(workbook, {
@@ -865,12 +901,15 @@ function stampPdfPageFooters(doc, footerLabel) {
   const range = doc.bufferedPageRange();
   for (let i = range.start; i < range.start + range.count; i += 1) {
     doc.switchToPage(i);
-    const y = doc.page.height - 24;
+    const prevBottom = doc.page.margins.bottom;
+    doc.page.margins.bottom = 0;
+    const y = doc.page.height - 20;
     const x = doc.page.margins.left;
     const w = doc.page.width - doc.page.margins.left - doc.page.margins.right;
     doc.font('Helvetica').fontSize(7.5).fillColor('#64748b');
     doc.text(footerLabel, x, y, { width: w * 0.7, align: 'left', lineBreak: false });
     doc.text(`Page ${i + 1} of ${range.count}`, x + w * 0.7, y, { width: w * 0.3, align: 'right', lineBreak: false });
+    doc.page.margins.bottom = prevBottom;
   }
 }
 
@@ -1057,6 +1096,12 @@ function generateDetailsPdfBuffer(reportData) {
 
     const s = reportData.summary || {};
     const orders = reportData.detailedOrders || [];
+    const expPages = orders.reduce((a, o) => a + Number(o.printable_pages || 0), 0);
+    const expSheets = orders.reduce((a, o) => a + Number(o.physical_sheets || 0), 0);
+    const expTaxable = orders.reduce((a, o) => a + toNum(o.taxable_amount), 0);
+    const expGst = orders.reduce((a, o) => a + toNum(o.gst_amount), 0);
+    const expRevenue = orders.reduce((a, o) => a + toNum(o.total_amount), 0);
+    const isTruncated = Number(s.orders_count || 0) > orders.length;
     const startX = doc.page.margins.left;
     const usableW = doc.page.width - doc.page.margins.left - doc.page.margins.right;
 
@@ -1065,8 +1110,9 @@ function generateDetailsPdfBuffer(reportData) {
     doc.save();
     doc.roundedRect(startX, barY, usableW, 24, 4).fillAndStroke('#f8fafc', '#cbd5e1');
     doc.restore();
+    const orderCountLabel = isTruncated ? `${orders.length} of ${s.orders_count} (capped)` : `${orders.length}`;
     doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#0f172a').text(
-      `Orders: ${orders.length}   |   Pages Printed: ${s.total_pages || 0}   |   Sheets Used: ${s.total_sheets || 0}   |   Taxable: INR ${toMoneyStr(s.total_taxable)}   |   GST: INR ${toMoneyStr(s.total_gst)}   |   Total Revenue: INR ${toMoneyStr(s.total_revenue)}`,
+      `Orders: ${orderCountLabel}   |   Pages Printed: ${expPages}   |   Sheets Used: ${expSheets}   |   Taxable: INR ${toMoneyStr(expTaxable)}   |   GST: INR ${toMoneyStr(expGst)}   |   Total Revenue: INR ${toMoneyStr(expRevenue)}`,
       startX + 10,
       barY + 7,
       { width: usableW - 20, lineBreak: false }
@@ -1113,11 +1159,11 @@ function generateDetailsPdfBuffer(reportData) {
         customer: '',
         spec: '',
         printer: '',
-        pgSh: `${s.total_pages || 0}p/${s.total_sheets || 0}s`,
+        pgSh: `${expPages}p/${expSheets}s`,
         method: '',
-        taxable: toMoneyStr(s.total_taxable),
-        gst: toMoneyStr(s.total_gst),
-        total: toMoneyStr(s.total_revenue),
+        taxable: toMoneyStr(expTaxable),
+        gst: toMoneyStr(expGst),
+        total: toMoneyStr(expRevenue),
       },
       emptyText: 'No paid orders found in selected date range.',
     });

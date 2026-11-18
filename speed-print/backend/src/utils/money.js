@@ -46,7 +46,12 @@ function parsePercentToBasisPoints(percentInput) {
   }
   const [whole, frac = ''] = str.split('.');
   const paddedFrac = (frac + '00').slice(0, 2);
-  return Number(whole) * 100 + Number(paddedFrac);
+  const extraDigit = frac.length > 2 ? Number(frac[2]) : 0;
+  let bps = Number(whole) * 100 + Number(paddedFrac);
+  if (extraDigit >= 5) {
+    bps += 1;
+  }
+  return bps;
 }
 
 function applyPercentagePaise(amountPaise, percentInput) {

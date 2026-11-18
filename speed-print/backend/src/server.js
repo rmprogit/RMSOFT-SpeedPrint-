@@ -11,6 +11,7 @@ const { startCleanupJob, stopCleanupJob } = require('./jobs/cleanupJob');
 const { ensureExtendedSchema } = require('./services/schemaBootstrapService');
 const { refreshRazorpayConfigFromDb } = require('./services/razorpayService');
 const { startLocalSpoolerWorker, stopLocalSpoolerWorker } = require('./services/localSpoolerWorker');
+const { stopPowerShellSession } = require('./utils/psSession');
 
 function createServer() {
   if (env.httpsEnabled) {
@@ -50,6 +51,7 @@ async function start() {
     logger.info(`Received ${signal}; shutting down gracefully...`);
     stopCleanupJob();
     stopLocalSpoolerWorker();
+    stopPowerShellSession();
     server.close(async () => {
       await db.closePool();
       process.exit(0);

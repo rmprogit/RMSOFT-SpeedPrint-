@@ -7,10 +7,59 @@
   "outputDirectory": "public",
   "functions": {
     "api/index.js": {
-      "includeFiles": "speed-print/backend/migrations/**"
+      "includeFiles": "speed-print/backend/migrations/**",
+      "maxDuration": 30
     }
   },
+  "crons": [
+    {
+      "path": "/api/internal/cleanup",
+      "schedule": "0 * * * *"
+    }
+  ],
   "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'self'; script-src 'self' https://checkout.razorpay.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.razorpay.com; connect-src 'self' https://api.razorpay.com https://lumberjack.razorpay.com; frame-src 'self' https://api.razorpay.com https://checkout.razorpay.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        },
+        {
+          "key": "Strict-Transport-Security",
+          "value": "max-age=31536000; includeSubDomains"
+        },
+        {
+          "key": "Permissions-Policy",
+          "value": "camera=(self), microphone=(), geolocation=()"
+        }
+      ]
+    },
+    {
+      "source": "/downloads/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache"
+        },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        }
+      ]
+    },
     {
       "source": "/vendor/(.*)",
       "headers": [
@@ -36,6 +85,7 @@
     { "source": "/track", "destination": "/track.html" },
     { "source": "/admin", "destination": "/admin/index.html" },
     { "source": "/admin/", "destination": "/admin/index.html" },
+    { "source": "/admin/login", "destination": "/admin/login.html" },
     { "source": "/admin/audit", "destination": "/admin/audit.html" },
     { "source": "/admin/barcodes", "destination": "/admin/barcodes.html" },
     { "source": "/admin/gateway", "destination": "/admin/gateway.html" },

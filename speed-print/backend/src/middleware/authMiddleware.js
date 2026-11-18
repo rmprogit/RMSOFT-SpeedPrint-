@@ -16,14 +16,25 @@ async function requireAdminAuth(req, res, next) {
       return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Authentication token required' });
     }
 
-    const decoded = authService.verifyJwtToken(token);
+    let decoded;
+    try {
+      decoded = authService.verifyJwtToken(token);
+    } catch {
+      return res.status(401).json({ error: 'INVALID_TOKEN', message: 'Invalid or expired authentication token' });
+    }
+
     const rows = await db.query(
-      'SELECT id, full_name, email, role, is_active FROM users WHERE id = ? LIMIT 1',
+      'SELECT id, full_name, email, role, is_active, token_version FROM users WHERE id = ? LIMIT 1',
       [Number(decoded.sub)]
     );
 
     if (rows.length === 0 || !rows[0].is_active) {
       return res.status(401).json({ error: 'UNAUTHORIZED', message: 'User account inactive or missing' });
+    }
+
+    const dbTokenVersion = Number(rows[0].token_version || 0);
+    if (decoded.tv === undefined || Number(decoded.tv) !== dbTokenVersion) {
+      return res.status(401).json({ error: 'TOKEN_REVOKED', message: 'Session has been revoked; please log in again' });
     }
 
     req.user = {
@@ -34,7 +45,7 @@ async function requireAdminAuth(req, res, next) {
     };
     return next();
   } catch (err) {
-    return res.status(401).json({ error: 'INVALID_TOKEN', message: 'Invalid or expired authentication token' });
+    return next(err);
   }
 }
 

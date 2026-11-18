@@ -1,8 +1,30 @@
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
+const db = require('../config/database');
 const env = require('../config/env');
 const { generateUuid } = require('../utils/crypto');
+
+let cachedMaxPdfMb = env.storage.maxPdfSizeMb;
+let cachedMaxPdfExpiresAt = 0;
+
+async function getEffectiveMaxPdfSizeMb() {
+  if (env.isTest) return env.storage.maxPdfSizeMb;
+  const now = Date.now();
+  if (now < cachedMaxPdfExpiresAt) return cachedMaxPdfMb;
+  try {
+    const rows = await db.query(
+      `SELECT setting_value FROM system_settings WHERE setting_key = 'max_pdf_size_mb' LIMIT 1`
+    );
+    const val = Number(rows[0]?.setting_value);
+    cachedMaxPdfMb = Number.isFinite(val) && val >= 1 && val <= 200 ? val : env.storage.maxPdfSizeMb;
+    cachedMaxPdfExpiresAt = now + 30000;
+  } catch {
+    cachedMaxPdfMb = env.storage.maxPdfSizeMb;
+    cachedMaxPdfExpiresAt = now + 10000;
+  }
+  return cachedMaxPdfMb;
+}
 
 function ensureStorageDirs() {
   for (const dir of [
@@ -26,44 +48,38 @@ const storage = multer.diskStorage({
     ensureStorageDirs();
     cb(null, env.storage.tempDir);
   },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase();
-    cb(null, `${generateUuid()}${ext || '.tmp'}`);
+  filename: (_req, _file, cb) => {
+    // Always write temp files with fixed non-executable .upload extension
+    cb(null, `${generateUuid()}.upload`);
   },
 });
 
 const ALLOWED_EXTS = new Set([
   '.pdf',
-  '.doc',
   '.docx',
   '.jpg',
   '.jpeg',
   '.png',
-  '.webp',
-  '.bmp',
-  '.gif',
 ]);
 
 const ALLOWED_MIMES = new Set([
   'application/pdf',
   'application/x-pdf',
-  'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'image/jpeg',
   'image/pjpeg',
   'image/png',
-  'image/webp',
-  'image/bmp',
-  'image/gif',
-  'application/octet-stream',
 ]);
 
 function fileFilter(_req, file, cb) {
   const ext = path.extname(file.originalname || '').toLowerCase();
   const mime = (file.mimetype || '').toLowerCase();
-  if (!ALLOWED_EXTS.has(ext) && !ALLOWED_MIMES.has(mime) && !mime.startsWith('image/')) {
+  // Require allowlisted extension AND (matching allowlisted MIME or empty/generic browser MIME only for valid extensions)
+  const extAllowed = ALLOWED_EXTS.has(ext);
+  const mimeAllowed = ALLOWED_MIMES.has(mime);
+  if (!extAllowed || (mime && !mimeAllowed && mime !== 'application/octet-stream')) {
     const err = new Error(
-      'Only PDF, Word (.doc, .docx), and Image (.jpg, .png, etc.) files are accepted'
+      'Only PDF (.pdf), Word (.docx), and Image (.jpg, .jpeg, .png) files are accepted'
     );
     err.statusCode = 400;
     err.code = 'INVALID_FILE_TYPE';
@@ -72,25 +88,31 @@ function fileFilter(_req, file, cb) {
   return cb(null, true);
 }
 
-const baseUpload = multer({
-  storage,
-  fileFilter,
-  limits: {
-    fileSize: env.storage.maxPdfSizeMb * 1024 * 1024,
-    files: 1,
-  },
-});
-
 const pdfUpload = {
   single: (primaryField = 'pdf') => {
-    return (req, res, next) => {
-      baseUpload.fields([
+    return async (req, res, next) => {
+      const maxMb = await getEffectiveMaxPdfSizeMb();
+      req.effectiveMaxPdfSizeMb = maxMb;
+      const upload = multer({
+        storage,
+        fileFilter,
+        limits: {
+          fileSize: maxMb * 1024 * 1024,
+          files: 1,
+        },
+      });
+      upload.fields([
         { name: primaryField, maxCount: 1 },
         { name: 'pdf', maxCount: 1 },
         { name: 'file', maxCount: 1 },
         { name: 'document', maxCount: 1 },
       ])(req, res, (err) => {
-        if (err) return next(err);
+        if (err) {
+          if (err.code === 'LIMIT_FILE_SIZE') {
+            err.maxFileSizeMb = maxMb;
+          }
+          return next(err);
+        }
         if (req.files) {
           req.file =
             req.files[primaryField]?.[0] ||
@@ -107,4 +129,7 @@ const pdfUpload = {
 
 module.exports = {
   pdfUpload,
+  invalidateMaxPdfCache: () => {
+    cachedMaxPdfExpiresAt = 0;
+  },
 };

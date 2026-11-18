@@ -1,6 +1,6 @@
 const { z } = require('zod');
 const { sha256Hex } = require('../utils/crypto');
-const { KIOSK_COOKIE } = require('../middleware/csrfMiddleware');
+const { KIOSK_COOKIE, getSignedCookieValue } = require('../middleware/csrfMiddleware');
 const paymentService = require('../services/paymentService');
 
 const createOrderSchema = z.object({
@@ -35,10 +35,14 @@ const failedSchema = z.object({
   error_description: z.string().max(255).optional(),
 });
 
+function resolveKioskSessionId(req) {
+  return req.headers['x-kiosk-session'] || getSignedCookieValue(req, KIOSK_COOKIE);
+}
+
 async function createOrder(req, res, next) {
   try {
     const body = createOrderSchema.parse(req.body);
-    const kioskSessionId = req.headers['x-kiosk-session'] || req.cookies?.[KIOSK_COOKIE];
+    const kioskSessionId = resolveKioskSessionId(req);
     if (!kioskSessionId) {
       return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Kiosk session required' });
     }
@@ -70,11 +74,17 @@ async function verifyPayment(req, res, next) {
 async function reportFailure(req, res, next) {
   try {
     const body = failedSchema.parse(req.body);
+    const kioskSessionId = resolveKioskSessionId(req);
+    if (!kioskSessionId) {
+      return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Kiosk session required' });
+    }
     await paymentService.recordPaymentFailure({
       razorpayOrderId: body.razorpay_order_id,
       razorpayPaymentId: body.razorpay_payment_id || null,
       failureCode: body.error_code || 'CUSTOMER_CANCELLED',
       failureDescription: body.error_description || 'Payment failed or cancelled by customer',
+      kioskSessionTokenHash: sha256Hex(kioskSessionId),
+      requireOwnership: true,
     });
     return res.json({ recorded: true });
   } catch (err) {
@@ -102,7 +112,7 @@ async function handleWebhook(req, res, next) {
 async function createCashOrder(req, res, next) {
   try {
     const body = createOrderSchema.parse(req.body);
-    const kioskSessionId = req.headers['x-kiosk-session'] || req.cookies?.[KIOSK_COOKIE];
+    const kioskSessionId = resolveKioskSessionId(req);
     if (!kioskSessionId) {
       return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Kiosk session required' });
     }
@@ -119,7 +129,7 @@ async function createCashOrder(req, res, next) {
 async function createUpiOrder(req, res, next) {
   try {
     const body = createOrderSchema.parse(req.body);
-    const kioskSessionId = req.headers['x-kiosk-session'] || req.cookies?.[KIOSK_COOKIE];
+    const kioskSessionId = resolveKioskSessionId(req);
     if (!kioskSessionId) {
       return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Kiosk session required' });
     }
@@ -136,7 +146,14 @@ async function createUpiOrder(req, res, next) {
 async function submitUpiUtr(req, res, next) {
   try {
     const body = upiUtrSchema.parse(req.body);
-    const result = await paymentService.submitUpiUtrClaim(body);
+    const kioskSessionId = resolveKioskSessionId(req);
+    if (!kioskSessionId) {
+      return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Kiosk session required' });
+    }
+    const result = await paymentService.submitUpiUtrClaim({
+      ...body,
+      kioskSessionTokenHash: sha256Hex(kioskSessionId),
+    });
     return res.json(result);
   } catch (err) {
     return next(err);

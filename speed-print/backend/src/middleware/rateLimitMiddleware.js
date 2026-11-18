@@ -39,10 +39,30 @@ const paymentLimiter = rateLimit({
   message: { error: 'PAYMENT_RATE_LIMITED', message: 'Too many payment requests. Please wait.' },
 });
 
+const webhookLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: Number(process.env.RATE_LIMIT_WEBHOOK_MAX || 120),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: skipInTest,
+  message: { error: 'WEBHOOK_RATE_LIMITED', message: 'Too many webhook deliveries.' },
+});
+
+const qrLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: Number(process.env.RATE_LIMIT_QR_MAX || 60),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: skipInTest,
+  message: { error: 'QR_RATE_LIMITED', message: 'Too many QR generation requests.' },
+});
+
 module.exports = {
   generalLimiter,
   authLimiter,
   uploadLimiter,
   paymentLimiter,
+  webhookLimiter,
+  qrLimiter,
 };
 

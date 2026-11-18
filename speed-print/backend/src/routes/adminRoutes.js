@@ -2,10 +2,12 @@ const express = require('express');
 const adminController = require('../controllers/adminController');
 const reportController = require('../controllers/reportController');
 const { requireAdminAuth, requirePermission } = require('../middleware/authMiddleware');
+const { requireCsrfIfCookieAuth } = require('../middleware/csrfMiddleware');
 const { pdfUpload } = require('../middleware/uploadMiddleware');
 
 const router = express.Router();
 
+router.use(requireCsrfIfCookieAuth);
 router.use(requireAdminAuth);
 
 router.get('/dashboard', requirePermission('dashboard:read'), adminController.getDashboard);
@@ -20,7 +22,7 @@ router.post('/jobs/:jobId/recover', requirePermission('orders:recover'), adminCo
 // Printers, real OS/Agent discovery, Spooler Queue control & Print Setup
 router.get('/printers', requirePermission('printers:read'), adminController.listPrinters);
 router.get('/printers/diagnostics', requirePermission('printers:read'), adminController.getPrintDiagnostics);
-router.post('/printers/discover', requirePermission('printers:read'), adminController.discoverPrinters);
+router.post('/printers/discover', requirePermission('printers:write'), adminController.discoverPrinters);
 router.post('/printers/test', requirePermission('printers:test'), adminController.testPrinter);
 router.get('/printers/:id/spooler', requirePermission('printers:read'), adminController.getPrinterSpooler);
 router.post('/printers/:id/spooler/action', requirePermission('printers:write'), adminController.controlPrinterSpooler);
@@ -54,7 +56,7 @@ router.delete('/barcodes/:id', requirePermission('barcodes:write'), adminControl
 // Payments, UPI Counter Approval, Reconcile & Refunds
 router.get('/payments', requirePermission('payments:read'), adminController.listPayments);
 router.post('/payments/:id/approve-counter', requirePermission('payments:approve'), adminController.approveCounterPayment);
-router.post('/payments/:id/reconcile', requirePermission('payments:read'), adminController.reconcilePayment);
+router.post('/payments/:id/reconcile', requirePermission('payments:approve'), adminController.reconcilePayment);
 router.post('/payments/:id/refund', requirePermission('payments:refund'), adminController.refundPayment);
 
 // Reports & Exports

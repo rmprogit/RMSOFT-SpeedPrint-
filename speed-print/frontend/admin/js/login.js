@@ -6,16 +6,32 @@
 (function () {
   'use strict';
 
-  /* ── If already logged in, redirect straight to dashboard ── */
-  const existingToken = sessionStorage.getItem('sp_admin_jwt');
-  if (existingToken) {
-    // Quick verify before redirecting
-    fetch('/api/auth/me', {
-      headers: { Authorization: `Bearer ${existingToken}` },
-    })
-      .then((r) => { if (r.ok) window.location.replace('/admin/index.html'); })
-      .catch(() => { /* token invalid – stay on login */ });
+  /* Clean up any legacy JWT stored in sessionStorage */
+  try {
+    sessionStorage.removeItem('sp_admin_jwt');
+  } catch { /* ignore storage errors */ }
+
+  function getSafeNextUrl() {
+    const raw = new URLSearchParams(window.location.search).get('next') || '';
+    if (
+      raw &&
+      raw.startsWith('/admin/') &&
+      !raw.startsWith('//') &&
+      !raw.includes('\\') &&
+      !/[\x00-\x1f\x7f]/.test(raw) &&
+      !raw.startsWith('/admin/login')
+    ) {
+      return raw;
+    }
+    return '/admin/index.html';
   }
+
+  /* ── If already logged in via HttpOnly cookie, redirect to validated ?next= or dashboard ── */
+  fetch('/api/auth/me', { credentials: 'same-origin' })
+    .then((r) => {
+      if (r.ok) window.location.replace(getSafeNextUrl());
+    })
+    .catch(() => { /* not signed in or offline – stay on login */ });
 
   /* ── DOM refs ── */
   const form      = document.getElementById('loginForm');
@@ -66,6 +82,7 @@
     try {
       const resp = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email:    emailEl.value.trim(),
@@ -79,11 +96,8 @@
         throw new Error(data.message || `Login failed (${resp.status})`);
       }
 
-      sessionStorage.setItem('sp_admin_jwt', data.token);
-
-      /* Redirect to the page the user originally wanted, or dashboard */
-      const next = new URLSearchParams(window.location.search).get('next');
-      window.location.replace(next && next.startsWith('/admin/') ? next : '/admin/index.html');
+      /* Redirect to the validated same-origin page the user wanted, or dashboard */
+      window.location.replace(getSafeNextUrl());
 
     } catch (err) {
       showAlert(err.message || 'Something went wrong. Please try again.');

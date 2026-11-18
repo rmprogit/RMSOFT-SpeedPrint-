@@ -1,8 +1,13 @@
+try {
+  sessionStorage.removeItem('sp_admin_jwt');
+} catch { /* ignore storage errors */ }
+
 const state = {
-  token: sessionStorage.getItem('sp_admin_jwt') || '',
+  csrfToken: '',
   user: null,
   activePage: document.body.dataset.page || 'overview',
   ordersPage: 1,
+  ordersTotalPages: 1,
   reportType: 'summary',
   reportData: null,
   detailsPage: 1,
@@ -27,6 +32,26 @@ const state = {
   handledQueryScan: false,
 };
 
+function getCookie(name) {
+  const prefix = `${name}=`;
+  const parts = String(document.cookie || '').split(';');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      try {
+        return decodeURIComponent(trimmed.slice(prefix.length));
+      } catch {
+        return trimmed.slice(prefix.length);
+      }
+    }
+  }
+  return '';
+}
+
+function getCsrfToken() {
+  return getCookie('sp_csrf') || state.csrfToken || '';
+}
+
 const modalCache = new Map();
 function getModal(id) {
   if (modalCache.has(id)) return modalCache.get(id);
@@ -38,6 +63,10 @@ function getModal(id) {
 }
 
 function onEl(id, event, handler) {
+  if (typeof event !== 'string' || typeof handler !== 'function') {
+    console.error('[admin] Invalid onEl registration:', { id, event });
+    return;
+  }
   const el = document.getElementById(id);
   if (el) el.addEventListener(event, handler);
 }
@@ -55,7 +84,14 @@ function esc(val) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatLocalYmd(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 function fmtDateOnly(val) {
@@ -183,7 +219,7 @@ function notifyToast(msg, type = 'success') {
         <span aria-hidden="true">${icon}</span>
         <span>${esc(msg)}</span>
       </div>
-      <button type="button" class="${closeCls} me-2 m-auto" data-bs-dismiss="toast"></button>
+      <button type="button" class="${closeCls} me-2 m-auto" data-bs-dismiss="toast" aria-label="Close"></button>
     </div>
   `;
   container.appendChild(toastEl);
@@ -305,22 +341,36 @@ function askConfirm({ title = 'Confirm Action', message, confirmLabel = 'Confirm
 }
 
 async function api(url, opts = {}) {
+  const method = String(opts.method || 'GET').toUpperCase();
   const headers = new Headers(opts.headers || {});
-  if (state.token) {
-    headers.set('Authorization', `Bearer ${state.token}`);
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    const csrf = getCsrfToken();
+    if (csrf) {
+      headers.set('X-CSRF-Token', csrf);
+    }
   }
-  const resp = await fetch(url, { ...opts, headers });
+  const resp = await fetch(url, { ...opts, method, headers, credentials: 'same-origin' });
   if (resp.status === 401 && url !== '/api/auth/login') {
-    logout();
-    throw new Error('Session expired. Please sign in again.');
+    const err = new Error('Session expired. Please sign in again.');
+    err.status = 401;
+    logout({ skipRemote: true });
+    throw err;
   }
   const ct = resp.headers.get('content-type') || '';
   if (ct.includes('application/json')) {
     const data = await resp.json();
-    if (!resp.ok) throw new Error(data.message || `Error ${resp.status}`);
+    if (!resp.ok) {
+      const err = new Error(data.message || `Error ${resp.status}`);
+      err.status = resp.status;
+      throw err;
+    }
     return data;
   }
-  if (!resp.ok) throw new Error(`Request failed (${resp.status})`);
+  if (!resp.ok) {
+    const err = new Error(`Request failed (${resp.status})`);
+    err.status = resp.status;
+    throw err;
+  }
   return resp;
 }
 
@@ -389,16 +439,36 @@ function syncOrderQuickChips() {
   });
 }
 
-async function checkAuthAndBoot() {
-  if (!state.token) {
-    _redirectToLogin();
-    return;
+function showBootErrorBanner(message) {
+  const loader = document.getElementById('adminBootLoader');
+  if (!loader) return;
+  loader.classList.remove('d-none');
+  loader.innerHTML = `
+    <div class="alert alert-danger shadow-sm text-center" style="max-width: 440px;">
+      <div class="fw-bold mb-1">Unable to connect to Admin Server</div>
+      <div class="small mb-3">${esc(message || 'Network or server error occurred.')}</div>
+      <div class="d-flex justify-content-center gap-2">
+        <button id="btnRetryBoot" type="button" class="btn btn-sm btn-primary fw-semibold">Retry</button>
+        <a href="/admin/login.html" class="btn btn-sm btn-outline-secondary">Sign In Page</a>
+      </div>
+    </div>
+  `;
+  const retryBtn = document.getElementById('btnRetryBoot');
+  if (retryBtn) {
+    retryBtn.addEventListener('click', () => {
+      loader.innerHTML = '<div class="spinner-border text-primary" role="status" aria-hidden="true"></div><div>Loading RMSoftSpeed Admin...</div>';
+      checkAuthAndBoot();
+    });
   }
+}
+
+async function checkAuthAndBoot() {
   try {
-    const { user } = await api('/api/auth/me');
-    state.user = user;
-    document.getElementById('sidebarUserName').textContent = user.fullName;
-    document.getElementById('sidebarUserRole').textContent = user.role.replace('_', ' ');
+    const me = await api('/api/auth/me');
+    state.user = me.user;
+    if (me.csrfToken) state.csrfToken = me.csrfToken;
+    document.getElementById('sidebarUserName').textContent = state.user.fullName;
+    document.getElementById('sidebarUserRole').textContent = state.user.role.replace('_', ' ');
     document.getElementById('adminBootLoader')?.classList.add('d-none');
     document.getElementById('dashboardView').classList.remove('d-none');
     applyRbacVisibility();
@@ -412,16 +482,30 @@ async function checkAuthAndBoot() {
       state.handledQueryScan = true;
       await openOrderInspector(autoScanRef, !qp.get('order'));
     }
-  } catch {
-    logout();
+  } catch (err) {
+    if (err && (err.status === 401 || err.status === 403)) {
+      logout({ skipRemote: true });
+      return;
+    }
+    showBootErrorBanner(err?.message || 'Temporary server or network error. Please retry.');
   }
 }
 
-function logout() {
+async function logout({ skipRemote = false } = {}) {
   stopAutoRefresh();
-  state.token = '';
+  const csrf = getCsrfToken();
   state.user = null;
-  sessionStorage.removeItem('sp_admin_jwt');
+  state.csrfToken = '';
+  try {
+    sessionStorage.removeItem('sp_admin_jwt');
+  } catch { /* ignore */ }
+  if (!skipRemote) {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: csrf ? { 'X-CSRF-Token': csrf } : {},
+    }).catch(() => {});
+  }
   _redirectToLogin();
 }
 
@@ -434,7 +518,7 @@ function startAutoRefresh() {
   stopAutoRefresh();
   state.autoRefreshTimer = setInterval(() => {
     const enabled = document.getElementById('toggleAutoRefresh')?.checked;
-    if (!enabled || state.modalOpenCount > 0 || !state.token) return;
+    if (!enabled || state.modalOpenCount > 0 || !state.user) return;
     if (['overview', 'orders', 'payments'].includes(state.activePage)) {
       loadActivePage({ silent: true }).catch(() => { });
     } else {
@@ -826,13 +910,13 @@ async function loadOverview({ silent = false } = {}) {
   const agentStatusEl = document.getElementById('overviewAgentStatus');
   if (agentStatusEl) {
     const agents = data.agents || [];
-    const connectedAgent = agents.find((a) => a.wsConnected || a.httpConnected || a.status === 'active');
+    const connectedAgent = agents.find((a) => a.wsConnected || a.httpConnected);
     if (connectedAgent) {
       agentStatusEl.innerHTML = `<span class="pulse-indicator bg-success" style="width: 6px; height: 6px;"></span> <span>Print Agent: <strong>${esc(connectedAgent.agent_name || connectedAgent.hostname || 'Active')}</strong></span>`;
-    } else if (data.printSettings?.directSpoolerEnabled) {
+    } else if (data.alerts?.directSpoolerEnabled) {
       agentStatusEl.innerHTML = `<span class="pulse-indicator bg-primary" style="width: 6px; height: 6px;"></span> <span>Direct Windows Spooler Mode</span>`;
     } else {
-      agentStatusEl.innerHTML = `<span class="pulse-indicator bg-secondary" style="width: 6px; height: 6px;"></span> <span>Local Spooler Active</span>`;
+      agentStatusEl.innerHTML = `<span class="pulse-indicator bg-secondary" style="width: 6px; height: 6px;"></span> <span>No Print Agent Connected</span>`;
     }
   }
 
@@ -883,7 +967,8 @@ async function loadOverview({ silent = false } = {}) {
 
           let actionBtn = `<button type="button" class="btn btn-xs btn-outline-primary open-order-link" data-ref="${esc(ref)}">Inspect</button>`;
           if (isCounterPending) {
-            actionBtn = `<a href="/admin/payments.html" class="btn btn-xs btn-warning fw-bold text-dark">Approve Cash</a>`;
+            const approveText = o.payment_method === 'upi_counter' ? 'Approve UPI' : 'Approve Cash';
+            actionBtn = `<a href="/admin/payments.html" class="btn btn-xs btn-warning fw-bold text-dark">${approveText}</a>`;
           } else if (isFailed) {
             actionBtn = `<button type="button" class="btn btn-xs btn-danger fw-bold open-order-link" data-ref="${esc(ref)}">Recover</button>`;
           }
@@ -911,6 +996,76 @@ async function loadOverview({ silent = false } = {}) {
         })
         .join('');
     }
+  }
+
+  // Populate Counter Quick Rate Reference dynamically from live pricing rules
+  const counterPricingEl = document.getElementById('counterPricingCards');
+  if (counterPricingEl) {
+    loadCounterQuickPricing(counterPricingEl);
+  }
+}
+
+async function loadCounterQuickPricing(containerEl) {
+  try {
+    let rules = [];
+    if (can('pricing:read')) {
+      const pData = await api('/api/admin/pricing');
+      rules = (pData.pricing || []).filter((r) => r.is_active);
+    } else {
+      const resp = await fetch('/api/customer/session', { credentials: 'same-origin' });
+      if (resp.ok) {
+        const sess = await resp.json();
+        rules = (sess.pricing || []).filter((r) => r.is_active !== 0 && r.is_active !== false);
+      }
+    }
+
+    if (!rules.length) {
+      containerEl.innerHTML = '<div class="col-12 small text-muted py-2">No active pricing rules configured.</div>';
+      return;
+    }
+
+    const grouped = new Map();
+    for (const r of rules) {
+      const key = `${r.paper_size}_${r.color_mode}`;
+      if (!grouped.has(key)) {
+        grouped.set(key, { paperSize: r.paper_size, colorMode: r.color_mode, single: null, double: null });
+      }
+      const g = grouped.get(key);
+      if (r.sides === 'single') g.single = r;
+      else if (r.sides === 'double') g.double = r;
+    }
+
+    const preferredOrder = ['A4_bw', 'A4_color', 'A3_bw', 'A3_color', 'Letter_bw', 'Letter_color'];
+    const sorted = Array.from(grouped.entries())
+      .sort(([a], [b]) => {
+        const ia = preferredOrder.indexOf(a);
+        const ib = preferredOrder.indexOf(b);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      })
+      .map(([, v]) => v)
+      .slice(0, 4);
+
+    containerEl.innerHTML = sorted
+      .map((g) => {
+        const isColor = g.colorMode === 'color';
+        const title = `${g.paperSize} ${isColor ? 'Color Document' : 'Black & White'}`;
+        const parts = [];
+        if (g.single) {
+          parts.push(`₹${esc(g.single.unit_price)} <span class="small fw-normal text-muted">/ single</span>`);
+        }
+        if (g.double) {
+          parts.push(`₹${esc(g.double.unit_price)} <span class="small fw-normal text-muted">/ b2b</span>`);
+        }
+        return `<div class="col-6 col-md-3">
+          <div class="p-2 border rounded bg-light h-100">
+            <div class="small ${isColor ? 'text-primary' : 'text-muted'} fw-semibold">${esc(title)}</div>
+            <div class="fw-bold ${isColor ? 'text-primary' : 'text-dark'} mt-1">${parts.join(' &bull; ') || '-'}</div>
+          </div>
+        </div>`;
+      })
+      .join('');
+  } catch {
+    containerEl.innerHTML = '<div class="col-12 small text-muted py-2">Live rates unavailable. <a href="/admin/pricing.html">View Pricing Rules</a></div>';
   }
 }
 
@@ -1001,9 +1156,11 @@ async function loadOrders({ silent = false } = {}) {
       .join('') || '<tr><td colspan="8" class="text-muted text-center py-4">No matching orders found. Try clearing filters above.</td></tr>';
 
   const p = data.pagination;
-  document.getElementById('ordersPaginationInfo').textContent = `Page ${p.page} of ${Math.max(1, p.totalPages)} (${p.total} total orders)`;
-  document.getElementById('btnOrdersPrev').disabled = p.page <= 1;
-  document.getElementById('btnOrdersNext').disabled = p.page >= p.totalPages;
+  state.ordersPage = Math.max(1, Number(p.page || 1));
+  state.ordersTotalPages = Math.max(1, Number(p.totalPages || 1));
+  document.getElementById('ordersPaginationInfo').textContent = `Page ${state.ordersPage} of ${state.ordersTotalPages} (${p.total} total orders)`;
+  document.getElementById('btnOrdersPrev').disabled = state.ordersPage <= 1;
+  document.getElementById('btnOrdersNext').disabled = state.ordersPage >= state.ordersTotalPages;
 }
 
 async function openOrderInspector(orderRef, isBarcodeScan = false) {
@@ -1031,7 +1188,44 @@ async function openOrderInspector(orderRef, isBarcodeScan = false) {
 
     const o = data.order;
     const barcodeVal = o.barcode_value || o.order_number;
-    const latestJob = data.jobs?.[0];
+    const items = Array.isArray(data.items) ? data.items : [];
+    const itemsHtml =
+      items.length > 1
+        ? `<div class="mb-1">Files (<strong>${items.length}</strong>):
+            <ul class="mb-1 ps-3">
+              ${items
+                .map(
+                  (it, idx) =>
+                    `<li><strong>${idx + 1}. ${esc(it.original_filename || 'document.pdf')}</strong> &mdash; ${Number(
+                      it.selected_page_count || it.total_pages || 0
+                    )}p &times; ${Number(it.copies || o.copies || 1)} copy(ies)</li>`
+                )
+                .join('')}
+            </ul>
+          </div>`
+        : `<div>File: <strong>${esc(items[0]?.original_filename || '-')}</strong>${
+            items[0]?.total_pages ? ` (${Number(items[0].total_pages)}p)` : ''
+          }</div>`;
+
+    const recoverableStatuses = ['uncertain', 'failed', 'printing', 'spooling', 'claimed', 'downloading'];
+    const recoverableJobs = (data.jobs || []).filter((j) => recoverableStatuses.includes(j.status));
+    const recoveryHtml =
+      recoverableJobs.length > 0 && can('orders:recover')
+        ? recoverableJobs
+            .map(
+              (job) => `<div class="alert alert-warning recover-job-card">
+                <div class="fw-bold mb-1">Operator Recovery Console (Job ${esc(job.job_number)} – ${esc(job.status)})</div>
+                <div class="small mb-2">${esc(job.error_message || 'Spooler outcome requires operator verification.')}</div>
+                <input type="text" class="form-control form-control-sm mb-2 recover-note-input" placeholder="Optional operator note (e.g. verified 10 sheets on tray)" />
+                <div class="d-flex gap-2 flex-wrap">
+                  <button type="button" class="btn btn-sm btn-success recover-job-btn" data-job="${job.id}" data-action="confirm_printed">Confirm Printed</button>
+                  <button type="button" class="btn btn-sm btn-warning recover-job-btn" data-job="${job.id}" data-action="retry_print">Authorize Retry Print</button>
+                  <button type="button" class="btn btn-sm btn-danger recover-job-btn" data-job="${job.id}" data-action="mark_failed">Mark Failed</button>
+                </div>
+              </div>`
+            )
+            .join('')
+        : '';
 
     body.innerHTML = `
       <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-3">
@@ -1048,7 +1242,7 @@ async function openOrderInspector(orderRef, isBarcodeScan = false) {
         <div class="col-md-6">
           <div class="border rounded p-2 h-100">
             <div class="fw-bold mb-1">Print Configuration</div>
-            <div>File: <strong>${esc(data.items?.[0]?.original_filename || '-')}</strong></div>
+            ${itemsHtml}
             <div>Mode: ${esc(o.color_mode.toUpperCase())} | Paper: ${esc(o.paper_size)} | Sides: ${esc(o.sides)}</div>
             <div>Copies: ${o.copies} | Printable Pages: ${o.printable_pages} | Sheets: ${o.physical_sheets}</div>
             <div>Printer: <strong>${esc(o.printer_name || '-')}</strong></div>
@@ -1069,19 +1263,7 @@ async function openOrderInspector(orderRef, isBarcodeScan = false) {
         </div>
       </div>
 
-      ${latestJob && ['uncertain', 'failed', 'printing', 'spooling'].includes(latestJob.status) && can('orders:recover')
-        ? `<div class="alert alert-warning">
-              <div class="fw-bold mb-1">Operator Recovery Console (Job ${esc(latestJob.job_number)} – ${esc(latestJob.status)})</div>
-              <div class="small mb-2">${esc(latestJob.error_message || 'Spooler outcome requires operator verification.')}</div>
-              <input id="recoverNoteInput" type="text" class="form-control form-control-sm mb-2" placeholder="Optional operator note (e.g. verified 10 sheets on tray)" />
-              <div class="d-flex gap-2 flex-wrap">
-                <button type="button" class="btn btn-sm btn-success recover-job-btn" data-job="${latestJob.id}" data-action="confirm_printed">Confirm Printed</button>
-                <button type="button" class="btn btn-sm btn-warning recover-job-btn" data-job="${latestJob.id}" data-action="retry_print">Authorize Retry Print</button>
-                <button type="button" class="btn btn-sm btn-danger recover-job-btn" data-job="${latestJob.id}" data-action="mark_failed">Mark Failed</button>
-              </div>
-            </div>`
-        : ''
-      }
+      ${recoveryHtml}
 
       ${o.payment_status === 'paid' && can('orders:reprint')
         ? `<div class="border rounded p-3 mb-3 bg-light">
@@ -1117,7 +1299,16 @@ async function openOrderInspector(orderRef, isBarcodeScan = false) {
       window.JsBarcode('#modalBarcodeSvg', barcodeVal, { format: 'CODE128', height: 50 });
     }
   } catch (err) {
-    if (!isBarcodeScan && !wasOpen) modal?.hide();
+    if (!isBarcodeScan && body) {
+      body.innerHTML = `<div class="alert alert-danger mb-0">${esc(err.message || 'Failed to load order details.')}</div>`;
+    }
+    if (!isBarcodeScan && !wasOpen) {
+      if (modalEl && !modalEl.classList.contains('show')) {
+        modalEl.addEventListener('shown.bs.modal', () => modal?.hide(), { once: true });
+      } else {
+        modal?.hide();
+      }
+    }
     notifyToast(err.message, 'danger');
   }
 }
@@ -1160,7 +1351,7 @@ async function loadPrintDiagnostics({ silent = false } = {}) {
     {
       label: 'Print Engine (SumatraPDF)',
       val: d.sumatra?.found ? 'Ready' : 'Not Found on This PC',
-      sub: d.sumatra?.found ? 'Silent PDF printing ready' : 'Set SumatraPDF.exe path in Advanced below',
+      sub: d.sumatra?.found ? 'Silent PDF printing ready' : 'Configure SUMATRA_PDF_PATH in server environment (.env)',
       ok: Boolean(d.sumatra?.found) || agentCount > 0,
       badge: d.sumatra?.found ? 'READY' : agentCount > 0 ? 'AGENT MODE' : 'CHECK',
     },
@@ -1225,11 +1416,9 @@ async function runPrinterDiscovery() {
     }
 
     for (const ag of data.agentDiscoveries || []) {
-      const recentHb =
-        ag.lastHeartbeatAt && Date.now() - new Date(ag.lastHeartbeatAt).getTime() < 90000;
       const statusBadge = ag.wsConnected
         ? '<span class="badge bg-success ms-1">Online</span>'
-        : ag.httpConnected || recentHb
+        : ag.httpConnected
           ? '<span class="badge bg-success ms-1">Online (HTTP)</span>'
           : '<span class="badge bg-secondary ms-1">Offline</span>';
       const header = `<div class="fw-bold mb-1 mt-3">Counter PC: ${esc(ag.agentName)} ${statusBadge}</div>`;
@@ -1339,12 +1528,14 @@ async function loadPrintersAndAgents() {
                   <span class="badge bg-${p.printer_type === 'all' ? 'primary' : p.printer_type === 'color' ? 'info text-dark' : 'dark'}">${p.printer_type === 'all' ? 'All (B&amp;W + Color)' : p.printer_type === 'color' ? 'Color' : 'Black &amp; White'}</span>
                   <span class="badge bg-light text-dark border">${p.supports_duplex ? 'Double-Side' : 'Single-Side'}</span>
                   <span class="badge bg-light text-dark border">${esc((p.supported_paper_sizes || ['A4']).join(', '))}</span>
+                  ${p.capabilities_json?.printProfile?.ignoreOfflineStatus ? '<span class="badge bg-success-subtle text-success border border-success-subtle">Force Online</span>' : ''}
                 </div>
 
                 ${showWarn ? `<div class="small text-danger mb-2">${esc(p.status_message)}</div>` : ''}
               </div>
 
               <div class="d-flex gap-2 flex-wrap pt-2 border-top">
+                ${(p.status === 'offline' || p.status === 'paused') && can('printers:write') ? `<button type="button" class="btn btn-sm btn-success fw-semibold printer-bring-online-btn" data-id="${p.id}">Bring Online</button>` : ''}
                 ${can('printers:test') ? `<button type="button" class="btn btn-sm btn-dark fw-semibold test-printer-btn" data-id="${p.id}">Test Print</button>` : ''}
                 <button type="button" class="btn btn-sm btn-outline-secondary spooler-printer-btn" data-id="${p.id}">Queue</button>
                 ${can('printers:write') ? `<button type="button" class="btn btn-sm btn-outline-primary edit-printer-btn" data-id="${p.id}">Edit</button>` : ''}
@@ -1361,10 +1552,8 @@ async function loadPrintersAndAgents() {
     agentsBody.innerHTML =
       agents
         .map((a) => {
-          const recentHb =
-            a.last_heartbeat_at && Date.now() - new Date(a.last_heartbeat_at).getTime() < 60000;
-          const isOnline = Boolean(a.wsConnected || recentHb);
-          const connLabel = a.wsConnected ? 'Online' : recentHb ? 'Online (HTTP)' : 'Offline';
+          const isOnline = Boolean(a.wsConnected || a.httpConnected);
+          const connLabel = a.wsConnected ? 'Online' : a.httpConnected ? 'Online (HTTP)' : 'Offline';
           return `<tr>
             <td>
               <div class="fw-bold">${esc(a.agent_name)}</div>
@@ -1420,8 +1609,9 @@ async function openSpoolerModal(printerId) {
       <div class="d-flex gap-2 flex-wrap mb-3">
         <button type="button" class="btn btn-sm btn-outline-secondary spooler-refresh-btn" data-id="${p.id}">Refresh Queue</button>
         ${can('printers:write') ? `
+          <button type="button" class="btn btn-sm btn-success spooler-ctrl-btn" data-id="${p.id}" data-action="set_online">Clear Offline / Bring Online</button>
           <button type="button" class="btn btn-sm btn-warning spooler-ctrl-btn" data-id="${p.id}" data-action="pause">Pause Spooler</button>
-          <button type="button" class="btn btn-sm btn-success spooler-ctrl-btn" data-id="${p.id}" data-action="resume">Resume Spooler</button>
+          <button type="button" class="btn btn-sm btn-outline-success spooler-ctrl-btn" data-id="${p.id}" data-action="resume">Resume Spooler</button>
           <button type="button" class="btn btn-sm btn-danger spooler-ctrl-btn" data-id="${p.id}" data-action="purge">Purge All OS Jobs</button>
           <button type="button" class="btn btn-sm btn-outline-dark spooler-defaults-btn" data-id="${p.id}">Sync Driver Defaults</button>
         ` : ''}
@@ -1487,6 +1677,8 @@ function populatePrinterModal(printerObj = null) {
   document.getElementById('pProfDpi').value = prof.dpiQuality || '';
   document.getElementById('pProfCollate').checked = prof.collate !== false;
   document.getElementById('pProfNotes').value = prof.notes || '';
+  const ignoreOfflineEl = document.getElementById('pIgnoreOffline');
+  if (ignoreOfflineEl) ignoreOfflineEl.checked = Boolean(prof.ignoreOfflineStatus);
   pm.show();
 }
 
@@ -1527,35 +1719,37 @@ async function loadBarcodesPage() {
 }
 
 function renderBarcodesTable(barcodes = null) {
-  if (!Array.isArray(barcodes)) {
-    const searchVal = (document.getElementById('barcodeSearchInput')?.value || '').trim().toLowerCase();
-    const typeFilter = document.getElementById('filterBarcodeType')?.value || '';
-    const statusFilter = document.getElementById('filterBarcodeStatus')?.value || '';
-
-    barcodes = (state.barcodesList || []).filter((b) => {
-      if (typeFilter && b.barcode_type !== typeFilter) return false;
-      if (statusFilter === 'active' && !b.is_active) return false;
-      if (statusFilter === 'inactive' && b.is_active) return false;
-      if (searchVal) {
-        const hay = [
-          b.barcode_code,
-          b.title,
-          b.description,
-          b.printer_name,
-          b.original_filename,
-          b.paper_size,
-          b.color_mode,
-          b.custom_unit_price,
-          b.fixed_amount,
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(searchVal)) return false;
-      }
-      return true;
-    });
+  if (Array.isArray(barcodes)) {
+    state.barcodesList = barcodes;
   }
+
+  const searchVal = (document.getElementById('barcodeSearchInput')?.value || '').trim().toLowerCase();
+  const typeFilter = document.getElementById('filterBarcodeType')?.value || '';
+  const statusFilter = document.getElementById('filterBarcodeStatus')?.value || '';
+
+  const filtered = (state.barcodesList || []).filter((b) => {
+    if (typeFilter && b.barcode_type !== typeFilter) return false;
+    if (statusFilter === 'active' && !b.is_active) return false;
+    if (statusFilter === 'inactive' && b.is_active) return false;
+    if (searchVal) {
+      const hay = [
+        b.barcode_code,
+        b.title,
+        b.description,
+        b.printer_name,
+        b.original_filename,
+        b.paper_size,
+        b.color_mode,
+        b.custom_unit_price,
+        b.fixed_amount,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(searchVal)) return false;
+    }
+    return true;
+  });
 
   state.barcodesById.clear();
   for (const b of state.barcodesList || []) state.barcodesById.set(Number(b.id), b);
@@ -1564,7 +1758,7 @@ function renderBarcodesTable(barcodes = null) {
   if (!body) return;
 
   body.innerHTML =
-    barcodes
+    filtered
       .map((b) => {
         const rateText = b.fixed_amount
           ? `Fixed ₹${esc(b.fixed_amount)}`
@@ -1730,6 +1924,7 @@ async function runPriceSimulation() {
         <span class="fw-semibold">₹${esc(b.subtotalAmount)}</span>
       </div>
       ${Number(b.discountAmount || 0) > 0 ? `<div class="d-flex justify-content-between mb-1 text-success"><span>Discount</span><span>-₹${esc(b.discountAmount)}</span></div>` : ''}
+      ${Number(b.minOrderAdjustment || 0) > 0 ? `<div class="d-flex justify-content-between mb-1 text-muted"><span>Minimum Order Adjustment</span><span>+₹${esc(b.minOrderAdjustment)}</span></div>` : ''}
       <div class="d-flex justify-content-between mb-2">
         <span class="text-muted">GST (${esc(b.gstRatePercent)}%)</span>
         <span class="fw-semibold">₹${esc(b.gstAmount)}</span>
@@ -1888,7 +2083,8 @@ async function loadPayments({ silent = false } = {}) {
     if (typeof raw === 'string') {
       try { raw = JSON.parse(raw); } catch { raw = {}; }
     }
-    const isUnconfirmedCash = p.method === 'cash_counter' && raw?.counterCashConfirmed === false;
+    const isUnconfirmedCash =
+      p.method === 'cash_counter' && p.status === 'captured' && raw?.counterCashConfirmed === false;
     if (['upi_counter', 'cash_counter'].includes(p.method) && (p.status === 'created' || isUnconfirmedCash)) {
       pendingCounter.push(p);
     }
@@ -1945,7 +2141,7 @@ async function loadPayments({ silent = false } = {}) {
             <div class="d-flex gap-2 flex-wrap">
               ${can('payments:approve')
             ? `<button type="button" class="btn btn-success fw-bold flex-fill approve-counter-btn" data-id="${p.id}">${approveLabel}</button>`
-            : '<span class="small text-muted">Requires Admin/Operator approval</span>'}
+            : '<span class="small text-muted">Requires Admin / Super Admin approval</span>'}
               <button type="button" class="btn btn-outline-secondary open-order-link" data-ref="${esc(orderRef)}">Inspect Order</button>
             </div>
           </div>
@@ -2004,7 +2200,7 @@ function renderPaymentsTable() {
     }
     const isCounterPending =
       ['upi_counter', 'cash_counter'].includes(p.method) &&
-      (p.status === 'created' || (p.method === 'cash_counter' && raw?.counterCashConfirmed === false));
+      (p.status === 'created' || (p.method === 'cash_counter' && p.status === 'captured' && raw?.counterCashConfirmed === false));
 
     if (statusFilter) {
       if (statusFilter === 'created') {
@@ -2063,13 +2259,13 @@ function renderPaymentsTable() {
             : p.method === 'upi_counter'
               ? '<span class="badge bg-primary-subtle text-primary-emphasis">UPI Counter</span>'
               : '<span class="badge bg-light text-dark border">Razorpay</span>';
-        const isCounterPending = ['upi_counter', 'cash_counter'].includes(p.method) && (p.status === 'created' || (p.method === 'cash_counter' && raw?.counterCashConfirmed === false));
+        const isCounterPending = ['upi_counter', 'cash_counter'].includes(p.method) && (p.status === 'created' || (p.method === 'cash_counter' && p.status === 'captured' && raw?.counterCashConfirmed === false));
         const isCounterRecord = ['upi_counter', 'cash_counter'].includes(p.method);
         const isRzpPending = !isCounterRecord && ['created', 'authorized'].includes(p.status);
         const timeStr = fmtDate(p.verified_at || p.created_at);
-        const cashDueBadge = p.method === 'cash_counter' && raw?.counterCashConfirmed === false
+        const cashDueBadge = p.method === 'cash_counter' && p.status === 'captured' && raw?.counterCashConfirmed === false
           ? ' <span class="badge bg-warning text-dark ms-1">Cash Due</span>'
-          : p.method === 'cash_counter' && raw?.counterCashConfirmed === true
+          : p.method === 'cash_counter' && p.status === 'captured' && raw?.counterCashConfirmed === true
             ? ' <span class="badge bg-success-subtle text-success ms-1">Received</span>'
             : '';
         return `<tr>
@@ -2087,7 +2283,7 @@ function renderPaymentsTable() {
           <td>
             ${isCounterPending && can('payments:approve')
             ? `<button type="button" class="btn btn-sm btn-success fw-semibold approve-counter-btn text-nowrap" data-id="${p.id}">${p.method === 'cash_counter' ? (raw?.autoPrinted ? 'Confirm Cash' : 'Confirm &amp; Print') : 'Approve UPI'}</button>`
-            : isRzpPending
+            : isRzpPending && can('payments:approve')
               ? `<button type="button" class="btn btn-sm btn-outline-primary reconcile-btn text-nowrap" data-id="${p.id}">Check Status</button>`
               : p.status === 'captured' && p.razorpay_payment_id && !String(p.razorpay_payment_id).startsWith('counter_') && can('payments:refund')
                 ? `<button type="button" class="btn btn-sm btn-outline-danger refund-btn" data-id="${p.id}">Refund</button>`
@@ -2357,7 +2553,7 @@ async function loadReports() {
   const fromVal = document.getElementById('repFromDate')?.value || '';
   const toVal = document.getElementById('repToDate')?.value || '';
   const from = fromVal || '2000-01-01';
-  const to = toVal || '2099-12-31';
+  const to = toVal || formatLocalYmd(new Date());
 
   const periodBadge = document.getElementById('repPeriodBadge');
   if (periodBadge) {
@@ -2593,11 +2789,11 @@ document.querySelectorAll('.ad-nav-btn').forEach((link) => {
 // Login form is now handled in /admin/login.html + /admin/js/login.js
 
 
-onEl('btnLogout', 'click', logout);
-onEl('btnLogoutMobile', 'click', logout);
+onEl('btnLogout', 'click', () => logout());
+onEl('btnLogoutMobile', 'click', () => logout());
 onEl('btnRefreshTab', 'click', () => loadActivePage());
 
-onEl('btnRefreshOverview', () => {
+onEl('btnRefreshOverview', 'click', () => {
   const icon = document.getElementById('heroRefreshIcon');
   if (icon) icon.classList.add('spin-animation');
   setTopLoading(true);
@@ -2607,14 +2803,14 @@ onEl('btnRefreshOverview', () => {
   });
 });
 
-onEl('btnChartMetricRev', () => {
+onEl('btnChartMetricRev', 'click', () => {
   state.chartMetric = 'revenue';
   document.getElementById('btnChartMetricRev')?.classList.add('active');
   document.getElementById('btnChartMetricOrders')?.classList.remove('active');
   renderOverviewRevenueChart();
 });
 
-onEl('btnChartMetricOrders', () => {
+onEl('btnChartMetricOrders', 'click', () => {
   state.chartMetric = 'orders';
   document.getElementById('btnChartMetricOrders')?.classList.add('active');
   document.getElementById('btnChartMetricRev')?.classList.remove('active');
@@ -2622,7 +2818,7 @@ onEl('btnChartMetricOrders', () => {
 });
 
 // Topbar Barcode Lookup
-onEl('btnQuickScan', async () => {
+onEl('btnQuickScan', 'click', async () => {
   const code = (document.getElementById('quickBarcodeInput')?.value || '').trim();
   const btn = document.getElementById('btnQuickScan');
   if (!code) return;
@@ -2647,7 +2843,7 @@ onEl('quickBarcodeInput', 'keydown', async (e) => {
 });
 
 // Counter Workstation Barcode Lookup (Overview Page)
-onEl('btnCounterScan', async () => {
+onEl('btnCounterScan', 'click', async () => {
   const code = (document.getElementById('counterBarcodeInput')?.value || '').trim();
   const btn = document.getElementById('btnCounterScan');
   if (!code) return;
@@ -2736,15 +2932,35 @@ onEl('btnClearOrderFilters', 'click', () => {
   const btn = document.getElementById('btnClearOrderFilters');
   withButtonLoading(btn, 'Resetting...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
 });
-onEl('btnOrdersPrev', 'click', () => {
+onEl('btnOrdersPrev', 'click', async () => {
+  if (state.ordersPage <= 1) return;
   state.ordersPage = Math.max(1, state.ordersPage - 1);
   const btn = document.getElementById('btnOrdersPrev');
-  withButtonLoading(btn, 'Loading...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
+  try {
+    await withButtonLoading(btn, 'Loading...', () => loadOrders());
+  } catch (err) {
+    notifyToast(err.message, 'danger');
+  } finally {
+    const prevBtn = document.getElementById('btnOrdersPrev');
+    const nextBtn = document.getElementById('btnOrdersNext');
+    if (prevBtn) prevBtn.disabled = state.ordersPage <= 1;
+    if (nextBtn) nextBtn.disabled = state.ordersPage >= state.ordersTotalPages;
+  }
 });
-onEl('btnOrdersNext', 'click', () => {
+onEl('btnOrdersNext', 'click', async () => {
+  if (state.ordersPage >= state.ordersTotalPages) return;
   state.ordersPage += 1;
   const btn = document.getElementById('btnOrdersNext');
-  withButtonLoading(btn, 'Loading...', () => loadOrders()).catch((err) => notifyToast(err.message, 'danger'));
+  try {
+    await withButtonLoading(btn, 'Loading...', () => loadOrders());
+  } catch (err) {
+    notifyToast(err.message, 'danger');
+  } finally {
+    const prevBtn = document.getElementById('btnOrdersPrev');
+    const nextBtn = document.getElementById('btnOrdersNext');
+    if (prevBtn) prevBtn.disabled = state.ordersPage <= 1;
+    if (nextBtn) nextBtn.disabled = state.ordersPage >= state.ordersTotalPages;
+  }
 });
 
 // Print Setup page events
@@ -2760,7 +2976,7 @@ onEl('btnRefreshDiagnostics', 'click', async () => {
   }
 });
 document.querySelectorAll('.ps-mode-card[data-pmode]').forEach((card) => {
-  card.addEventListener('click', () => {
+  const activatePsCard = () => {
     const mode = card.dataset.pmode;
     document.querySelectorAll('.ps-mode-card[data-pmode]').forEach((c) => c.classList.remove('active'));
     card.classList.add('active');
@@ -2768,6 +2984,13 @@ document.querySelectorAll('.ps-mode-card[data-pmode]').forEach((card) => {
     if (sel) sel.value = mode;
     const ds = document.getElementById('psDirectSpooler');
     if (ds) ds.checked = mode !== 'agent_only';
+  };
+  card.addEventListener('click', activatePsCard);
+  card.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      activatePsCard();
+    }
   });
 });
 onEl('printSetupForm', 'submit', async (e) => {
@@ -2780,9 +3003,8 @@ onEl('printSetupForm', 'submit', async (e) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           print_execution_mode: document.getElementById('psExecutionMode').value,
-          sumatra_pdf_path: document.getElementById('psSumatraPath').value.trim(),
           default_print_scaling: document.getElementById('psDefaultScaling').value,
-          spool_timeout_seconds: String(Math.max(15, Number(document.getElementById('psSpoolTimeout').value || 120))),
+          spool_timeout_seconds: String(Math.max(30, Number(document.getElementById('psSpoolTimeout').value || 120))),
           default_print_orientation: document.getElementById('psDefaultOrientation').value,
           default_duplex_binding: document.getElementById('psDefaultDuplexBinding').value,
           direct_spooler_enabled: String(document.getElementById('psDirectSpooler').checked),
@@ -2839,6 +3061,7 @@ onEl('printerForm', 'submit', async (e) => {
       paperTray: document.getElementById('pProfTray').value.trim(),
       dpiQuality: document.getElementById('pProfDpi').value.trim(),
       collate: document.getElementById('pProfCollate').checked,
+      ignoreOfflineStatus: Boolean(document.getElementById('pIgnoreOffline')?.checked),
       notes: document.getElementById('pProfNotes').value.trim(),
     },
   };
@@ -2883,25 +3106,54 @@ onEl('testPrintForm', 'submit', async (e) => {
 });
 
 function downloadOneClickAgentBat({ backendUrl, agentCode = '', agentToken = '' }) {
-  const cleanUrl = String(backendUrl || window.location.origin).replace(/["%&\r\n]/g, '').replace(/\/+$/, '');
-  const cleanCode = String(agentCode || '').replace(/["%&\r\n]/g, '').trim();
-  const cleanToken = String(agentToken || '').replace(/["%&\r\n]/g, '').trim();
+  const rawUrl = String(backendUrl || window.location.origin).trim();
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    notifyToast('Invalid backend URL for installer generation.', 'danger');
+    return false;
+  }
 
-  const psArgs = [
-    `-BackendUrl '${cleanUrl}'`,
-    cleanCode ? `-AgentCode '${cleanCode}'` : '',
-    cleanToken ? `-AgentToken '${cleanToken}'` : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const isAllowedOrigin =
+    parsedUrl.protocol === 'https:' ||
+    (parsedUrl.protocol === 'http:' &&
+      (parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1'));
+  if (
+    !isAllowedOrigin ||
+    parsedUrl.username ||
+    parsedUrl.password ||
+    /[^A-Za-z0-9:./-]/.test(parsedUrl.origin)
+  ) {
+    notifyToast('Backend URL must be a valid https:// URL (or http://localhost / http://127.0.0.1).', 'danger');
+    return false;
+  }
+  const cleanUrl = parsedUrl.origin;
+
+  const cleanCode = String(agentCode || '').trim();
+  if (cleanCode && !/^[A-Za-z0-9._-]{2,64}$/.test(cleanCode)) {
+    notifyToast('Invalid Agent Code format. Use 2–64 alphanumeric, dot, underscore, or hyphen characters.', 'danger');
+    return false;
+  }
+
+  const cleanToken = String(agentToken || '').trim();
+  if (cleanToken && !/^[A-Za-z0-9._-]{16,256}$/.test(cleanToken)) {
+    notifyToast('Invalid Agent Token format. Cannot generate installer.', 'danger');
+    return false;
+  }
 
   const batLines = [
     '@echo off',
+    'setlocal',
     'title RMSoftSpeed Print Agent - 1-Click Installer',
     'echo Starting RMSoftSpeed 1-Click Print Agent Setup...',
-    `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $ps = Join-Path $env:TEMP 'rmsoftspeed-install-agent.ps1'; Invoke-WebRequest -UseBasicParsing -Uri '${cleanUrl}/downloads/install-print-agent.ps1' -OutFile $ps; & $ps ${psArgs}"`,
+    `set "BACKEND_URL=${cleanUrl}"`,
+    ...(cleanCode ? [`set "AGENT_CODE=${cleanCode}"`] : ['set "AGENT_CODE="']),
+    ...(cleanToken ? [`set "AGENT_TOKEN=${cleanToken}"`] : ['set "AGENT_TOKEN="']),
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $ps = Join-Path $env:TEMP \'rmsoftspeed-install-agent.ps1\'; Invoke-WebRequest -UseBasicParsing -Uri ($env:BACKEND_URL + \'/downloads/install-print-agent.ps1\') -OutFile $ps; $params = @{ BackendUrl = $env:BACKEND_URL }; if ($env:AGENT_CODE) { $params.AgentCode = $env:AGENT_CODE }; if ($env:AGENT_TOKEN) { $params.AgentToken = $env:AGENT_TOKEN }; & $ps @params"',
     'echo.',
     'pause',
+    'endlocal',
   ];
 
   const blob = new Blob([batLines.join('\r\n') + '\r\n'], { type: 'application/x-bat' });
@@ -2915,16 +3167,19 @@ function downloadOneClickAgentBat({ backendUrl, agentCode = '', agentToken = '' 
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 3000);
+  return true;
 }
 
 onEl('btnDownloadGenericInstaller', 'click', () => {
   const last = state.lastCreatedAgentCreds;
-  downloadOneClickAgentBat({
+  const ok = downloadOneClickAgentBat({
     backendUrl: window.location.origin,
     agentCode: last?.agentCode || '',
     agentToken: last?.agentToken || '',
   });
-  notifyToast('Downloaded 1-Click Windows Installer (.bat). Double-click it on the shop PC!', 'success');
+  if (ok) {
+    notifyToast('Downloaded 1-Click Windows Installer (.bat). Double-click it on the shop PC!', 'success');
+  }
 });
 
 onEl('btnOpenRegisterAgent', 'click', () => {
@@ -2964,7 +3219,8 @@ onEl('agentForm', 'submit', async (e) => {
           <button type="button" class="btn btn-sm btn-dark fw-semibold copy-agent-env-btn">Copy .env Config</button>
         </div>
       </div>
-      <pre id="agentEnvBlock" class="bg-dark text-light p-2 rounded small mb-0">BACKEND_URL=${esc(window.location.origin)}
+      <pre id="agentEnvBlock" class="bg-dark text-light p-2 rounded small mb-0">AGENT_BACKEND_URL=${esc(window.location.origin)}
+AGENT_WS_URL=${esc(window.location.origin.replace(/^http/i, 'ws'))}/ws/print-agent
 AGENT_CODE=${esc(res.agentCode)}
 AGENT_TOKEN=${esc(res.agentToken)}</pre>
     `;
@@ -2980,7 +3236,7 @@ AGENT_TOKEN=${esc(res.agentToken)}</pre>
 
 // Barcodes Studio page events
 document.querySelectorAll('.ad-mode-card[data-bmode]').forEach((card) => {
-  card.addEventListener('click', () => {
+  const activateBcCard = () => {
     document.querySelectorAll('.ad-mode-card[data-bmode]').forEach((c) => c.classList.remove('active'));
     card.classList.add('active');
     const mode = card.dataset.bmode;
@@ -2989,6 +3245,13 @@ document.querySelectorAll('.ad-mode-card[data-bmode]').forEach((card) => {
     document.getElementById('bcPdfUploadGroup').classList.toggle('d-none', !isPre);
     document.getElementById('bcPageRangeGroup').classList.toggle('d-none', !isPre);
     document.getElementById('bcPdfFile').required = isPre;
+  };
+  card.addEventListener('click', activateBcCard);
+  card.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      activateBcCard();
+    }
   });
 });
 
@@ -3044,7 +3307,9 @@ onEl('barcodeCreateForm', 'submit', async (e) => {
     document.getElementById('barcodeCreateForm').reset();
     document.getElementById('bcAutoPrint').checked = true;
     document.getElementById('bcTypeInput').value = mode;
-    openStickerModal(res.barcode);
+    updateBarcodeRateHint();
+    const fullBarcode = state.barcodesById.get(Number(res.barcode.id)) || res.barcode;
+    openStickerModal(fullBarcode);
   } catch (err) {
     notifyToast(err.message, 'danger');
   }
@@ -3286,12 +3551,18 @@ document.querySelectorAll('.rep-preset-btn').forEach((btn) => {
     });
     btn.classList.remove('btn-outline-secondary');
     btn.classList.add('btn-primary', 'active');
-    const today = new Date().toISOString().slice(0, 10);
+    const now = new Date();
+    const today = formatLocalYmd(now);
     const p = btn.dataset.preset;
     let from = '2020-01-01';
     if (p === 'today') from = today;
-    else if (p === '7d') from = new Date(Date.now() - 6 * 86400000).toISOString().slice(0, 10);
-    else if (p === '30d') from = new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10);
+    else if (p === '7d') {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+      from = formatLocalYmd(d);
+    } else if (p === '30d') {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29);
+      from = formatLocalYmd(d);
+    }
     document.getElementById('repFromDate').value = p === 'all' ? '' : from;
     document.getElementById('repToDate').value = p === 'all' ? '' : today;
     setTopLoading(true);
@@ -3311,8 +3582,7 @@ async function downloadReport(type, format, btn) {
   const fromVal = document.getElementById('repFromDate')?.value || '';
   const toVal = document.getElementById('repToDate')?.value || '';
   const from = fromVal || '2000-01-01';
-  const to = toVal || '2099-12-31';
-  const token = state.token || sessionStorage.getItem('sp_admin_jwt') || '';
+  const to = toVal || formatLocalYmd(new Date());
 
   const label = `${type === 'details' ? 'Details' : 'Summary'} ${format.toUpperCase()}`;
 
@@ -3325,10 +3595,13 @@ async function downloadReport(type, format, btn) {
         toDate: to,
       });
       const resp = await fetch(`/api/admin/reports/export?${qs.toString()}`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'same-origin',
       });
+
+      if (resp.status === 401) {
+        logout({ skipRemote: true });
+        throw new Error('Session expired. Please sign in again.');
+      }
 
       if (!resp.ok) {
         let msg = `Report export failed (${resp.status})`;
@@ -3371,8 +3644,6 @@ onEl('btnExportExcel', 'click', (e) => downloadReport(state.reportType || 'summa
 onEl('btnExportPdf', 'click', (e) => downloadReport(state.reportType || 'summary', 'pdf', e.currentTarget));
 
 // Report View Tabs (Summary vs Details)
-onEl('tabSummaryReport', 'click', () => setActiveReportType('summary'));
-onEl('tabDetailsReport', 'click', () => setActiveReportType('details'));
 document.querySelectorAll('.rep-type-tab').forEach((tab) => {
   tab.addEventListener('click', (e) => {
     setActiveReportType(e.currentTarget.dataset.reportType || 'summary');
@@ -3584,8 +3855,9 @@ document.body.addEventListener('click', async (e) => {
   if (downloadAgentBatBtn) {
     const creds = state.lastCreatedAgentCreds;
     if (creds && creds.agentToken) {
-      downloadOneClickAgentBat(creds);
-      notifyToast('1-Click Windows Installer (.bat) downloaded! Double-click it on the shop PC.', 'success');
+      if (downloadOneClickAgentBat(creds)) {
+        notifyToast('1-Click Windows Installer (.bat) downloaded! Double-click it on the shop PC.', 'success');
+      }
     } else {
       notifyToast('Credentials expired from memory. Register a new agent to embed the token.', 'warning');
     }
@@ -3624,16 +3896,23 @@ document.body.addEventListener('click', async (e) => {
     try {
       await withButtonLoading(invBtn, 'Downloading...', async () => {
         const resp = await fetch(`/api/orders/${encodeURIComponent(invBtn.dataset.order)}/invoice`, {
-          headers: { Authorization: `Bearer ${state.token}` },
+          credentials: 'same-origin',
         });
+        if (resp.status === 401) {
+          logout({ skipRemote: true });
+          throw new Error('Session expired. Please sign in again.');
+        }
         if (!resp.ok) throw new Error('Invoice download failed');
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
+        a.style.display = 'none';
         a.href = url;
         a.download = `RMSoftSpeed-Invoice-${invBtn.dataset.order}.pdf`;
+        document.body.appendChild(a);
         a.click();
-        URL.revokeObjectURL(url);
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
       });
       notifyToast('Invoice PDF downloaded.', 'success');
     } catch (err) {
@@ -3644,7 +3923,12 @@ document.body.addEventListener('click', async (e) => {
 
   const reprintBtn = e.target.closest('#btnConfirmReprint');
   if (reprintBtn) {
-    const reason = document.getElementById('reprintReasonInput').value.trim();
+    const reason = (document.getElementById('reprintReasonInput')?.value || '').trim();
+    if (reason.length < 3) {
+      notifyToast('Please enter a reprint reason (at least 3 characters).', 'warning');
+      document.getElementById('reprintReasonInput')?.focus();
+      return;
+    }
     try {
       await withButtonLoading(reprintBtn, 'Queueing...', async () => {
         await api(`/api/admin/orders/${encodeURIComponent(reprintBtn.dataset.order)}/reprint`, {
@@ -3663,8 +3947,12 @@ document.body.addEventListener('click', async (e) => {
 
   const recBtn = e.target.closest('.recover-job-btn');
   if (recBtn) {
-    const note = document.getElementById('recoverNoteInput')?.value?.trim() || 'Operator recovery via Admin UI';
-    const siblingBtns = Array.from(document.querySelectorAll('.recover-job-btn')).filter((b) => b !== recBtn);
+    const card = recBtn.closest('.recover-job-card');
+    const note =
+      card?.querySelector('.recover-note-input')?.value?.trim() ||
+      document.getElementById('recoverNoteInput')?.value?.trim() ||
+      'Operator recovery via Admin UI';
+    const siblingBtns = Array.from((card || document).querySelectorAll('.recover-job-btn')).filter((b) => b !== recBtn);
     siblingBtns.forEach((b) => { b.disabled = true; });
     try {
       await withButtonLoading(recBtn, 'Applying...', async () => {
@@ -3721,7 +4009,10 @@ document.body.addEventListener('click', async (e) => {
             portName: dp.portName || null,
             supportsColor: Boolean(dp.supportsColor),
             supportsDuplex: Boolean(dp.supportsDuplex),
-            supportedPaperSizes: (dp.supportedPaperSizes || ['A4']).filter((s) => ['A4', 'A3', 'Letter'].includes(s)),
+            supportedPaperSizes: (() => {
+              const valid = (dp.supportedPaperSizes || []).filter((s) => ['A4', 'A3', 'Letter'].includes(s));
+              return valid.length ? valid : ['A4'];
+            })(),
           }),
         });
         await loadPrintersAndAgents();
@@ -3750,6 +4041,32 @@ document.body.addEventListener('click', async (e) => {
   const spoolRef = e.target.closest('.spooler-refresh-btn');
   if (spoolRef) {
     withButtonLoading(spoolRef, 'Refreshing...', () => openSpoolerModal(Number(spoolRef.dataset.id))).catch(() => { });
+    return;
+  }
+
+  const bringOnlineBtn = e.target.closest('.printer-bring-online-btn');
+  if (bringOnlineBtn) {
+    const pid = Number(bringOnlineBtn.dataset.id);
+    try {
+      await withButtonLoading(bringOnlineBtn, 'Bringing Online...', async () => {
+        await api(`/api/admin/printers/${pid}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            printProfile: { ignoreOfflineStatus: true },
+          }),
+        });
+        await api(`/api/admin/printers/${pid}/spooler/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'set_online' }),
+        }).catch(() => { });
+        await loadPrintersAndAgents();
+      });
+      notifyToast('Printer brought online & Windows Work-Offline bypass enabled.', 'success');
+    } catch (err) {
+      notifyToast(err.message, 'danger');
+    }
     return;
   }
 
@@ -3793,13 +4110,13 @@ document.body.addEventListener('click', async (e) => {
           body: JSON.stringify({
             action: 'set_defaults',
             defaults: {
-              color: p.printer_type === 'color',
+              color: Boolean(p.supports_color || p.printer_type === 'color' || p.printer_type === 'all'),
               duplexingMode: p.supports_duplex
                 ? p.capabilities_json?.printProfile?.duplexBinding === 'duplexshort'
                   ? 'TwoSidedShortEdge'
                   : 'TwoSidedLongEdge'
                 : 'OneSided',
-              paperSize: p.supported_paper_sizes[0] || 'A4',
+              paperSize: p.supported_paper_sizes?.[0] || 'A4',
             },
           }),
         });
@@ -3836,6 +4153,8 @@ document.body.addEventListener('click', async (e) => {
     if (!p) return;
     document.getElementById('tpPrinterId').value = String(p.id);
     document.getElementById('tpPrinterLabel').textContent = `Target Queue: ${p.display_name} (${p.windows_printer_name})`;
+    const tpPaper = document.getElementById('tpPaperSize');
+    if (tpPaper) tpPaper.value = p.supported_paper_sizes?.[0] || 'A4';
     document.getElementById('tpColorMode').value = p.printer_type === 'color' ? 'color' : 'bw';
     document.getElementById('tpSides').value = 'single';
     document.getElementById('tpScaling').value = p.capabilities_json?.printProfile?.scaling || 'fit';

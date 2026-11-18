@@ -16,24 +16,48 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function mapWindowsPrinterStatus({ printerStatus, detectedErrorState, workOffline }) {
-  if (workOffline) {
-    return { status: 'offline', statusMessage: 'Printer is set to Work Offline in Windows' };
-  }
+function mapWindowsPrinterStatus({
+  printerStatus,
+  detectedErrorState,
+  workOffline,
+  printerState = null,
+  spoolerPrinterStatus = null,
+}) {
   const errCode = Number(detectedErrorState || 0);
+  const spStatus = spoolerPrinterStatus ? String(spoolerPrinterStatus).trim().toLowerCase() : '';
+  const hasStateBit = printerState !== null && printerState !== undefined && Number.isFinite(Number(printerState));
+  const stateBits = hasStateBit ? Number(printerState) : 0;
+  const spoolerReportsNormal =
+    (spStatus === 'normal' || spStatus === 'printing' || spStatus === 'warmingup') &&
+    (!hasStateBit || (stateBits & 0x80) === 0);
+
   if (errCode === 4) return { status: 'paper_out', statusMessage: 'Printer out of paper (Win32 DetectedErrorState=4)' };
   if (errCode === 8) return { status: 'jam', statusMessage: 'Paper jam detected (Win32 DetectedErrorState=8)' };
   if (errCode === 7) return { status: 'error', statusMessage: 'Printer cover/door open (Win32 DetectedErrorState=7)' };
   if (errCode === 6) return { status: 'error', statusMessage: 'Out of toner/ink (Win32 DetectedErrorState=6)' };
-  if (errCode === 9) return { status: 'offline', statusMessage: 'Printer offline (Win32 DetectedErrorState=9)' };
   if (errCode === 10) return { status: 'error', statusMessage: 'Printer service requested (Win32 DetectedErrorState=10)' };
+
+  if (workOffline) {
+    if (spoolerReportsNormal && (errCode === 0 || errCode === 2)) {
+      return { status: 'online', statusMessage: spStatus === 'printing' ? 'Printing' : 'Ready' };
+    }
+    return { status: 'offline', statusMessage: 'Printer is set to Work Offline in Windows' };
+  }
+
+  if (errCode === 9) return { status: 'offline', statusMessage: 'Printer offline (Win32 DetectedErrorState=9)' };
 
   const st = Number(printerStatus || 0);
   if (st === 1 || st === 8) return { status: 'paused', statusMessage: 'Printer queue is paused' };
   if (st === 7) return { status: 'offline', statusMessage: 'Printer offline' };
+  if (st === 2 && spoolerReportsNormal) {
+    return { status: 'online', statusMessage: spStatus === 'printing' ? 'Printing' : 'Ready' };
+  }
   if (st === 2 || st === 11) return { status: 'error', statusMessage: 'Printer error state' };
   if (st === 3 || st === 4 || st === 5 || st === 6) {
     return { status: 'online', statusMessage: st === 4 ? 'Printing' : 'Ready' };
+  }
+  if (spoolerReportsNormal) {
+    return { status: 'online', statusMessage: spStatus === 'printing' ? 'Printing' : 'Ready' };
   }
   return { status: 'unknown', statusMessage: `Win32 PrinterStatus=${st}` };
 }
@@ -77,9 +101,18 @@ async function getPrintSettingsMap() {
 }
 
 function resolveSumatraBinary(configuredPath) {
+  const isSafeSumatraPath = (p) => {
+    if (!p || typeof p !== 'string') return false;
+    const trimmed = p.trim();
+    // Reject UNC network paths (\\server\share) and non-Sumatra executables
+    if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) return false;
+    const base = path.basename(trimmed).toLowerCase();
+    return base === 'sumatrapdf.exe';
+  };
+
   const candidates = [
-    configuredPath,
     process.env.SUMATRA_PDF_PATH,
+    isSafeSumatraPath(configuredPath) ? configuredPath : null,
     'C:\\Program Files\\SumatraPDF\\SumatraPDF.exe',
     'C:\\Program Files (x86)\\SumatraPDF\\SumatraPDF.exe',
     process.env.LOCALAPPDATA
@@ -89,6 +122,7 @@ function resolveSumatraBinary(configuredPath) {
 
   const unique = [...new Set(candidates)];
   for (const p of unique) {
+    if (!isSafeSumatraPath(p)) continue;
     try {
       if (fs.existsSync(p)) {
         return { found: true, path: p, candidates: unique };
@@ -98,6 +132,23 @@ function resolveSumatraBinary(configuredPath) {
     }
   }
   return { found: false, path: unique[0] || '', candidates: unique };
+}
+
+function validateWindowsPrinterName(name) {
+  const s = String(name || '').trim();
+  if (!s || s.length > 200 || /[\r\n\0]/.test(s)) {
+    const err = new Error('Invalid Windows printer name');
+    err.statusCode = 400;
+    err.code = 'INVALID_PRINTER_NAME';
+    throw err;
+  }
+  return s;
+}
+
+function psPrinterNamePrelude(windowsPrinterName) {
+  const safeName = validateWindowsPrinterName(windowsPrinterName);
+  const b64 = Buffer.from(safeName, 'utf8').toString('base64');
+  return `$printerName = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))`;
 }
 
 async function discoverWindowsPrinters() {
@@ -114,18 +165,21 @@ async function discoverWindowsPrinters() {
   const psScript = `
 $ErrorActionPreference = 'SilentlyContinue'
 $wmi = Get-CimInstance -ClassName Win32_Printer
-if (-not $wmi) { Write-Output '[]'; exit 0 }
+if (-not $wmi) { Write-Output '[]'; return }
 $results = @()
 foreach ($p in $wmi) {
   $cfg = Get-PrintConfiguration -PrinterName $p.Name
+  $gp = Get-Printer -Name $p.Name
   $jobs = @(Get-PrintJob -PrinterName $p.Name)
   $results += [PSCustomObject]@{
     Name = $p.Name
     DriverName = $p.DriverName
     PortName = $p.PortName
     PrinterStatus = $p.PrinterStatus
+    PrinterState = $p.PrinterState
     DetectedErrorState = $p.DetectedErrorState
     WorkOffline = [bool]$p.WorkOffline
+    SpoolerPrinterStatus = if ($gp) { [string]$gp.PrinterStatus } else { $null }
     Shared = [bool]$p.Shared
     Default = [bool]$p.Default
     Location = $p.Location
@@ -161,13 +215,15 @@ $results | ConvertTo-Json -Depth 4 -Compress
         printerStatus: item.PrinterStatus,
         detectedErrorState: item.DetectedErrorState,
         workOffline: item.WorkOffline,
+        printerState: item.PrinterState,
+        spoolerPrinterStatus: item.SpoolerPrinterStatus,
       });
       const supportsColor =
         typeof item.ConfigColor === 'boolean' ? item.ConfigColor || caps.includes(2) : caps.includes(2);
       const supportsDuplex =
         caps.includes(3) ||
         (item.ConfigDuplexingMode &&
-          ['OneSided', 'TwoSidedLongEdge', 'TwoSidedShortEdge'].includes(item.ConfigDuplexingMode));
+          ['TwoSidedLongEdge', 'TwoSidedShortEdge'].includes(item.ConfigDuplexingMode));
       const paperSizes = extractSupportedPaperSizes(item.PrinterPaperNames);
 
       return {
@@ -213,10 +269,10 @@ $results | ConvertTo-Json -Depth 4 -Compress
 
 async function getSpoolerJobs(windowsPrinterName) {
   if (process.platform !== 'win32') return [];
-  const escaped = String(windowsPrinterName || '').replace(/'/g, "''");
   const ps = `
 $ErrorActionPreference = 'SilentlyContinue'
-$jobs = Get-PrintJob -PrinterName '${escaped}'
+${psPrinterNamePrelude(windowsPrinterName)}
+$jobs = Get-PrintJob -PrinterName $printerName
 if ($jobs) {
   $jobs | Select-Object Id, DocumentName, UserName, JobStatus, TotalPages, PagesPrinted, Size, SubmittedTime | ConvertTo-Json -Compress
 }
@@ -232,15 +288,18 @@ async function getSinglePrinterHealth(windowsPrinterName) {
   if (process.platform !== 'win32') {
     return { status: 'unknown', statusMessage: `Non-Windows host (${process.platform})` };
   }
-  const escaped = String(windowsPrinterName || '').replace(/'/g, "''");
   const ps = `
 $ErrorActionPreference = 'SilentlyContinue'
-$p = Get-CimInstance -ClassName Win32_Printer -Filter "Name='${escaped}'"
+${psPrinterNamePrelude(windowsPrinterName)}
+$p = Get-CimInstance -ClassName Win32_Printer | Where-Object { $_.Name -eq $printerName } | Select-Object -First 1
 if ($p) {
+  $gp = Get-Printer -Name $p.Name
   [PSCustomObject]@{
     PrinterStatus = $p.PrinterStatus
+    PrinterState = $p.PrinterState
     DetectedErrorState = $p.DetectedErrorState
     WorkOffline = [bool]$p.WorkOffline
+    SpoolerPrinterStatus = if ($gp) { [string]$gp.PrinterStatus } else { $null }
   } | ConvertTo-Json -Compress
 }
 `;
@@ -252,6 +311,8 @@ if ($p) {
     printerStatus: data.PrinterStatus,
     detectedErrorState: data.DetectedErrorState,
     workOffline: data.WorkOffline,
+    printerState: data.PrinterState,
+    spoolerPrinterStatus: data.SpoolerPrinterStatus,
   });
 }
 
@@ -259,16 +320,19 @@ async function getSpoolerSnapshot(windowsPrinterName) {
   if (process.platform !== 'win32') {
     return { jobs: [], health: { status: 'unknown', statusMessage: `Non-Windows host (${process.platform})` } };
   }
-  const escaped = String(windowsPrinterName || '').replace(/'/g, "''");
   const ps = `
 $ErrorActionPreference = 'SilentlyContinue'
-$jobs = @(Get-PrintJob -PrinterName '${escaped}' | Select-Object Id, DocumentName, UserName, JobStatus, TotalPages, PagesPrinted, Size, SubmittedTime)
-$p = Get-CimInstance -ClassName Win32_Printer -Filter "Name='${escaped}'" | Select-Object -First 1
+${psPrinterNamePrelude(windowsPrinterName)}
+$jobs = @(Get-PrintJob -PrinterName $printerName | Select-Object Id, DocumentName, UserName, JobStatus, TotalPages, PagesPrinted, Size, SubmittedTime)
+$p = Get-CimInstance -ClassName Win32_Printer | Where-Object { $_.Name -eq $printerName } | Select-Object -First 1
+$gp = if ($p) { Get-Printer -Name $p.Name } else { $null }
 $healthObj = if ($p) {
   [PSCustomObject]@{
     PrinterStatus = $p.PrinterStatus
+    PrinterState = $p.PrinterState
     DetectedErrorState = $p.DetectedErrorState
     WorkOffline = [bool]$p.WorkOffline
+    SpoolerPrinterStatus = if ($gp) { [string]$gp.PrinterStatus } else { $null }
   }
 } else { $null }
 [PSCustomObject]@{
@@ -285,10 +349,12 @@ $healthObj = if ($p) {
   const jobs = Array.isArray(parsed.jobs) ? parsed.jobs : parsed.jobs ? [parsed.jobs] : [];
   const health = parsed.health
     ? mapWindowsPrinterStatus({
-        printerStatus: parsed.health.PrinterStatus,
-        detectedErrorState: parsed.health.DetectedErrorState,
-        workOffline: parsed.health.WorkOffline,
-      })
+      printerStatus: parsed.health.PrinterStatus,
+      detectedErrorState: parsed.health.DetectedErrorState,
+      workOffline: parsed.health.WorkOffline,
+      printerState: parsed.health.PrinterState,
+      spoolerPrinterStatus: parsed.health.SpoolerPrinterStatus,
+    })
     : { status: 'offline', statusMessage: 'Printer not found in Windows Spooler' };
   return { jobs, health };
 }
@@ -301,15 +367,17 @@ async function controlWindowsPrinter({ windowsPrinterName, action, spoolerJobId,
     throw err;
   }
 
-  const escaped = String(windowsPrinterName || '').replace(/'/g, "''");
+  const prelude = psPrinterNamePrelude(windowsPrinterName);
   let ps = '';
 
   if (action === 'pause') {
-    ps = `Suspend-Printer -Name '${escaped}' -ErrorAction Stop`;
+    ps = `${prelude}\nSuspend-Printer -Name $printerName -ErrorAction Stop`;
   } else if (action === 'resume') {
-    ps = `Resume-Printer -Name '${escaped}' -ErrorAction Stop`;
+    ps = `${prelude}\n$p = Get-CimInstance -ClassName Win32_Printer | Where-Object { $_.Name -eq $printerName } | Select-Object -First 1\nif ($p -and $p.WorkOffline) { Set-CimInstance -InputObject $p -Property @{ WorkOffline = $false } -ErrorAction SilentlyContinue }\nResume-Printer -Name $printerName -ErrorAction Stop`;
+  } else if (action === 'set_online') {
+    ps = `${prelude}\n$p = Get-CimInstance -ClassName Win32_Printer | Where-Object { $_.Name -eq $printerName } | Select-Object -First 1\nif ($p) { Set-CimInstance -InputObject $p -Property @{ WorkOffline = $false } -ErrorAction SilentlyContinue }\nResume-Printer -Name $printerName -ErrorAction SilentlyContinue`;
   } else if (action === 'purge') {
-    ps = `Get-PrintJob -PrinterName '${escaped}' -ErrorAction SilentlyContinue | Remove-PrintJob -ErrorAction Stop`;
+    ps = `${prelude}\nGet-PrintJob -PrinterName $printerName -ErrorAction SilentlyContinue | Remove-PrintJob -ErrorAction Stop`;
   } else if (action === 'cancel_job') {
     const jobIdNum = Number(spoolerJobId);
     if (!Number.isInteger(jobIdNum) || jobIdNum <= 0) {
@@ -317,9 +385,9 @@ async function controlWindowsPrinter({ windowsPrinterName, action, spoolerJobId,
       err.statusCode = 400;
       throw err;
     }
-    ps = `Remove-PrintJob -PrinterName '${escaped}' -ID ${jobIdNum} -ErrorAction Stop`;
+    ps = `${prelude}\nRemove-PrintJob -PrinterName $printerName -ID ${jobIdNum} -ErrorAction Stop`;
   } else if (action === 'set_defaults') {
-    const args = [`-PrinterName '${escaped}'`];
+    const args = ['-PrinterName $printerName'];
     if (defaults && typeof defaults.color === 'boolean') {
       args.push(`-Color $${defaults.color ? 'true' : 'false'}`);
     }
@@ -329,7 +397,7 @@ async function controlWindowsPrinter({ windowsPrinterName, action, spoolerJobId,
     if (defaults && ['A4', 'A3', 'Letter'].includes(defaults.paperSize)) {
       args.push(`-PaperSize '${defaults.paperSize}'`);
     }
-    ps = `Set-PrintConfiguration ${args.join(' ')} -ErrorAction Stop`;
+    ps = `${prelude}\nSet-PrintConfiguration ${args.join(' ')} -ErrorAction Stop`;
   } else {
     const err = new Error(`Unsupported spooler action: ${action}`);
     err.statusCode = 400;
@@ -341,8 +409,18 @@ async function controlWindowsPrinter({ windowsPrinterName, action, spoolerJobId,
 }
 
 function buildSumatraArgs({ windowsPrinterName, pdfPath, instructions = {} }) {
+  const safePrinter = validateWindowsPrinterName(windowsPrinterName);
+  if (safePrinter.startsWith('-')) {
+    throw new Error('Printer name cannot start with "-"');
+  }
+  const safePdf = String(pdfPath || '').trim();
+  if (!safePdf || safePdf.startsWith('-')) {
+    throw new Error('Invalid PDF path for printing');
+  }
+
   const settings = [];
-  const copies = Math.max(1, Number(instructions.copies || 1));
+  const rawCopies = Number(instructions.copies);
+  const copies = Number.isFinite(rawCopies) ? Math.min(500, Math.max(1, Math.trunc(rawCopies))) : 1;
   settings.push(`${copies}x`);
 
   if (instructions.sides === 'double') {
@@ -353,7 +431,7 @@ function buildSumatraArgs({ windowsPrinterName, pdfPath, instructions = {} }) {
 
   settings.push(instructions.colorMode === 'color' ? 'color' : 'monochrome');
 
-  if (instructions.paperSize) {
+  if (instructions.paperSize && ['A4', 'A3', 'Letter', 'Legal'].includes(String(instructions.paperSize))) {
     settings.push(`paper=${instructions.paperSize}`);
   }
 
@@ -367,7 +445,8 @@ function buildSumatraArgs({ windowsPrinterName, pdfPath, instructions = {} }) {
   }
 
   if (instructions.paperTray && String(instructions.paperTray).trim().toLowerCase() !== 'auto') {
-    settings.push(`bin=${String(instructions.paperTray).replace(/,/g, '')}`);
+    const cleanTray = String(instructions.paperTray).replace(/[,;\r\n]/g, '').trim();
+    if (cleanTray) settings.push(`bin=${cleanTray}`);
   }
 
   if (copies > 1 && typeof instructions.collate === 'boolean') {
@@ -376,11 +455,11 @@ function buildSumatraArgs({ windowsPrinterName, pdfPath, instructions = {} }) {
 
   return [
     '-print-to',
-    windowsPrinterName,
+    safePrinter,
     '-print-settings',
     settings.join(','),
     '-silent',
-    pdfPath,
+    safePdf,
   ];
 }
 
@@ -433,6 +512,8 @@ async function trackSpoolerCompletion({
   timeoutMs = 120000,
   onSpoolerJobDetected,
   printPromise = null,
+  signal = null,
+  ignoreOfflineStatus = false,
 }) {
   const startTime = Date.now();
   let trackedJobId = null;
@@ -456,6 +537,9 @@ async function trackSpoolerCompletion({
 
   const postPrintGraceMs = Math.min(4000, timeoutMs);
   while (Date.now() - startTime < timeoutMs) {
+    if (signal?.aborted) {
+      return { outcome: 'failed', spoolerJobId: trackedJobId, errorCode: 'ABORTED', errorMessage: 'Spooler tracking aborted' };
+    }
     if (printErr && !trackedJobId) {
       throw printErr;
     }
@@ -464,7 +548,7 @@ async function trackSpoolerCompletion({
     const created = jobs.find((j) => !preExistingJobIds.has(j.Id));
     if (created) {
       trackedJobId = created.Id;
-      if (onSpoolerJobDetected) await onSpoolerJobDetected(trackedJobId, created);
+      if (onSpoolerJobDetected && !signal?.aborted) await onSpoolerJobDetected(trackedJobId, created);
       break;
     }
 
@@ -477,12 +561,18 @@ async function trackSpoolerCompletion({
   if (!trackedJobId) {
     if (printErr) throw printErr;
     const health = await getSinglePrinterHealth(windowsPrinterName);
-    if (health.status !== 'online') {
+    if (health.status !== 'online' && !(ignoreOfflineStatus && health.status === 'offline')) {
       return {
         outcome: 'failed',
         spoolerJobId: null,
         errorCode: `PRINTER_${health.status.toUpperCase()}`,
         errorMessage: `Printer entered ${health.status} state (${health.statusMessage}) and spool job was not confirmed.`,
+      };
+    }
+    if (printDone && !printErr && (health.status === 'online' || (ignoreOfflineStatus && health.status === 'offline'))) {
+      return {
+        outcome: 'completed',
+        spoolerJobId: null,
       };
     }
     return {
@@ -495,9 +585,15 @@ async function trackSpoolerCompletion({
   }
 
   while (Date.now() - startTime < timeoutMs) {
+    if (signal?.aborted) {
+      return { outcome: 'failed', spoolerJobId: trackedJobId, errorCode: 'ABORTED', errorMessage: 'Spooler tracking aborted' };
+    }
     const { jobs, health } = await getSpoolerSnapshot(windowsPrinterName);
 
-    if (['paper_out', 'jam', 'offline', 'error'].includes(health.status)) {
+    const blockingStates = ignoreOfflineStatus
+      ? ['paper_out', 'jam', 'error']
+      : ['paper_out', 'jam', 'offline', 'error'];
+    if (blockingStates.includes(health.status)) {
       return {
         outcome: 'failed',
         spoolerJobId: trackedJobId,
@@ -509,13 +605,33 @@ async function trackSpoolerCompletion({
     const current = jobs.find((j) => j.Id === trackedJobId);
     if (!current) {
       if (!printDone && printPromise) {
-        await printPromise;
+        try {
+          await printPromise;
+        } catch (err) {
+          return {
+            outcome: 'uncertain',
+            spoolerJobId: trackedJobId,
+            errorCode: err.code || 'SUMATRA_EXIT_ERROR',
+            errorMessage: `Print command exited with error after spooling job #${trackedJobId}: ${err.message}`,
+          };
+        }
+      }
+      if (printErr) {
+        return {
+          outcome: 'uncertain',
+          spoolerJobId: trackedJobId,
+          errorCode: printErr.code || 'SUMATRA_EXIT_ERROR',
+          errorMessage: `Print command exited with error after spooling job #${trackedJobId}: ${printErr.message}`,
+        };
       }
       return { outcome: 'completed', spoolerJobId: trackedJobId };
     }
 
     const jobStatusText = String(current.JobStatus || '');
-    if (/error|blocked|userintervention|paperout|offline/i.test(jobStatusText)) {
+    const jobErrRe = ignoreOfflineStatus
+      ? /error|blocked|userintervention|paperout/i
+      : /error|blocked|userintervention|paperout|offline/i;
+    if (jobErrRe.test(jobStatusText)) {
       return {
         outcome: 'failed',
         spoolerJobId: trackedJobId,
@@ -525,7 +641,24 @@ async function trackSpoolerCompletion({
     }
     if (/printed|complete/i.test(jobStatusText)) {
       if (!printDone && printPromise) {
-        await printPromise;
+        try {
+          await printPromise;
+        } catch (err) {
+          return {
+            outcome: 'uncertain',
+            spoolerJobId: trackedJobId,
+            errorCode: err.code || 'SUMATRA_EXIT_ERROR',
+            errorMessage: `Print command exited with error after spooling job #${trackedJobId}: ${err.message}`,
+          };
+        }
+      }
+      if (printErr) {
+        return {
+          outcome: 'uncertain',
+          spoolerJobId: trackedJobId,
+          errorCode: printErr.code || 'SUMATRA_EXIT_ERROR',
+          errorMessage: `Print command exited with error after spooling job #${trackedJobId}: ${printErr.message}`,
+        };
       }
       return { outcome: 'completed', spoolerJobId: trackedJobId };
     }
@@ -541,7 +674,13 @@ async function trackSpoolerCompletion({
   };
 }
 
-async function runLocalSumatraPrint({ windowsPrinterName, pdfPath, instructions, configuredSumatraPath }) {
+async function runLocalSumatraPrint({
+  windowsPrinterName,
+  pdfPath,
+  instructions,
+  configuredSumatraPath,
+  timeoutMs = 120000,
+}) {
   if (process.platform !== 'win32') {
     const err = new Error(`Local host printing requires Windows (host is ${process.platform}).`);
     err.code = 'UNSUPPORTED_PLATFORM';
@@ -551,7 +690,7 @@ async function runLocalSumatraPrint({ windowsPrinterName, pdfPath, instructions,
   const sumatra = resolveSumatraBinary(configuredSumatraPath);
   if (!sumatra.found) {
     const err = new Error(
-      `SumatraPDF.exe not found (checked: ${sumatra.candidates.join(', ')}). Install SumatraPDF or update SumatraPDF Path in Print Setup.`
+      `SumatraPDF.exe not found (checked: ${sumatra.candidates.join(', ')}). Install SumatraPDF or configure SUMATRA_PDF_PATH.`
     );
     err.code = 'SUMATRA_NOT_INSTALLED';
     throw err;
@@ -559,7 +698,7 @@ async function runLocalSumatraPrint({ windowsPrinterName, pdfPath, instructions,
 
   const args = buildSumatraArgs({ windowsPrinterName, pdfPath, instructions });
   const { stdout, stderr } = await execFileAsync(sumatra.path, args, {
-    timeout: 60000,
+    timeout: Math.max(30000, Number(timeoutMs || 120000)),
     windowsHide: true,
   });
   return { args, stdout, stderr, sumatraPath: sumatra.path };

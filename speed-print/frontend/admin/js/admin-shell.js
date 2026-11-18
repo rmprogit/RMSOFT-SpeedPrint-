@@ -133,8 +133,8 @@
               <div class="text-secondary text-uppercase" style="font-size: 0.7rem;" id="sidebarUserRole">-</div>
             </div>
             <div class="d-grid gap-2">
-              <a href="/" target="_blank" class="btn btn-outline-secondary text-light btn-sm">Open Customer Kiosk</a>
-              <a href="/scan.html" target="_blank" class="btn btn-outline-info btn-sm">Open Customer Scan UI</a>
+              <a href="/" target="_blank" rel="noopener noreferrer" class="btn btn-outline-secondary text-light btn-sm">Open Customer Kiosk</a>
+              <a href="/scan.html" target="_blank" rel="noopener noreferrer" class="btn btn-outline-info btn-sm">Open Customer Scan UI</a>
               <button id="btnLogout" type="button" class="btn btn-outline-light btn-sm">Sign Out</button>
             </div>
             <div class="ad-sidebar-dev-box">
@@ -190,7 +190,7 @@
         <div class="modal-content">
           <div class="modal-header">
             <h5 class="modal-title fw-bold">Order Details &amp; Print Control</h5>
-            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           </div>
           <div class="modal-body" id="orderModalBody"></div>
         </div>
@@ -203,7 +203,7 @@
         <div class="modal-content">
           <div class="modal-header">
             <h5 class="modal-title fw-bold">Printable Scan-Pay-Print Barcode Sticker</h5>
-            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           </div>
           <div class="modal-body">
             <div id="stickerPrintArea" class="ad-sticker-sheet mb-3">
@@ -223,7 +223,7 @@
               <button id="btnPrintSticker" type="button" class="btn btn-dark fw-bold">Print Counter Sticker</button>
               <a id="btnDownloadQrPng" href="#" download="rmsoftspeed-qr.png" class="btn btn-outline-primary fw-semibold">Download QR PNG</a>
               <button id="btnCopyScanUrl" type="button" class="btn btn-outline-secondary fw-semibold">Copy Scan Link</button>
-              <a id="btnOpenScanUrl" href="#" target="_blank" class="btn btn-success fw-semibold">Open Customer Scan Page</a>
+              <a id="btnOpenScanUrl" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-success fw-semibold">Open Customer Scan Page</a>
             </div>
           </div>
         </div>
@@ -236,7 +236,7 @@
         <div class="modal-content">
           <div class="modal-header">
             <h5 class="modal-title fw-bold" id="confirmModalTitle">Confirm Action</h5>
-            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           </div>
           <div class="modal-body" id="confirmModalBody"></div>
           <div class="modal-footer">

@@ -3,7 +3,10 @@ const fsp = fs.promises;
 const path = require('path');
 const JSZip = require('jszip');
 const PDFDocument = require('pdfkit');
+const env = require('../config/env');
 const logger = require('../config/logger');
+
+const MAX_DOCX_XML_BYTES = 20 * 1024 * 1024; // 20 MB decompressed XML cap against ZIP bombs
 
 function decodeXmlEntities(text) {
   if (!text) return '';
@@ -19,47 +22,84 @@ function detectFileType(buffer, originalName = '', mimeType = '') {
   const ext = path.extname(originalName || '').toLowerCase();
   const mime = String(mimeType || '').toLowerCase();
 
-  // 1. PDF detection
-  const headStr = buffer.subarray(0, 128).toString('latin1');
-  if (headStr.includes('%PDF-') || ext === '.pdf' || mime === 'application/pdf' || mime === 'application/x-pdf') {
+  // 1. PDF detection (require %PDF- magic bytes at offset 0)
+  if (buffer.length >= 5 && buffer.subarray(0, 5).toString('latin1') === '%PDF-') {
     return 'pdf';
   }
 
-  // 2. Image detection
-  if (
-    ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif'].includes(ext) ||
-    mime.startsWith('image/')
-  ) {
-    return 'image';
-  }
-  // Check image magic bytes
+  // 2. Supported Image magic bytes (JPEG & PNG only — pdfkit natively decodes JPEG/PNG)
   if (buffer.length >= 4) {
     if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image'; // JPEG
     if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image'; // PNG
-    if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46) return 'image'; // GIF
-    if (buffer[0] === 0x42 && buffer[1] === 0x4d) return 'image'; // BMP
-    if (buffer.subarray(0, 4).toString('latin1') === 'RIFF' && buffer.subarray(8, 12).toString('latin1') === 'WEBP') return 'image';
+    if (
+      (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46) || // GIF
+      (buffer[0] === 0x42 && buffer[1] === 0x4d) || // BMP
+      (buffer.length >= 12 &&
+        buffer.subarray(0, 4).toString('latin1') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('latin1') === 'WEBP')
+    ) {
+      return 'unsupported_image';
+    }
   }
 
-  // 3. Word DOCX detection (ZIP containing word/document.xml or PK magic header)
+  // 3. Word DOCX detection (ZIP PK magic header)
   if (
-    ext === '.docx' ||
-    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
-    (buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04)
+    buffer.length >= 4 &&
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b &&
+    buffer[2] === 0x03 &&
+    buffer[3] === 0x04 &&
+    (ext === '.docx' ||
+      ext === '.upload' ||
+      mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      !ext)
   ) {
     return 'docx';
   }
 
-  // 4. Word DOC detection (OLE/CFBF)
+  // 4. Legacy Word DOC detection (OLE/CFBF)
   if (
+    (buffer.length >= 4 && buffer[0] === 0xd0 && buffer[1] === 0xcf && buffer[2] === 0x11 && buffer[3] === 0xe0) ||
     ext === '.doc' ||
-    mime === 'application/msword' ||
-    (buffer.length >= 4 && buffer[0] === 0xd0 && buffer[1] === 0xcf && buffer[2] === 0x11 && buffer[3] === 0xe0)
+    mime === 'application/msword'
   ) {
     return 'doc';
   }
 
   return 'unknown';
+}
+
+function readZipEntryWithLimit(zipEntry, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const stream = zipEntry.nodeStream('nodebuffer');
+    stream.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        stream.destroy();
+        const err = new Error('Word document exceeds maximum safe decompressed XML size');
+        err.statusCode = 422;
+        err.code = 'DOCX_TOO_LARGE';
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    stream.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
 }
 
 async function convertImageToPdf(imageBuffer) {
@@ -106,11 +146,16 @@ async function convertDocxToPdf(docxBuffer) {
   const zip = await JSZip.loadAsync(docxBuffer);
   const docXmlFile = zip.file('word/document.xml');
   if (!docXmlFile) {
-    throw new Error('Invalid Word document: word/document.xml not found');
+    const err = new Error('Invalid Word document: word/document.xml not found');
+    err.statusCode = 422;
+    err.code = 'INVALID_DOCX';
+    throw err;
   }
-  const xml = await docXmlFile.async('string');
+  const xml = await readZipEntryWithLimit(docXmlFile, MAX_DOCX_XML_BYTES);
+  const maxPages = env.storage.maxPdfPages || 1000;
 
   return new Promise((resolve, reject) => {
+    let aborted = false;
     try {
       const pdfDoc = new PDFDocument({
         size: 'A4',
@@ -122,10 +167,31 @@ async function convertDocxToPdf(docxBuffer) {
         },
       });
 
+      let renderedPages = 1;
+      pdfDoc.on('pageAdded', () => {
+        renderedPages += 1;
+        if (renderedPages > maxPages && !aborted) {
+          aborted = true;
+          const err = new Error(`Document exceeds maximum allowed page limit (${maxPages} pages)`);
+          err.statusCode = 422;
+          err.code = 'PDF_TOO_MANY_PAGES';
+          reject(err);
+        }
+      });
+
       const chunks = [];
-      pdfDoc.on('data', (c) => chunks.push(c));
-      pdfDoc.on('end', () => resolve(Buffer.concat(chunks)));
-      pdfDoc.on('error', reject);
+      pdfDoc.on('data', (c) => {
+        if (!aborted) chunks.push(c);
+      });
+      pdfDoc.on('end', () => {
+        if (!aborted) resolve(Buffer.concat(chunks));
+      });
+      pdfDoc.on('error', (err) => {
+        if (!aborted) {
+          aborted = true;
+          reject(err);
+        }
+      });
 
       const bodyMatch = xml.match(/<w:body[^>]*>([\s\S]*?)<\/w:body>/);
       const bodyXml = bodyMatch ? bodyMatch[1] : xml;
@@ -134,7 +200,7 @@ async function convertDocxToPdf(docxBuffer) {
       let match;
       let hasRenderedSomething = false;
 
-      while ((match = elementRegex.exec(bodyXml)) !== null) {
+      while (!aborted && (match = elementRegex.exec(bodyXml)) !== null) {
         const block = match[0];
 
         if (block.startsWith('<w:tbl')) {
@@ -278,59 +344,26 @@ async function convertDocxToPdf(docxBuffer) {
         }
       }
 
+      if (aborted) return;
+
       if (!hasRenderedSomething) {
         pdfDoc.font('Helvetica').fontSize(12).text('Empty document');
       }
 
       pdfDoc.end();
     } catch (err) {
-      reject(err);
+      if (!aborted) reject(err);
     }
   });
 }
 
-async function convertDocToPdf(docBuffer) {
-  // Extract text strings from legacy binary .doc file
-  return new Promise((resolve, reject) => {
-    try {
-      const pdfDoc = new PDFDocument({
-        size: 'A4',
-        margin: 40,
-        autoFirstPage: true,
-        info: {
-          Title: 'Converted Word Document',
-          Creator: 'RMSoftSpeed Print Kiosk',
-        },
-      });
-
-      const chunks = [];
-      pdfDoc.on('data', (c) => chunks.push(c));
-      pdfDoc.on('end', () => resolve(Buffer.concat(chunks)));
-      pdfDoc.on('error', reject);
-
-      // Extract readable ASCII and UTF-16 strings
-      const rawText = docBuffer.toString('latin1');
-      // Match clean paragraphs of printable characters
-      const matches = rawText.match(/[\x20-\x7E\t\r\n]{4,}/g) || [];
-      const cleanParagraphs = matches
-        .map((s) => s.trim())
-        .filter((s) => s.length > 3 && !/^(Normal|Default|Heading|Times|Arial|Calibri)/.test(s));
-
-      pdfDoc.font('Helvetica').fontSize(11);
-      if (cleanParagraphs.length === 0) {
-        pdfDoc.text('Document content extracted from Word .doc file');
-      } else {
-        for (const para of cleanParagraphs) {
-          pdfDoc.text(para, { align: 'left' });
-          pdfDoc.moveDown(0.4);
-        }
-      }
-
-      pdfDoc.end();
-    } catch (err) {
-      reject(err);
-    }
-  });
+async function convertDocToPdf() {
+  const err = new Error(
+    'Legacy binary Word (.doc) format is not supported for direct printing. Please save the file as .docx or .pdf and upload again.'
+  );
+  err.statusCode = 400;
+  err.code = 'LEGACY_DOC_UNSUPPORTED';
+  throw err;
 }
 
 /**
@@ -362,9 +395,16 @@ async function ensurePdf(filePath, originalName = '', mimeType = '') {
     convertedPdfBuffer = await convertDocxToPdf(buffer);
   } else if (type === 'doc') {
     convertedPdfBuffer = await convertDocToPdf(buffer);
+  } else if (type === 'unsupported_image') {
+    const err = new Error(
+      'Unsupported image format (WebP/GIF/BMP). Please upload JPEG (.jpg/.jpeg), PNG (.png), DOCX, or PDF.'
+    );
+    err.statusCode = 400;
+    err.code = 'UNSUPPORTED_IMAGE_FORMAT';
+    throw err;
   } else {
     const err = new Error(
-      'Unsupported file format. Please upload a PDF, Word document (.docx, .doc), or Image (.jpg, .png, etc.).'
+      'Unsupported file format. Please upload a PDF (.pdf), Word (.docx), or Image (.jpg, .png).'
     );
     err.statusCode = 400;
     err.code = 'INVALID_FILE_TYPE';
