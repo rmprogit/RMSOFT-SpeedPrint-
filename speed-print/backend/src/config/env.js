@@ -78,7 +78,9 @@ const env = {
       process.env.DB_SSL === 'true' ||
       (process.env.DB_SSL !== 'false' &&
         Boolean(process.env.DB_HOST && !['127.0.0.1', 'localhost'].includes(process.env.DB_HOST))),
-    sslRejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+    sslRejectUnauthorized:
+      process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true' ||
+      (process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false' && Boolean(process.env.DB_SSL_CA)),
     sslCa: process.env.DB_SSL_CA ? process.env.DB_SSL_CA.replace(/\\n/g, '\n') : '',
   },
 

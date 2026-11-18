@@ -21,7 +21,9 @@ async function seedAdminUser() {
   };
   if (useSsl) {
     connConfig.ssl = {
-      rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+      rejectUnauthorized:
+        process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true' ||
+        (process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false' && Boolean(process.env.DB_SSL_CA)),
       ...(process.env.DB_SSL_CA ? { ca: process.env.DB_SSL_CA.replace(/\\n/g, '\n') } : {}),
     };
   }
