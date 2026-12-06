@@ -2116,9 +2116,10 @@ async function loadPayments({ silent = false } = {}) {
         const modeBadge = isCash
           ? `<span class="badge bg-success">CASH AT COUNTER</span>${isAutoPrinted ? ' <span class="badge bg-info text-dark">AUTO-PRINTED</span>' : ''}`
           : '<span class="badge bg-primary">UPI QR COUNTER</span>';
+        const tokenDisplay = p.order_number || raw?.cashCode || '-';
         const refLine = isCash
-          ? `Cash Token: <span class="badge bg-dark fs-6 font-monospace-sm ms-1">${esc(raw?.cashCode || '-')}</span>${isAutoPrinted ? ' <span class="badge bg-success-subtle text-success border border-success-subtle ms-1">Auto-Printing</span>' : ''}`
-          : `Claimed UTR: <code class="fs-6">${esc(raw?.utr || 'Awaiting UTR')}</code>`;
+          ? `Token: <span class="badge bg-dark fs-6 font-monospace-sm ms-1">${esc(tokenDisplay)}</span>${isAutoPrinted ? ' <span class="badge bg-success-subtle text-success border border-success-subtle ms-1">Auto-Printing</span>' : ''}`
+          : `Token: <span class="badge bg-dark fs-6 font-monospace-sm ms-1">${esc(tokenDisplay)}</span> &bull; Claimed UTR: <code class="fs-6">${esc(raw?.utr || 'Awaiting UTR')}</code>`;
         const approveLabel = isCash
           ? (isAutoPrinted ? 'Confirm Cash Received' : 'Confirm Cash Received &amp; Print')
           : 'Approve UPI &amp; Print';
@@ -2246,13 +2247,13 @@ function renderPaymentsTable() {
         if (typeof raw === 'string') {
           try { raw = JSON.parse(raw); } catch { raw = {}; }
         }
-        const shortRef = raw?.cashCode
-          ? `Token: ${raw.cashCode}`
-          : raw?.utr
-            ? `UTR: ${raw.utr}`
-            : p.razorpay_payment_id && !String(p.razorpay_payment_id).startsWith('counter_')
-              ? p.razorpay_payment_id
-              : '';
+        const tokenRef = p.order_number || raw?.cashCode || '';
+        const extraRef = raw?.utr
+          ? `UTR: ${raw.utr}`
+          : p.razorpay_payment_id && !String(p.razorpay_payment_id).startsWith('counter_')
+            ? p.razorpay_payment_id
+            : '';
+        const shortRef = [tokenRef ? `Token: ${tokenRef}` : '', extraRef].filter(Boolean).join(' • ');
         const methodBadge =
           p.method === 'cash_counter'
             ? '<span class="badge bg-success-subtle text-success-emphasis">Cash Counter</span>'

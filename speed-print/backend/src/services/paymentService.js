@@ -334,7 +334,7 @@ async function prepareOrderForPayment({
       kioskSessionTokenHash,
     } = prepared;
 
-    await db.withTransaction(async (conn) => {
+    return db.withTransaction(async (conn) => {
       if (customerName || customerPhone || customerEmail) {
         await conn.execute(
           `UPDATE customers
@@ -344,9 +344,19 @@ async function prepareOrderForPayment({
         );
       }
 
+      const [ordNumRows] = await conn.execute(
+        'SELECT order_number FROM print_orders WHERE id = ? FOR UPDATE',
+        [order.id]
+      );
+      let orderNumber = ordNumRows[0]?.order_number || order.order_number || null;
+      if (!orderNumber) {
+        orderNumber = await barcodeService.generateNextOrderBarcodeInTx(conn);
+      }
+
       const [updOrderRes] = await conn.execute(
         `UPDATE print_orders
-       SET session_token_hash = ?,
+       SET order_number = COALESCE(order_number, ?),
+           session_token_hash = ?,
            assigned_printer_id = ?,
            source_barcode_id = COALESCE(source_barcode_id, ?),
            color_mode = ?, paper_size = ?, sides = ?, copies = ?,
@@ -359,6 +369,7 @@ async function prepareOrderForPayment({
            expires_at = DATE_ADD(NOW(), INTERVAL 60 MINUTE)
        WHERE id = ? AND payment_status NOT IN ('paid', 'refunded') AND order_status != 'cancelled'`,
         [
+          orderNumber,
           kioskSessionTokenHash,
           selectedPrinter.id,
           activeBarcode ? activeBarcode.id : null,
@@ -429,6 +440,11 @@ async function prepareOrderForPayment({
         [order.id]
       );
 
+      const resolvedRawPayload =
+        typeof paymentRecord.rawPayload === 'function'
+          ? paymentRecord.rawPayload(orderNumber)
+          : paymentRecord.rawPayload || {};
+
       await conn.execute(
         `INSERT INTO print_payments
         (order_id, razorpay_order_id, amount, currency, method, status, raw_payload_json)
@@ -438,9 +454,11 @@ async function prepareOrderForPayment({
           paymentRecord.gatewayOrderId,
           breakdown.totalAmount,
           paymentRecord.method || null,
-          JSON.stringify(paymentRecord.rawPayload || {}),
+          JSON.stringify(resolvedRawPayload),
         ]
       );
+
+      return { orderNumber };
     });
   }
 
@@ -462,7 +480,7 @@ async function prepareOrderForPayment({
       },
     });
 
-    await persistPreparedOrder({
+    const { orderNumber } = await persistPreparedOrder({
       prepared,
       paymentRecord: {
         gatewayOrderId: rzpOrder.id,
@@ -474,6 +492,7 @@ async function prepareOrderForPayment({
     return {
       keyId: razorpayService.getEffectiveKeyId(),
       orderUuid: prepared.order.order_uuid,
+      orderNumber,
       razorpayOrderId: rzpOrder.id,
       amountPaise: prepared.breakdown.totalPaise,
       amount: prepared.breakdown.totalAmount,
@@ -511,24 +530,24 @@ async function prepareOrderForPayment({
 
     const prepared = await prepareOrderForPayment(params);
     const gatewayOrderId = `cash_cnt_${crypto.randomBytes(6).toString('hex')}`;
-    const cashCode = `CASH-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-    await persistPreparedOrder({
+    const { orderNumber } = await persistPreparedOrder({
       prepared,
       paymentRecord: {
         gatewayOrderId,
         method: 'cash_counter',
-        rawPayload: {
+        rawPayload: (assignedOrderNumber) => ({
           type: 'cash_counter',
-          cashCode,
+          cashCode: assignedOrderNumber,
           customerName: params.customerName || null,
           customerPhone: params.customerPhone || null,
           requestedAt: new Date().toISOString(),
           counterCashConfirmed: false,
           autoPrinted: autoPrint,
-        },
+        }),
       },
     });
+    const cashCode = orderNumber;
 
     if (autoPrint) {
       const finalized = await finalizeVerifiedPayment({
@@ -569,6 +588,7 @@ async function prepareOrderForPayment({
     return {
       paymentMode: 'cash_counter',
       orderUuid: prepared.order.order_uuid,
+      orderNumber,
       gatewayOrderId,
       cashCode,
       amount: prepared.breakdown.totalAmount,
@@ -607,7 +627,7 @@ async function prepareOrderForPayment({
       `Print ${prepared.order.order_uuid.slice(0, 8)}`
     )}`;
 
-    await persistPreparedOrder({
+    const { orderNumber } = await persistPreparedOrder({
       prepared,
       paymentRecord: {
         gatewayOrderId,
@@ -624,6 +644,7 @@ async function prepareOrderForPayment({
     return {
       paymentMode: 'upi_counter',
       orderUuid: prepared.order.order_uuid,
+      orderNumber,
       gatewayOrderId,
       amount: prepared.breakdown.totalAmount,
       upiVpa: cfg.upi_vpa,

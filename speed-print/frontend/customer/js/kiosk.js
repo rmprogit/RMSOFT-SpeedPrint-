@@ -957,22 +957,19 @@ async function refreshPrice() {
 
 function updateKioskPayButtons(canPay) {
   const caps = state.paymentCapabilities || {};
-  const razorpayEnabled = Boolean(caps.razorpayConfigured);
+  const razorpayEnabled = false; // Razorpay is currently on hold in customer UI
   const cashEnabled = caps.cashCounterEnabled !== false;
   const upiEnabled = Boolean(caps.upiFallbackEnabled);
 
   if (els.btnProceedToPay) {
-    if (razorpayEnabled) {
-      els.btnProceedToPay.classList.remove('d-none');
-      els.btnProceedToPay.className = 'btn btn-primary sp-btn-xl w-100';
-      if (!els.btnProceedToPay.getAttribute('aria-busy')) {
-        els.btnProceedToPay.innerHTML = 'Proceed to Razorpay Payment &rarr;';
-      }
-      els.btnProceedToPay.disabled = !canPay;
-    } else {
-      els.btnProceedToPay.classList.add('d-none');
-      els.btnProceedToPay.disabled = true;
-    }
+    els.btnProceedToPay.classList.remove('d-none');
+    els.btnProceedToPay.className =
+      'btn btn-outline-secondary sp-btn-xl w-100 d-flex align-items-center justify-content-between opacity-75';
+    els.btnProceedToPay.style.cursor = 'not-allowed';
+    els.btnProceedToPay.innerHTML =
+      '<span>&#128274; Razorpay Online Payment</span><span class="badge bg-warning text-dark rounded-pill px-2 py-1" style="font-size: 0.72rem;">ON HOLD</span>';
+    els.btnProceedToPay.disabled = true;
+    els.btnProceedToPay.setAttribute('aria-disabled', 'true');
   }
 
   const rzpNotice = document.getElementById('kioskRzpOfflineNotice');

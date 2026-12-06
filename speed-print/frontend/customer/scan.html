@@ -357,8 +357,11 @@
 
             <div class="small fw-bold text-uppercase text-muted mt-3 mb-2">Choose Payment Option</div>
             <div class="d-grid gap-2">
-              <button id="btnScanPayRazorpay" type="button" class="btn btn-primary sp-btn-xl d-none" disabled>
-                Pay via Razorpay &amp; Auto-Print &rarr;
+              <button id="btnScanPayRazorpay" type="button"
+                class="btn btn-outline-secondary sp-btn-xl d-flex align-items-center justify-content-between opacity-75"
+                style="cursor: not-allowed;" disabled aria-disabled="true">
+                <span>&#128274; Razorpay Online Payment</span>
+                <span class="badge bg-warning text-dark rounded-pill px-2 py-1" style="font-size: 0.72rem;">ON HOLD</span>
               </button>
               <div id="scanRzpOfflineNotice" class="small text-muted text-center py-1 d-none">
                 No online payment method is currently active. Please pay at the counter.
@@ -415,7 +418,7 @@
               </div>
               <div class="p-3 bg-white border rounded-3 text-center mb-2">
                 <div class="small text-muted">Show this Cash Token at the Counter</div>
-                <div id="scanCashCode" class="fs-2 fw-bold font-monospace text-dark text-break my-1">CASH-0000</div>
+                <div id="scanCashCode" class="fs-2 fw-bold font-monospace text-dark text-break my-1">OR-000000</div>
                 <div class="small">Amount to Pay: <strong id="scanCashAmount"
                     class="fs-5 text-success">&#8377;0.00</strong></div>
               </div>

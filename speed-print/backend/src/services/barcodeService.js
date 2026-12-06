@@ -23,21 +23,20 @@ function formatDateYyyymmdd(date = new Date()) {
 }
 
 /**
- * Generates an atomic, collision-free daily sequential order number / barcode:
- * Example: SP202611110001
+ * Generates an atomic, collision-free sequential order number / barcode:
+ * Example: OR-000001
  * Must be called inside an open MySQL transaction.
  */
-async function generateNextOrderBarcodeInTx(conn, now = new Date()) {
-  const dateStr = formatDateYyyymmdd(now);
-  const seqKey = `daily_order_seq_${dateStr}`;
-  const prefix = `SP${dateStr}`;
+async function generateNextOrderBarcodeInTx(conn) {
+  const seqKey = 'order_seq_or';
+  const prefix = 'OR-';
 
-  // Atomic upsert eliminates ER_DUP_ENTRY race on first two concurrent orders of a new day
+  // Atomic upsert eliminates ER_DUP_ENTRY race on concurrent first orders
   await conn.execute(
     `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public)
      VALUES (?, '0', 'number', ?, 0)
      ON DUPLICATE KEY UPDATE setting_key = VALUES(setting_key)`,
-    [seqKey, `Atomic daily order sequence for ${dateStr}`]
+    [seqKey, 'Atomic sequential order number (OR-XXXXXX)']
   );
 
   // Lock the guaranteed-existing sequence row inside the transaction
@@ -48,7 +47,6 @@ async function generateNextOrderBarcodeInTx(conn, now = new Date()) {
 
   let currentSeq = Number(rows[0]?.setting_value || 0);
   if (currentSeq === 0) {
-    // Inspect existing max numeric tail for this date in case of reset (supports > 9999/day)
     const [existingMax] = await conn.execute(
       `SELECT MAX(CAST(SUBSTRING(order_number, ?) AS UNSIGNED)) AS max_tail
        FROM print_orders
@@ -67,7 +65,7 @@ async function generateNextOrderBarcodeInTx(conn, now = new Date()) {
     rows[0].id,
   ]);
 
-  return `${prefix}${String(nextSeq).padStart(4, '0')}`;
+  return `${prefix}${String(nextSeq).padStart(6, '0')}`;
 }
 
 async function createBarcodeRecordInTx(conn, { orderId, barcodeValue }) {
