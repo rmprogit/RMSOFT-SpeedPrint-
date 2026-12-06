@@ -52,6 +52,25 @@ const configuredCorsOrigins = (
   .map((s) => s.trim())
   .filter(Boolean);
 
+function parseMysqlUrl(rawUrl) {
+  if (!rawUrl) return {};
+  try {
+    const u = new URL(rawUrl);
+    return {
+      host: u.hostname || undefined,
+      port: u.port ? Number(u.port) : undefined,
+      user: u.username ? decodeURIComponent(u.username) : undefined,
+      password: u.password ? decodeURIComponent(u.password) : undefined,
+      database: u.pathname ? u.pathname.replace(/^\/+/, '') || undefined : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+const parsedMysqlUrl = parseMysqlUrl(process.env.MYSQL_URL);
+const dbHost = process.env.DB_HOST || parsedMysqlUrl.host || '127.0.0.1';
+
 const env = {
   nodeEnv: NODE_ENV,
   isTest,
@@ -68,16 +87,16 @@ const env = {
   tlsCertPath: process.env.TLS_CERT_PATH || '',
 
   db: {
-    host: process.env.DB_HOST || '127.0.0.1',
-    port: Number(process.env.DB_PORT || 3306),
-    user: process.env.DB_USER || 'root',
-    password: process.env.DB_PASSWORD || '',
-    database: process.env.DB_NAME || 'speed_print',
+    host: dbHost,
+    port: Number(process.env.DB_PORT || parsedMysqlUrl.port || 3306),
+    user: process.env.DB_USER || parsedMysqlUrl.user || 'root',
+    password: process.env.DB_PASSWORD || parsedMysqlUrl.password || '',
+    database: process.env.DB_NAME || parsedMysqlUrl.database || 'speed_print',
     connectionLimit: Number(process.env.DB_CONNECTION_LIMIT || (isVercel ? 5 : 20)),
     ssl:
       process.env.DB_SSL === 'true' ||
       (process.env.DB_SSL !== 'false' &&
-        Boolean(process.env.DB_HOST && !['127.0.0.1', 'localhost'].includes(process.env.DB_HOST))),
+        Boolean(dbHost && !['127.0.0.1', 'localhost'].includes(dbHost))),
     sslRejectUnauthorized:
       process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true' ||
       (process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false' && Boolean(process.env.DB_SSL_CA)),

@@ -49,12 +49,25 @@ SET @has_src_barcode := (
 );
 SET @sql_src_barcode := IF(
   @has_src_barcode = 0,
-  'ALTER TABLE print_orders ADD COLUMN source_barcode_id BIGINT UNSIGNED NULL AFTER assigned_printer_id, ADD KEY idx_orders_source_barcode (source_barcode_id)',
+  'ALTER TABLE print_orders ADD COLUMN source_barcode_id BIGINT UNSIGNED NULL AFTER assigned_printer_id',
   'SELECT 1'
 );
 PREPARE stmt_sb FROM @sql_src_barcode;
 EXECUTE stmt_sb;
 DEALLOCATE PREPARE stmt_sb;
+
+SET @has_idx_src_barcode := (
+  SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATISTICS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'print_orders' AND INDEX_NAME = 'idx_orders_source_barcode'
+);
+SET @sql_idx_src_barcode := IF(
+  @has_idx_src_barcode = 0,
+  'ALTER TABLE print_orders ADD KEY idx_orders_source_barcode (source_barcode_id)',
+  'SELECT 1'
+);
+PREPARE stmt_sb_idx FROM @sql_idx_src_barcode;
+EXECUTE stmt_sb_idx;
+DEALLOCATE PREPARE stmt_sb_idx;
 
 SET @has_disc_printers := (
   SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
