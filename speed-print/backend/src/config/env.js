@@ -44,7 +44,9 @@ const vercelOrigins = [
   .map((h) => (h.startsWith('http://') || h.startsWith('https://') ? h : `https://${h}`));
 
 const defaultBaseUrl = vercelOrigins[0] || 'http://localhost:4000';
-const resolvedBaseUrl = (process.env.APP_BASE_URL || defaultBaseUrl).replace(/\/+$/, '');
+const rawAppBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
+const isPlaceholderUrl = /^https?:\/\/your-domain\.com$/i.test(rawAppBaseUrl);
+const resolvedBaseUrl = (!rawAppBaseUrl || (isVercel && isPlaceholderUrl)) ? defaultBaseUrl : rawAppBaseUrl;
 const configuredCorsOrigins = (
   process.env.CORS_ORIGINS || 'http://localhost:4000,https://localhost:4000'
 )
