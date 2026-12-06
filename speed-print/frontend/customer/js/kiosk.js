@@ -664,42 +664,84 @@ async function handleFilesSelected(fileList, { append = false } = {}) {
   let firstError = null;
 
   try {
-    for (let i = 0; i < files.length; i += 1) {
-      const originalFile = files[i];
-      const fileLabel = files.length > 1 ? `file ${i + 1} of ${files.length}` : 'file';
-      if (statusText) {
+    const fileProgress = new Array(files.length).fill(0);
+    const updateOverallProgress = () => {
+      const avgPct = fileProgress.reduce((a, b) => a + b, 0) / files.length;
+      const overallPct = Math.min(99, Math.round(avgPct));
+      if (progressBar) progressBar.style.width = `${overallPct}%`;
+    };
+
+    const uploadOne = async (idx) => {
+      const originalFile = files[idx];
+      const fileLabel = files.length > 1 ? `file ${idx + 1} of ${files.length}` : 'file';
+      if (statusText && files.length === 1) {
         statusText.textContent = `Preparing ${fileLabel} (${originalFile.name})...`;
       }
-
-      try {
-        const processedFile = await ensureCompatibleImage(originalFile, (msg) => {
+      const processedFile = await ensureCompatibleImage(originalFile, (msg) => {
+        if (statusText && files.length === 1) {
+          statusText.textContent = msg;
+        }
+      });
+      const uploaded = await uploadPdfWithProgress(
+        processedFile,
+        (pct) => {
+          fileProgress[idx] = pct;
+          updateOverallProgress();
           if (statusText) {
-            statusText.textContent = files.length > 1 ? `[${i + 1}/${files.length}] ${msg}` : msg;
-          }
-        });
-
-        const uploaded = await uploadPdfWithProgress(
-          processedFile,
-          (pct) => {
-            const overallPct = Math.min(99, Math.round(((i + pct / 100) / files.length) * 100));
-            if (progressBar) progressBar.style.width = `${overallPct}%`;
-            if (statusText) {
+            if (files.length === 1) {
               statusText.textContent =
                 pct >= 95
                   ? `Processing ${fileLabel} & analyzing pages...`
                   : `Uploading ${fileLabel} (${pct}%)...`;
+            } else {
+              const totalPct = Math.min(99, Math.round(fileProgress.reduce((a, b) => a + b, 0) / files.length));
+              statusText.textContent = `Uploading ${files.length} files (${totalPct}%)...`;
             }
-          },
-          targetOrderUuid
-        );
-
-        targetOrderUuid = uploaded.orderUuid;
-        localFilesByToken.set(uploaded.documentToken, processedFile);
+          }
+        },
+        targetOrderUuid
+      );
+      fileProgress[idx] = 100;
+      updateOverallProgress();
+      localFilesByToken.set(uploaded.documentToken, processedFile);
+      if (
+        !lastUploaded ||
+        (Array.isArray(uploaded.items) ? uploaded.items.length : 0) >=
+          (Array.isArray(lastUploaded.items) ? lastUploaded.items.length : 0)
+      ) {
         lastUploaded = uploaded;
-      } catch (fileErr) {
-        firstError = new Error(`${originalFile.name}: ${fileErr.message}`);
-        break;
       }
+      return uploaded;
+    };
+
+    let startIdx = 0;
+    if (!targetOrderUuid && files.length > 0) {
+      try {
+        const firstRes = await uploadOne(0);
+        targetOrderUuid = firstRes.orderUuid;
+        startIdx = 1;
+      } catch (fileErr) {
+        firstError = new Error(`${files[0].name}: ${fileErr.message}`);
+      }
+    }
+
+    if (!firstError && startIdx < files.length) {
+      const CONCURRENCY = 3;
+      const remaining = [];
+      for (let i = startIdx; i < files.length; i += 1) remaining.push(i);
+      const workers = Array.from({ length: Math.min(CONCURRENCY, remaining.length) }, async () => {
+        while (remaining.length > 0 && !firstError) {
+          const idx = remaining.shift();
+          try {
+            await uploadOne(idx);
+          } catch (fileErr) {
+            if (!firstError) {
+              firstError = new Error(`${files[idx].name}: ${fileErr.message}`);
+            }
+          }
+        }
+      });
+      await Promise.all(workers);
     }
 
     if (lastUploaded) {

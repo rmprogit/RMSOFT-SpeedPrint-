@@ -31,7 +31,20 @@ async function generateNextOrderBarcodeInTx(conn) {
   const seqKey = 'order_seq_or';
   const prefix = 'OR-';
 
-  // Atomic upsert eliminates ER_DUP_ENTRY race on concurrent first orders
+  // Fast path: 2 round-trips when sequence row already exists
+  const [fastUpd] = await conn.execute(
+    `UPDATE system_settings
+     SET setting_value = CAST(LAST_INSERT_ID(CAST(setting_value AS UNSIGNED) + 1) AS CHAR)
+     WHERE setting_key = ?`,
+    [seqKey]
+  );
+  if (fastUpd.affectedRows > 0) {
+    const [idRows] = await conn.execute('SELECT LAST_INSERT_ID() AS next_seq');
+    const nextSeq = Number(idRows[0]?.next_seq || 1);
+    return `${prefix}${String(nextSeq).padStart(6, '0')}`;
+  }
+
+  // Bootstrap path on first-ever order: atomic upsert eliminates ER_DUP_ENTRY race
   await conn.execute(
     `INSERT INTO system_settings (setting_key, setting_value, value_type, description, is_public)
      VALUES (?, '0', 'number', ?, 0)
@@ -80,14 +93,20 @@ async function createBarcodeRecordInTx(conn, { orderId, barcodeValue }) {
   const trackingToken = generateToken(24);
   const qrPayload = `${env.appBaseUrl}/track.html?code=${encodeURIComponent(barcodeValue)}&token=${encodeURIComponent(trackingToken)}`;
 
-  await conn.execute(
+  const [insRes] = await conn.execute(
     `INSERT INTO barcode_records (order_id, barcode_value, barcode_format, qr_payload, tracking_token)
      VALUES (?, ?, 'CODE128', ?, ?)`,
     [orderId, barcodeValue, qrPayload, trackingToken]
   );
 
-  const [created] = await conn.execute('SELECT * FROM barcode_records WHERE order_id = ? LIMIT 1', [orderId]);
-  return created[0];
+  return {
+    id: insRes.insertId,
+    order_id: orderId,
+    barcode_value: barcodeValue,
+    barcode_format: 'CODE128',
+    qr_payload: qrPayload,
+    tracking_token: trackingToken,
+  };
 }
 
 module.exports = {

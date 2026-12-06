@@ -156,7 +156,7 @@ test('Vercel @vercel/node pre-defined req.cookies getter does not break signed c
       req.headers = { host: 'rmsoftkisokprint.vercel.app', 'x-forwarded-proto': 'https' };
       req.connection = {};
       req.socket = { remoteAddress: '127.0.0.1' };
-      // Simulate Vercel @vercel/node pre-defining req.cookies as a lazy getter
+      // Simulate Vercel @vercel/node preeee-defining req.cookies as a lazy getter
       Object.defineProperty(req, 'cookies', {
         get: () => ({}),
         configurable: true,
@@ -170,7 +170,7 @@ test('Vercel @vercel/node pre-defined req.cookies getter does not break signed c
       res.getHeader = (k) => res._headers[k.toLowerCase()];
       res.removeHeader = (k) => { delete res._headers[k.toLowerCase()]; };
       res.writeHead = (s) => { res.statusCode = s; };
-      res.write = () => {};
+      res.write = () => { };
       res.end = (body) => resolve({ status: res.statusCode, headers: res._headers, body: String(body || '') });
 
       app(req, res, reject);

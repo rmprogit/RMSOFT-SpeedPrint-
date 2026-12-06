@@ -4308,14 +4308,11 @@ document.body.addEventListener('click', async (e) => {
     if (!ok) return;
     try {
       const res = await withButtonLoading(approveBtn, 'Confirming...', async () => {
-        const result = await api(`/api/admin/payments/${approveBtn.dataset.id}/approve-counter`, {
+        return api(`/api/admin/payments/${approveBtn.dataset.id}/approve-counter`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ note: 'Verified at shop counter' }),
         });
-        await loadPayments({ silent: true });
-        refreshShellAlerts();
-        return result;
       });
       notifyToast(
         isAutoPrinted
@@ -4323,6 +4320,8 @@ document.body.addEventListener('click', async (e) => {
           : `Payment approved! Order ${res.orderNumber || ''} sent to printer.`,
         'success'
       );
+      loadPayments({ silent: true }).catch(() => { });
+      refreshShellAlerts();
     } catch (err) {
       notifyToast(err.message, 'danger');
     }

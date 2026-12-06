@@ -344,11 +344,7 @@ async function prepareOrderForPayment({
         );
       }
 
-      const [ordNumRows] = await conn.execute(
-        'SELECT order_number FROM print_orders WHERE id = ? FOR UPDATE',
-        [order.id]
-      );
-      let orderNumber = ordNumRows[0]?.order_number || order.order_number || null;
+      let orderNumber = order.order_number || null;
       if (!orderNumber) {
         orderNumber = await barcodeService.generateNextOrderBarcodeInTx(conn);
       }
@@ -402,48 +398,48 @@ async function prepareOrderForPayment({
         throw err;
       }
 
-      for (const entry of items) {
-        const { item, itemBreakdown, extracted } = entry;
-        await conn.execute(
-          `UPDATE print_order_items
-         SET processed_pdf_path = ?, processed_checksum = ?,
-             page_range_spec = ?, selected_pages_json = ?, selected_page_count = ?,
-             color_mode = ?, paper_size = ?, sides = ?, copies = ?,
-             printable_pages = ?, physical_sheets = ?, unit_price = ?, line_subtotal = ?
-         WHERE id = ?`,
-          [
-            extracted.outputPath,
-            extracted.checksum,
-            itemBreakdown.pageRangeSpec,
-            JSON.stringify(itemBreakdown.selectedPages),
-            itemBreakdown.selectedPageCount,
-            finalColorMode,
-            finalPaperSize,
-            finalSides,
-            finalCopies,
-            itemBreakdown.printablePages,
-            itemBreakdown.physicalSheets,
-            itemBreakdown.unitPrice,
-            itemBreakdown.lineSubtotal,
-            item.id,
-          ]
-        );
-      }
-
-      // Supersede ALL previous pending ('created') payment attempts (including prior Razorpay orders)
-      await conn.execute(
-        `UPDATE print_payments
-       SET status = 'failed',
-           failure_code = 'SUPERSEDED',
-           failure_description = 'Replaced by newer payment attempt'
-       WHERE order_id = ? AND status = 'created'`,
-        [order.id]
-      );
-
       const resolvedRawPayload =
         typeof paymentRecord.rawPayload === 'function'
           ? paymentRecord.rawPayload(orderNumber)
           : paymentRecord.rawPayload || {};
+
+      await Promise.all([
+        ...items.map(({ item, itemBreakdown, extracted }) =>
+          conn.execute(
+            `UPDATE print_order_items
+           SET processed_pdf_path = ?, processed_checksum = ?,
+               page_range_spec = ?, selected_pages_json = ?, selected_page_count = ?,
+               color_mode = ?, paper_size = ?, sides = ?, copies = ?,
+               printable_pages = ?, physical_sheets = ?, unit_price = ?, line_subtotal = ?
+           WHERE id = ?`,
+            [
+              extracted.outputPath,
+              extracted.checksum,
+              itemBreakdown.pageRangeSpec,
+              JSON.stringify(itemBreakdown.selectedPages),
+              itemBreakdown.selectedPageCount,
+              finalColorMode,
+              finalPaperSize,
+              finalSides,
+              finalCopies,
+              itemBreakdown.printablePages,
+              itemBreakdown.physicalSheets,
+              itemBreakdown.unitPrice,
+              itemBreakdown.lineSubtotal,
+              item.id,
+            ]
+          )
+        ),
+        // Supersede ALL previous pending ('created') payment attempts (including prior Razorpay orders)
+        conn.execute(
+          `UPDATE print_payments
+         SET status = 'failed',
+             failure_code = 'SUPERSEDED',
+             failure_description = 'Replaced by newer payment attempt'
+         WHERE order_id = ? AND status = 'created'`,
+          [order.id]
+        ),
+      ]);
 
       await conn.execute(
         `INSERT INTO print_payments
@@ -511,10 +507,13 @@ async function prepareOrderForPayment({
    * Admin can still view and confirm cash collection in Admin Dashboard, but print job starts immediately.
    */
   async function createCashCounterOrder(params) {
-    const rows = await db.query(
-      `SELECT setting_key, setting_value FROM system_settings
-     WHERE setting_key IN ('cash_counter_enabled', 'cash_counter_auto_print')`
-    );
+    const [rows, prepared] = await Promise.all([
+      db.query(
+        `SELECT setting_key, setting_value FROM system_settings
+       WHERE setting_key IN ('cash_counter_enabled', 'cash_counter_auto_print')`
+      ),
+      prepareOrderForPayment(params),
+    ]);
     const cfg = Object.fromEntries(rows.map((r) => [r.setting_key, r.setting_value]));
     const cashEnabled =
       cfg.cash_counter_enabled === undefined ? true : String(cfg.cash_counter_enabled).toLowerCase() !== 'false';
@@ -528,7 +527,6 @@ async function prepareOrderForPayment({
     const autoPrint =
       cfg.cash_counter_auto_print === undefined ? false : String(cfg.cash_counter_auto_print).toLowerCase() === 'true';
 
-    const prepared = await prepareOrderForPayment(params);
     const gatewayOrderId = `cash_cnt_${crypto.randomBytes(6).toString('hex')}`;
 
     const { orderNumber } = await persistPreparedOrder({
@@ -752,20 +750,21 @@ async function prepareOrderForPayment({
       rawPayload.confirmedAt = new Date().toISOString();
       rawPayload.note = note || 'Confirmed cash received at counter';
 
-      await db.query(
-        `UPDATE print_payments SET raw_payload_json = ? WHERE id = ?`,
-        [JSON.stringify(rawPayload), payment.id]
-      );
-
-      await logAdminActivity({
-        userId: adminUserId,
-        action: 'COUNTER_PAYMENT_APPROVED',
-        entityType: 'print_payment',
-        entityId: payment.id,
-        ipAddress,
-        userAgent,
-        details: { orderUuid: payment.order_uuid, orderNumber: payment.order_number, note: rawPayload.note },
-      });
+      await Promise.all([
+        db.query(
+          `UPDATE print_payments SET raw_payload_json = ? WHERE id = ?`,
+          [JSON.stringify(rawPayload), payment.id]
+        ),
+        logAdminActivity({
+          userId: adminUserId,
+          action: 'COUNTER_PAYMENT_APPROVED',
+          entityType: 'print_payment',
+          entityId: payment.id,
+          ipAddress,
+          userAgent,
+          details: { orderUuid: payment.order_uuid, orderNumber: payment.order_number, note: rawPayload.note },
+        }),
+      ]);
 
       return {
         alreadyProcessed: true,
@@ -995,59 +994,58 @@ async function prepareOrderForPayment({
         }
       }
 
-      await conn.execute(
-        `UPDATE print_payments
-       SET razorpay_payment_id = COALESCE(?, razorpay_payment_id),
-           razorpay_signature = COALESCE(?, razorpay_signature),
-           method = COALESCE(?, method),
-           status = 'captured',
-           verification_source = ?,
-           verified_at = NOW(),
-           raw_payload_json = COALESCE(?, raw_payload_json)
-       WHERE id = ?`,
-        [
-          razorpayPaymentId,
-          razorpaySignature,
-          rawPaymentPayload?.method || null,
-          verificationSource,
-          rawPaymentPayload ? JSON.stringify(rawPaymentPayload) : null,
-          payment.id,
-        ]
-      );
-
-      // Close any other lingering 'created' payment attempts (e.g. counter tokens) on the same paid order
-      await conn.execute(
-        `UPDATE print_payments
-         SET status = 'failed',
-             failure_code = 'ORDER_PAID_OTHER_PAYMENT',
-             failure_description = 'Order was paid via another completed payment'
-         WHERE order_id = ? AND id != ? AND status = 'created'`,
-        [order.id, payment.id]
-      );
-
       const orderNumber = order.order_number || (await barcodeService.generateNextOrderBarcodeInTx(conn));
-      await conn.execute(
-        `UPDATE print_orders
-       SET order_number = ?, payment_status = 'paid', order_status = 'paid', paid_at = NOW()
-       WHERE id = ?`,
-        [orderNumber, order.id]
-      );
-
       const updatedOrder = { ...order, order_number: orderNumber, payment_status: 'paid' };
-      const barcode = await barcodeService.createBarcodeRecordInTx(conn, {
-        orderId: order.id,
-        barcodeValue: orderNumber,
-      });
+
+      const [, , , barcode, assignedPrinterRows] = await Promise.all([
+        conn.execute(
+          `UPDATE print_payments
+         SET razorpay_payment_id = COALESCE(?, razorpay_payment_id),
+             razorpay_signature = COALESCE(?, razorpay_signature),
+             method = COALESCE(?, method),
+             status = 'captured',
+             verification_source = ?,
+             verified_at = NOW(),
+             raw_payload_json = COALESCE(?, raw_payload_json)
+         WHERE id = ?`,
+          [
+            razorpayPaymentId,
+            razorpaySignature,
+            rawPaymentPayload?.method || null,
+            verificationSource,
+            rawPaymentPayload ? JSON.stringify(rawPaymentPayload) : null,
+            payment.id,
+          ]
+        ),
+        // Close any other lingering 'created' payment attempts (e.g. counter tokens) on the same paid order
+        conn.execute(
+          `UPDATE print_payments
+           SET status = 'failed',
+               failure_code = 'ORDER_PAID_OTHER_PAYMENT',
+               failure_description = 'Order was paid via another completed payment'
+           WHERE order_id = ? AND id != ? AND status = 'created'`,
+          [order.id, payment.id]
+        ),
+        conn.execute(
+          `UPDATE print_orders
+         SET order_number = ?, payment_status = 'paid', order_status = 'paid', paid_at = NOW()
+         WHERE id = ?`,
+          [orderNumber, order.id]
+        ),
+        barcodeService.createBarcodeRecordInTx(conn, {
+          orderId: order.id,
+          barcodeValue: orderNumber,
+        }),
+        order.assigned_printer_id
+          ? conn.execute('SELECT * FROM printers WHERE id = ? LIMIT 1', [order.assigned_printer_id])
+          : Promise.resolve([[]]),
+      ]);
 
       const firstItem = items[0];
 
-      let printer;
-      if (order.assigned_printer_id) {
-        const [pRows] = await conn.execute('SELECT * FROM printers WHERE id = ? LIMIT 1', [
-          order.assigned_printer_id,
-        ]);
-        printer = printerService.normalizePrinterRow(pRows[0]);
-      }
+      let printer = assignedPrinterRows?.[0]?.[0]
+        ? printerService.normalizePrinterRow(assignedPrinterRows[0][0])
+        : null;
       if (!printer || !printer.is_enabled) {
         printer = await printerService.selectPrinterForJob({
           colorMode: firstItem.color_mode,
